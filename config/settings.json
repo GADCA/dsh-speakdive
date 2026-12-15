@@ -24,13 +24,26 @@
     "noSpeechTimeoutMs": 5000,
     "minSpeechMs": 150
   },
-  "yieldToOtherMicApps": true,
-  "yieldOnlyProcesses": ["shandianshuo"],
+  "yieldToOtherMicApps": false,
+  "yieldOnlyProcesses": [],
   "playCueSound": true,
   "overlayMs": 6000,
   "asrIdleMinutes": 5,
   "ttsEnabled": true,
   "ttsVoice": "zh-CN-XiaoxiaoNeural",
   "ttsRate": "+0%",
-  "ttsPython": ""
+  "ttsPython": "",
+  "followUpWaitMs": 5000,
+  "followUpStopWords": [
+    "不用了",
+    "不用",
+    "算了",
+    "取消",
+    "停止",
+    "不需要了",
+    "没事了",
+    "先这样",
+    "结束",
+    "到此为止"
+  ]
 }

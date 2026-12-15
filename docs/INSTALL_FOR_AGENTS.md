@@ -13,9 +13,9 @@ what failed.
 - Do not uninstall/reinstall the user's apps without asking. If a prerequisite is missing,
   tell the user what to install and why (links / `winget` IDs below).
 - Read log tails before retrying; report the real error instead of guessing.
-- The user may be running other microphone apps (e.g. 闪电说). If VoiceWake logs
-  `yield: another app is capturing the mic`, wait for it to stop; if a recorder is stuck, ask
-  the user before ending its process.
+- VoiceWake shares the microphone with other apps (e.g. 闪电说, screen recorders) in WASAPI
+  shared mode: never stop or reconfigure the user's mic apps for it. If replies are silent while
+  闪电说 is recording, that app may have muted the Windows output device; check/unmute it.
 - You will likely be running **inside DeepSeek Harness (DSH)**. If you have the `plugin_manager`
   tool, use it for step 3. If you are another agent, see the fallback in step 3.
 
@@ -43,7 +43,7 @@ Check the required tools (record the versions in your report):
 ```powershell
 git --version
 python --version
-dotnet --list-sdks
+dotnet --list-runtimes
 Get-Process | Where-Object { $_.ProcessName -match 'DeepSeek|dsh' } | Select-Object Id,ProcessName,MainWindowTitle
 ```
 
@@ -52,15 +52,23 @@ Required:
 | Requirement | If missing |
 |---|---|
 | Windows 11 x64 | Stop and tell the user this repo supports Windows only. |
-| .NET 8 SDK | `winget install Microsoft.DotNet.SDK.8` (ask the user first), or download https://dotnet.microsoft.com/download/dotnet/8.0 |
 | Python 3.9–3.14 | `winget install Python.Python.3.13` (ask first), or https://www.python.org/downloads/ |
 | DeepSeek Harness (DSH) Desktop, running, logged in | User must install/open https://deepseek-harness.github.io/deepseek-harness/ and sign in. |
 | A vision-capable model in DSH | User selects/authorizes a model that accepts images (tested: `deepseek-v4.1-flash-1214`, DeepSeek V4.1 Flash 1214). Required for computer use. |
 | Microphone + speaker | User's own hardware. |
 
-Notes for checking .NET: a `dotnet.exe` on PATH may be a runtime-only install. `dotnet --list-sdks`
-must print at least one SDK line. `scripts\publish.ps1` searches common locations and picks one
-with an SDK.
+**Default install needs NO .NET SDK and NO NuGet restore.** `scripts\setup.ps1` downloads a
+prebuilt VoiceWake zip from GitHub Releases. If the machine has the .NET 8 Desktop Runtime it
+downloads the 9 MB framework-dependent build; otherwise the 74 MB self-contained build (no .NET
+needed at all). This removes the two slowest steps seen on a clean test machine (installing the
+.NET 8 SDK, and NuGet restore).
+
+Only if the user explicitly wants a source build (or the prebuilt download fails): use
+`setup.ps1 -FromSource`. That needs the .NET 8 SDK. If `dotnet --list-sdks` is empty, install it
+from the **Visual Studio official CDN** (Microsoft's direct download can be very slow) or
+`winget install Microsoft.DotNet.SDK.8`; `publish.ps1` also looks in `%USERPROFILE%\.dotnet8`.
+Source-build NuGet restore may download ~330 MB because the upstream `org.k2fsa.sherpa.onnx`
+meta package lists runtime packs for every platform — this is expected; prefer the prebuilt path.
 
 ## 1. Download models, install TTS dependency, build
 
@@ -70,7 +78,8 @@ If an older `VoiceWake.exe` is running and you need to replace it:
 Get-Process VoiceWake -ErrorAction SilentlyContinue | Stop-Process -Force
 ```
 
-Then run the one-command setup (models ~260MB + pip install + build; allow several minutes):
+Then run the one-command setup (models ~260MB + pip edge-tts + prebuilt VoiceWake ~9–74MB;
+allow several minutes, mostly model download):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\setup.ps1"
@@ -85,7 +94,16 @@ It runs, in order:
      (Hugging Face `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`)
 2. `python -m pip install -r scripts\requirements-tts.txt` — installs `edge-tts` from the pinned
    commit that contains the Sec-MS-GEC v2 fix (PyPI 7.4.2 gives intermittent HTTP 403).
-3. `scripts\publish.ps1` — `dotnet publish` → `dist\VoiceWake\VoiceWake.exe`.
+3. downloads the **prebuilt VoiceWake** release zip into `dist\VoiceWake\` (no .NET SDK, no
+   NuGet restore, no build):
+   - .NET 8 Desktop Runtime present → `VoiceWake-win-x64.zip` (~9 MB)
+   - not present → `VoiceWake-selfcontained-win-x64.zip` (~74 MB, runtime included)
+   - only if the prebuilt download fails does it fall back to `scripts\publish.ps1` (source build).
+
+To force a source build instead: `powershell -ExecutionPolicy Bypass -File "$Root\scripts\setup.ps1" -FromSource`.
+If Hugging Face is slow: rerun with
+`-HfBase 'https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main'`;
+interrupted model downloads resume when you rerun the script.
 
 Verify after setup:
 
@@ -207,21 +225,37 @@ New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Na
 - [ ] VoiceWake is running; `voicewake.*.log` shows KWS ready
 - [ ] Scripted inbox test: delivered → completed → reply.json → reply spoken (or report TTS error)
 - [ ] User's real spoken test passed (or marked pending with reason)
+- [ ] Optional: follow-up test (docs/FOLLOWUP_TEST.md) — model's `[[FOLLOW_UP]]` reply auto-opens a 5 s listening window; stop word / timeout end it without a new wake word
 
 Report what you changed, the concrete evidence (log lines), and anything the user must do manually.
+
+## Security reminder (tell the user)
+
+- The 「语音助手」 session runs with `danger-full-access` and auto-approves CUA app access, so it
+  can operate this computer much like the user can. **Pause/exit VoiceWake when you are away from
+  the computer**, or change `permissionPreset` / `autoApproveCuaAccess` in
+  `dsh-voice-bridge\cordis.patch.yml` to something stricter.
+- VoiceWake does not steal or interrupt the microphone, but it does listen for its wake word
+  continuously while running. It uses the shared-mode microphone only; wake-word and ASR audio
+  stay local. Transcripts/screenshots go only to the configured model provider, and reply text
+  goes to Microsoft's Edge Read Aloud service when TTS is on.
+- It is a community prototype, not a DeepSeek official project.
 
 ## Troubleshooting
 
 | Symptom | Check / fix |
 |---|---|
-| `setup.ps1` fails at `dotnet` / "No .NET SDKs were found" | `dotnet --list-sdks`; install .NET 8 SDK; or pass `-Dotnet C:\path\dotnet.exe` to `publish.ps1` after running the other steps |
-| Model download fails | Retry `scripts\download-models.ps1`; check GitHub/Hugging Face reachability; targets are listed in README |
+| `setup.ps1` falls back to a source build and says "No dotnet SDK found" | The prebuilt download failed. First check GitHub release reachability and rerun; or install .NET 8 SDK from the **Visual Studio official CDN** zip / `winget install Microsoft.DotNet.SDK.8`, unzip to `%USERPROFILE%\.dotnet8`, then rerun or call `publish.ps1 -Dotnet <path>` |
+| .NET 8 SDK download is very slow | The default prebuilt path needs **no SDK**. If you really need source builds, avoid Microsoft direct downloads: use the VS official CDN zip (or `winget`), extract to `%USERPROFILE%\.dotnet8`; `publish.ps1` auto-detects it |
+| NuGet restore is slow / downloads hundreds of MB | Expected for source builds: upstream `org.k2fsa.sherpa.onnx` lists all-platform runtime packs (~330 MB). Use the default prebuilt VoiceWake to skip SDK + NuGet entirely |
+| Model download fails / is slow | Re-run `scripts\download-models.ps1` (curl resumes partial files). For Hugging Face use `-HfBase 'https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main'`; KWS supports `-KwsUrl` |
 | `edge-tts` 403 | Reinstall from `scripts\requirements-tts.txt` (pinned v2-token commit); don't install PyPI 7.4.2 |
 | `bridge.log` never appears | DSH not running / plugin not enabled / wrong DSH profile. Recheck step 2. |
 | `bridge.log` shows a different inbox | Set `inboxDir`/`stateDir`/`workspacePath` in `cordis.patch.yml` and reload |
-| VoiceWake log repeats `yield: another app is capturing the mic` | Another app is recording (e.g. 闪电说). Close/stop it; it may also mute system audio while recording. |
-| VoiceWake says `yield` / 让路中 during screen recording | Default yield only applies to processes in `settings.json` → `yieldOnlyProcesses` (repo default: `["shandianshuo"]`). If the recorder is in that list, remove it; or enable the tray item 「录屏时也监听（关闭自动让路）」 / set `yieldToOtherMicApps: false`. The `[name (pid=…)]` in the yield log tells you which app holds the mic. The recorder must capture in shared mode, not exclusive. |
+| VoiceWake does not wake while 闪电说 / a recorder uses the mic | Default is fully shared (WASAPI shared mode; no yield, KWS stays on). Check the recorder is not using **exclusive** mic mode. Old `yield:` logs should not appear; if they do, set `yieldToOtherMicApps: false` / `yieldOnlyProcesses: []` and restart VoiceWake |
+| System seems silent while 闪电说 is dictating | 闪电说 itself may mute the default output device (`mute=True`). Unmute Windows output volume; VoiceWake does not mute or take over the mic |
 | Reply text appears but no sound | Check `voicewake.*.log` for `tts speak failed`; test helper: `python scripts\edge_tts_helper.py --voice zh-CN-XiaoxiaoNeural --rate +0% --text-file <utf8.txt> --out <out.mp3>`; check Windows output device not muted and `ttsPython` points to the right Python |
+| TTS reply takes 5–20 s | Runtime Edge-TTS network latency, not an install hang (observed 7 s / 6 s / 19 s; a long turn took ~31 s to finish speaking). Keep replies short; repeated sentences are cached; set `ttsEnabled: false` to skip speech |
 | DSH asks for permissions | The plugin auto-approves only the 「语音助手」 session's CUA app card. If you changed `permissionPreset`/`autoApproveCuaAccess`, restore defaults or approve in DSH. |
 | User hears no beep/overlay | Check tray icon, microphone not muted, `kws.threshold`; see docs/SETUP.md troubleshooting |
 

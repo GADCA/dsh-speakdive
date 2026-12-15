@@ -7,6 +7,16 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        // 纯逻辑自检：不需要单实例锁，也不启动麦克风（可以和其他实例并存）。
+        if (Array.IndexOf(args, "--selftest-followup") >= 0)
+        {
+            AppPaths.FindRoot();
+            Directory.CreateDirectory(AppPaths.DataDir);
+            Directory.CreateDirectory(AppPaths.LogDir);
+            Environment.ExitCode = FollowUpSelfTest.Run();
+            return;
+        }
+
         using var mutex = new Mutex(true, @"Local\VoiceWake_SingleInstance", out bool createdNew);
         if (!createdNew)
         {

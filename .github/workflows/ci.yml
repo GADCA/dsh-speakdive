@@ -21,8 +21,11 @@ jobs:
       - name: Check bridge syntax
         run: node --check dsh-voice-bridge/index.js
 
+      - name: Follow-up marker parser tests
+        run: node dsh-voice-bridge/tests/followup.test.mjs
+
       - name: Check Python syntax
-        run: python -m py_compile scripts/edge_tts_helper.py scripts/make_market_index.py
+        run: python -m py_compile scripts/edge_tts_helper.py scripts/make_market_index.py scripts/followup_e2e.py
 
       - name: Validate JSON files
         shell: python

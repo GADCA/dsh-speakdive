@@ -166,6 +166,9 @@ v7–v9 重写绘制：
 
 ### 3.3 与「闪电说」的麦克风让路 / 恢复（真实使用场景，非模拟）
 
+> **2026-12-15 23:50 更新**：该让路行为已默认关闭；现在 VoiceWake 与闪电说等应用**完全共享麦克风**，
+> 不抢麦、不打断对方、不暂停 KWS。见第 10 节。下面是旧版日志，保留作历史记录。
+
 应用运行期间你正好在使用闪电说语音输入，日志显示：
 
 ```
@@ -281,5 +284,49 @@ v7–v9 重写绘制：
   可一键关闭全部自动让路（`yieldToOtherMicApps=false`）；让路日志会带占麦进程名 `[name (pid=…)]`。
 - 验证（22:18）：用 `spike/KwsSpike mic --seconds 12` 作第二个共享采集进程：
   - 改前：KwsSpike 一开麦 → `yield: another app is capturing the mic -> pausing KWS` → 结束才恢复；
-  - 改后：KwsSpike 占麦 12s 期间**没有 yield**；同时用系统 TTS 播「你好小艺」→ `WAKE #1 keyword matched`
+- 改后：KwsSpike 占麦 12s 期间**没有 yield**；同时用系统 TTS 播「你好小艺」→ `WAKE #1 keyword matched`
     → ASR 正确转写「你好，小艺。」（command 为空，正常取消）。
+
+## 10. 麦克风完全共享 + 自动续听（2026-12-15 23:50–23:54）
+
+### 10.1 麦克风完全共享（替代旧「让路」）
+
+- 用户要求：不抢麦、不中断闪电说；VoiceWake 只听唤醒词，听到后正常运行。
+- 变更：`yieldToOtherMicApps` 默认 `false`、`yieldOnlyProcesses` 默认 `[]`；`CheckYield()` 默认为 no-op。
+  WASAPI 保持共享模式；不再因闪电说/录屏/会议占麦而暂停 KWS。托盘开关改为「与其他应用共享麦克风（不让路）」。
+- 回归：重启后 23:50:57 起持续监听；23:51–23:53 的续听测试期间日志无 `yield:`；`闪电说` 进程仍在运行。
+  旧版会暂停 KWS 的日志不再出现。
+- 注意：闪电说录音时仍可能自行把 Windows **输出设备静音**（不是麦克风共享问题）；此时 TTS 会没声音，需解除系统静音。
+
+### 10.2 自动续听（follow-up / 隐藏标记 `[[FOLLOW_UP]]`）
+
+约定：**不是每轮都续听**。只有模型自己判断确实需要用户再回答/补充下一步时，才在回复最后另起一行输出
+`[[FOLLOW_UP]]`。插件在写 `reply.json` 前剥离标记（不进 `text`，所以不会显示/朗读），并写 `followUp:true`；
+没带标记 → `followUp:false` → 回复播完直接结束，不续听。
+
+链路：
+
+```
+turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
+  → 插件 stripFollowUpMarker() → reply.json { text: 无标记文本, followUp: true }
+  → VoiceWake 播完 TTS → BeginFollowUp()（不响铃、不用唤醒词）→ 5s 续听窗
+  → 5s 内无声 → FOLLOW-UP timeout → 结束
+  → 说「不用了 / 算了 / 取消 / 不用继续对话了，暂停吧。」等 → 停词短路，不投模型
+  → 说到后续指令 → 正常 ASR → inbox → 同一语音会话；下一轮模型自行决定是否再带标记
+```
+
+实测证据（VoiceWake 日志；精确到毫秒；同一会话 `session-1617cfb1-…`）：
+
+| 场景 | 关键日志 |
+|---|---|
+| 模型问「你想喝点什么？」带标记 → 自动续听 | `reply -> "你想喝点什么？" (turn 37, followUp=true, 2024ms)` → `assistant reply: 你想喝点什么？ [FOLLOW_UP]` → `assistant reply spoken` → `FOLLOW-UP #1 listening started (no wake word; wait=5000ms)` |
+| 无需唤醒词，续听窗直接拾音并投同一会话 | `23:51:20.659 FOLLOW-UP #1` → `23:51:21.657 speech start` → `23:51:22.649 FINAL #1: 好飞。`（远场 ASR 把「咖啡」听成「好飞」）→ `delivered … -> 语音助手`；模型再答「…你是想喝咖啡吗？」并再次带 `followUp=true` → `FOLLOW-UP #2` |
+| 真实用户语音说「不用继续对话了，暂停吧。」 | 首次（旧停止词表）未命中 → 投进模型（turn 40，回复 `followUp=false`，无续听）；**修复后**重测：`ASR raw="不用继续对话了，暂停吧。"` → `FOLLOW-UP stop word: "..." -> end without delivering`；bridge 无新 turn |
+| 5 秒内无回应 | `23:53:32.216 FOLLOW-UP #2 listening started … wait=5000ms` → `23:53:37.302 FOLLOW-UP timeout: no speech in 5000ms -> end`（没有新 inbox、没有投模型） |
+| 无标记回复 | `reply.json {"text":"好，那先不聊了，我在呢，有需要再叫我。","followUp":false}` → 未出现 `FOLLOW-UP` 日志，正常结束 |
+
+纯逻辑自检：`VoiceWake.exe --selftest-followup` → `data\followup-selftest.txt`：**78 passed, 0 failed**
+（标记剥离 10 项、停止词正例 40+、反例 20+；`dsh-voice-bridge/tests/followup.test.mjs` 另有 18 项 Node 测试全过）。
+
+可复现测试驱动：`scripts\followup_e2e.py`（写 inbox 模拟指令 → 等 `FOLLOW-UP #` → 放用户音频 → 打印日志证据）；
+完整测试案例与步骤见 [FOLLOWUP_TEST.md](FOLLOWUP_TEST.md)。

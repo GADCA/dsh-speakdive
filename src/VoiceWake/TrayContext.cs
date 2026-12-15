@@ -25,6 +25,7 @@ internal sealed class TrayContext : ApplicationContext
     private int _bridgePolls;
     private string _lastReplyId = "";
     private bool _replySpeaking;
+    private bool _replyFollowUp;
     private ReplySpeaker? _speaker;
     private EngineState _state = EngineState.Starting;
     private System.Drawing.Icon? _icon;
@@ -45,7 +46,7 @@ internal sealed class TrayContext : ApplicationContext
         _statusItem = new ToolStripMenuItem("启动中…") { Enabled = false };
         _pauseItem = new ToolStripMenuItem("暂停监听");
         _pauseItem.Click += (_, _) => TogglePause();
-        _coexistItem = new ToolStripMenuItem("录屏时也监听（关闭自动让路）") { CheckOnClick = true };
+        _coexistItem = new ToolStripMenuItem("与其他应用共享麦克风（不让路）") { CheckOnClick = true };
         _coexistItem.Checked = !_settings.YieldToOtherMicApps;
         _coexistItem.Click += (_, _) =>
         {
@@ -53,7 +54,7 @@ internal sealed class TrayContext : ApplicationContext
             Log.Info("tray coexist toggle -> " + (_coexistItem.Checked ? "ON" : "OFF"));
             UpdateStatusText();
         };
-        _coexistItem.ToolTipText = "与其他应用共用麦克风（WASAPI 共享模式）。录屏/开会时勾选；结束后取消勾选。";
+        _coexistItem.ToolTipText = "默认开启：WASAPI 共享模式，不抢麦、不暂停；闪电说/录屏/会议占用麦克风时 KWS 照常只听唤醒词。取消勾选 = 旧版让路（不推荐）。";
         _autostartItem = new ToolStripMenuItem("开机自启") { CheckOnClick = true };
         _autostartItem.Checked = Autostart.IsEnabled();
         _autostartItem.Click += (_, _) => SetAutostart(_autostartItem.Checked);
@@ -160,12 +161,22 @@ internal sealed class TrayContext : ApplicationContext
         switch (st)
         {
             case EngineState.Woken:
-                if (_settings.PlayCueSound)
+                if (_engine.FollowUpActive)
                 {
-                    try { WakeChime.Play(Path.Combine(AppPaths.DataDir, "wake-chime.wav")); }
-                    catch (Exception ex) { Log.Warn("cue chime failed: " + ex.Message); try { System.Media.SystemSounds.Asterisk.Play(); } catch { } }
+                    // 模型说“还需要用户接着回答/补充”，回复播完后自动开续听窗：
+                    // 不响唤醒铃、不要求唤醒词，用户直接说就行。
+                    _overlay.ShowFollowUp();
+                    Log.Info("overlay: follow-up listening");
                 }
-                _overlay.ShowListening(_settings.WakeWord);
+                else
+                {
+                    if (_settings.PlayCueSound)
+                    {
+                        try { WakeChime.Play(Path.Combine(AppPaths.DataDir, "wake-chime.wav")); }
+                        catch (Exception ex) { Log.Warn("cue chime failed: " + ex.Message); try { System.Media.SystemSounds.Asterisk.Play(); } catch { } }
+                    }
+                    _overlay.ShowListening(_settings.WakeWord);
+                }
                 break;
             case EngineState.Recognizing:
                 _overlay.ShowThinking();
@@ -281,18 +292,22 @@ internal sealed class TrayContext : ApplicationContext
             _lastReplyId = id;
             string text = root.TryGetProperty("text", out var txEl) ? (txEl.GetString() ?? "") : "";
             if (text.Trim().Length == 0) return;
-            OnAssistantReply(text);
+            bool followUp = root.TryGetProperty("followUp", out var fuEl) && fuEl.ValueKind == JsonValueKind.True;
+            OnAssistantReply(text, followUp);
         }
         catch (JsonException) { /* file could be mid-write */ }
         catch (IOException) { /* transient */ }
         catch (Exception ex) { Log.Warn("reply poll: " + ex.Message); }
     }
 
-    private void OnAssistantReply(string rawText)
+    private void OnAssistantReply(string rawText, bool followUpFlag = false)
     {
-        var text = CleanReply(rawText);
+        var parsed = FollowUp.StripMarker(rawText);
+        var text = CleanReply(parsed.Text);
         if (text.Length == 0) return;
-        Log.Info("assistant reply: " + text);
+        bool followUp = followUpFlag || parsed.Flagged;
+        _replyFollowUp = followUp;
+        Log.Info("assistant reply: " + text + (followUp ? " [FOLLOW_UP]" : ""));
         _overlay.ShowReply(text);
         _replySpeaking = true;
         _engine.SetTtsSpeaking(true);
@@ -321,7 +336,19 @@ internal sealed class TrayContext : ApplicationContext
         _replySpeaking = false;
         _engine.SetTtsSpeaking(false);
         UpdateStatusText();
-        Task.Delay(spoke ? 700 : 3500).ContinueWith(_ => Ui(() => { if (!_replySpeaking) _overlay.FadeOut(); }));
+        bool followUp = _replyFollowUp;
+        _replyFollowUp = false;
+        Task.Delay(spoke ? 700 : 3500).ContinueWith(_ => Ui(() =>
+        {
+            if (_replySpeaking) return;
+            if (followUp && _engine.BeginFollowUp(_settings.FollowUpWaitMs))
+            {
+                Log.Info("follow-up requested by model -> auto listening");
+                return;
+            }
+            if (followUp) Log.Warn("follow-up requested but engine could not start listening");
+            _overlay.FadeOut();
+        }));
     }
 
     private static string CleanReply(string raw)
@@ -338,8 +365,12 @@ internal sealed class TrayContext : ApplicationContext
         string s;
         switch (_state)
         {
-            case EngineState.Listening: s = $"● 监听中 — 说「{_settings.WakeWord}」" + (_settings.YieldToOtherMicApps ? "" : "（录屏共存）"); break;
-            case EngineState.Woken: s = "正在聆听…"; break;
+            case EngineState.Listening: s = $"● 监听中 — 说「{_settings.WakeWord}」" + (_settings.YieldToOtherMicApps ? "" : "（共享麦克风）"); break;
+            case EngineState.Woken:
+                s = _engine.FollowUpActive
+                    ? $"续听中 — 直接说，不用唤醒（{Math.Max(1, _settings.FollowUpWaitMs) / 1000.0:0.#} 秒）"
+                    : "正在聆听…";
+                break;
             case EngineState.Recognizing: s = "正在识别…"; break;
             case EngineState.Showing: s = "已识别" + (string.IsNullOrEmpty(detail) ? "" : "：" + Shorten(detail, 24)); break;
             case EngineState.Paused: s = "已暂停监听"; break;

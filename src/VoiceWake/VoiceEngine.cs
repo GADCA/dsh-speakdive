@@ -58,6 +58,9 @@ public sealed class VoiceEngine : IDisposable
     private bool _userPaused;
     private bool _yielding;
     private volatile bool _ttsSpeaking;
+    private bool _followUp;
+    private int _followUpWaitMs;
+    private int _followUpCount;
     private bool _speechSeen;
     private DateTime _wakeAt;
     private DateTime _lastSpeechAt;
@@ -72,6 +75,7 @@ public sealed class VoiceEngine : IDisposable
 
     public EngineState State { get { lock (_gate) return _state; } }
     public bool UserPaused => _userPaused;
+    public bool FollowUpActive { get { lock (_gate) return _followUp; } }
 
     public VoiceEngine(AppSettings settings)
     {
@@ -261,6 +265,8 @@ public sealed class VoiceEngine : IDisposable
     {
         // called under _gate from audio thread
         _wakeCount++;
+        _followUp = false;
+        _followUpWaitMs = 0;
         _state = EngineState.Woken;
         _wakeAt = DateTime.UtcNow;
         _lastSpeechAt = DateTime.UtcNow;
@@ -282,6 +288,51 @@ public sealed class VoiceEngine : IDisposable
         RaiseState(EngineState.Woken, "我在听…");
     }
 
+    /// <summary>
+    /// 模型回复带续听标记、且回复播放结束后，由 TrayContext 调用：不经过唤醒词，直接把引擎切到
+    /// Woken（聆听中）。5 秒内没有语音或用户说「不用了 / 算了」等停止词就结束；说了后续指令则
+    /// 照常识别并投递给同一个语音会话。
+    /// </summary>
+    public bool BeginFollowUp(int waitMs = 0)
+    {
+        var effectiveWait = waitMs > 0 ? waitMs : (_s.FollowUpWaitMs > 0 ? _s.FollowUpWaitMs : 5000);
+        lock (_gate)
+        {
+            if (_disposed || _userPaused || _yielding || _ttsSpeaking)
+            {
+                Log.Info($"follow-up not started: busy (paused={_userPaused}, yielding={_yielding}, tts={_ttsSpeaking})");
+                return false;
+            }
+            if (_state != EngineState.Listening && _state != EngineState.Showing)
+            {
+                Log.Info($"follow-up not started: state={_state}");
+                return false;
+            }
+            _followUpCount++;
+            _followUp = true;
+            _followUpWaitMs = effectiveWait;
+            _state = EngineState.Woken;
+            _wakeAt = DateTime.UtcNow;
+            _lastSpeechAt = DateTime.UtcNow;
+            _speechSeen = false;
+            _lastRms = 0;
+            _utt.Clear();
+            _ring.Clear();
+            _lastPartial = DateTime.MinValue;
+        }
+
+        ResetKws();
+        Interlocked.Exchange(ref _lastAsrUseTicks, DateTime.UtcNow.Ticks);
+        _ = Task.Run(() =>
+        {
+            try { EnsureAsr(); }
+            catch (Exception ex) { Log.Warn("ASR prewarm on follow-up failed: " + ex.Message); }
+        });
+        Log.Info($"FOLLOW-UP #{_followUpCount} listening started (no wake word; wait={effectiveWait}ms)");
+        RaiseState(EngineState.Woken, "继续聆听…");
+        return true;
+    }
+
     private void OnTick(object? _)
     {
         try
@@ -295,6 +346,8 @@ public sealed class VoiceEngine : IDisposable
                 double noise, rms;
                 bool speech;
                 double dur, silence;
+                bool followUp;
+                int followUpWait;
                 lock (_gate)
                 {
                     if (_state != EngineState.Woken) return;
@@ -303,6 +356,8 @@ public sealed class VoiceEngine : IDisposable
                     speech = _speechSeen;
                     dur = (now - _wakeAt).TotalMilliseconds;
                     silence = (now - _lastSpeechAt).TotalMilliseconds;
+                    followUp = _followUp;
+                    followUpWait = _followUpWaitMs > 0 ? _followUpWaitMs : 5000;
                 }
 
                 double thr = Math.Max(0.008, noise * 3.0);
@@ -330,10 +385,18 @@ public sealed class VoiceEngine : IDisposable
                     FinishUtterance();
                     return;
                 }
-                if (!speech && dur > _s.Vad.NoSpeechTimeoutMs)
+                if (!speech && dur > (followUp ? followUpWait : _s.Vad.NoSpeechTimeoutMs))
                 {
-                    Log.Info("no speech after wake - cancel");
-                    CancelUtterance("没听清，再叫一次我吧");
+                    if (followUp)
+                    {
+                        Log.Info($"FOLLOW-UP timeout: no speech in {followUpWait}ms -> end");
+                        CancelUtterance("没听到回应，先结束续听。");
+                    }
+                    else
+                    {
+                        Log.Info("no speech after wake - cancel");
+                        CancelUtterance("没听清，再叫一次我吧");
+                    }
                     return;
                 }
                 if (dur > _s.Vad.MaxUtteranceMs)
@@ -413,9 +476,11 @@ public sealed class VoiceEngine : IDisposable
     {
         float[] snapshot;
         int sr;
+        bool wasFollowUp;
         lock (_gate)
         {
             if (_state != EngineState.Woken) return;
+            wasFollowUp = _followUp;
             _state = EngineState.Recognizing;
             snapshot = _utt.ToArray();
             sr = _sampleRate;
@@ -446,12 +511,21 @@ public sealed class VoiceEngine : IDisposable
 
             if (string.IsNullOrWhiteSpace(clean))
             {
-                CancelUtterance(string.IsNullOrWhiteSpace(full) ? "没听清，再说一次吧" : full);
+                CancelUtterance(wasFollowUp ? "没听清，先结束续听。" : (string.IsNullOrWhiteSpace(full) ? "没听清，再说一次吧" : full));
+                return;
+            }
+
+            if (wasFollowUp && FollowUp.LooksLikeStopWord(clean, _s.FollowUpStopWords))
+            {
+                Log.Info($"FOLLOW-UP stop word: \"{clean}\" -> end without delivering");
+                CancelUtterance("好，那先不继续了。");
                 return;
             }
 
             lock (_gate)
             {
+                _followUp = false;
+                _followUpWaitMs = 0;
                 _state = EngineState.Showing;
                 _showAt = DateTime.UtcNow;
             }
@@ -464,6 +538,8 @@ public sealed class VoiceEngine : IDisposable
     {
         lock (_gate)
         {
+            _followUp = false;
+            _followUpWaitMs = 0;
             _state = EngineState.Showing;
             _showAt = DateTime.UtcNow;
         }
@@ -589,7 +665,9 @@ public sealed class VoiceEngine : IDisposable
 
     private void CheckYield()
     {
-        if (_disposed) return;
+        // 现在默认「完全共享麦克风」：不因任何其他应用占麦而暂停 KWS、也不抢麦/打断它。
+        // 只有用户显式把旧开关 yieldToOtherMicApps 设成 true 才启用旧的让路行为。
+        if (_disposed || !_s.YieldToOtherMicApps) return;
         bool other = false;
         string hits = "";
         try
@@ -647,12 +725,11 @@ public sealed class VoiceEngine : IDisposable
         }
     }
 
-    /// <summary>Runtime toggle from the tray menu: when false VoiceWake keeps listening while other
-    /// apps (screen recorder, meeting, etc.) capture the same mic - WASAPI shared mode allows it.</summary>
+    /// <summary>旧版让路开关（默认 false = 完全共享）。保持 API 兼容；新默认下 KWS 永远继续监听。</summary>
     public void SetYieldToOtherMicApps(bool enabled)
     {
         _s.YieldToOtherMicApps = enabled;
-        Log.Info(enabled ? "coexist mode OFF: will yield to other mic apps" : "coexist mode ON: keep listening with other mic apps");
+        Log.Info(enabled ? "mic sharing: yield-to-other-apps re-enabled (legacy)" : "mic sharing: fully shared (never yield)");
         CheckYield();
     }
 
@@ -670,7 +747,7 @@ public sealed class VoiceEngine : IDisposable
         lock (_gate)
         {
             _userPaused = paused;
-            if (paused) _state = EngineState.Paused;
+            if (paused) { _state = EngineState.Paused; _followUp = false; _followUpWaitMs = 0; }
             else if (_yielding) _state = EngineState.Yielding;
             else { _state = EngineState.Listening; _ring.Clear(); }
         }

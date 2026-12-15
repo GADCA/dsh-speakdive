@@ -46,6 +46,22 @@ const DEFAULTS = {
   classifierMaxTokens: 96,
   escalateAfterErrors: 2,        // 升档以来累计的 tool/result 错误数达到它就升一档
   escalateAfterSteps: 8,         // 升档以来走了这么多步还没完就升一档
+  // —— 自动续听 ——
+  // 模型只在“确实需要用户再回答/补充”时，在回复最后单独输出 [[FOLLOW_UP]]。
+  // 插件把标记剥掉（绝不进 reply.text，因此既不显示也不朗读），并写 followUp:true；
+  // VoiceWake 播完回复后据此自动开一轮 5 秒续听（无需唤醒词）。
+}
+
+// 自动续听标记解析：容错大小写、空格、全角括号和几个等价写法；正文中出现的全部剥掉。
+const FOLLOW_UP_RE = /\[\[\s*(?:FOLLOW[\s_-]?UP|FOLLOWUP|ASK[\s_-]?USER|CONTINUE[\s_-]?LISTEN|继续(?:聆听|对话))\s*\]\]|【【\s*(?:继续(?:聆听|对话)|FOLLOW[\s_-]?UP)\s*】】/gi
+
+/** @returns {{text: string, followUp: boolean}} */
+export function stripFollowUpMarker(raw) {
+  let text = String(raw ?? '')
+  let followUp = false
+  text = text.replace(FOLLOW_UP_RE, () => { followUp = true; return '' })
+  text = text.replace(/[ \t]+\r?\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim()
+  return { text, followUp }
 }
 
 // 只对「语音助手」会话生效的系统提示（通过 agent.ctx.systemPrompt.section 注册，按 agent 隔离）。
@@ -66,6 +82,15 @@ const VOICE_SYSTEM_PROMPT = [
   '- 失败就直说原因（以及试了什么），同样简短自然。',
   '- 日常提问或闲聊就正常简短回答。',
   '- 这是长期连续的同一个会话：记住前面做过什么，不要重复劳动。',
+  '',
+  '[自动续听标记 · 只在确实需要用户接着说时使用]',
+  '- 不是每一轮都续听。只有当你判断这一轮结束后，确实需要用户再回答/确认，或任务尚未完成、下一步要等用户给信息时：',
+  '  在回复最后另起一行，单独输出精确标记 [[FOLLOW_UP]]（不要加反引号，不要解释标记）。',
+  '- 典型情况：你向用户提了一个需要答复的问题；让用户在几个选项里选一个；任务做了一半，需要用户确认或补充信息。',
+  '- 如果这一轮已经完成、只是普通汇报/闲聊/失败说明，不需要用户继续输入：绝对不要输出这个标记，正常结束即可。',
+  '- 没有这个标记时，系统不会续听，会直接结束本轮并回到等待唤醒；所以只在确实需要用户接着说时才加，其他情况不用管。',
+  '- 一次回复最多输出一个标记。带标记的这轮回复仍按上面的口语风格，把问题或要用户接的话自然说出来；',
+  '  系统会隐藏并剥离 [[FOLLOW_UP]]，不会显示给用户，也不会朗读；用户会直接接着说，不需要再叫「你好小艺」。',
   '',
   '[速度要求] 用户对延迟很敏感，操作要快：',
   '- 用最少的 step 完成：能在一个 cua_run_code program 里连续 await 的调用就合并，别拆成多轮。',
@@ -487,13 +512,19 @@ export async function apply(ctx, rawConfig) {
   // 让胶囊再出来并朗读（TTS）。只写「completed」的轮次；只有工具调用没有文字的轮次不写。
   function writeReply(turnRef) {
     try {
-      const text = String(turnRef.lastText || '').trim()
-      if (!text) return
+      const parsed = stripFollowUpMarker(turnRef.lastText)
+      const text = parsed.text
+      const followUp = parsed.followUp
+      if (!text) {
+        if (followUp) log(`reply had FOLLOW_UP marker but no visible text; ignored (turn ${turnRef.turn})`)
+        return
+      }
       const rec = {
         id: `turn-${turnRef.turn}-${Date.now()}`,
         sessionId: state.sessionId,
         turn: turnRef.turn,
         text,
+        followUp,
         at: new Date().toISOString(),
         effort: turnRef.effort || null,
         durationMs: Date.now() - turnRef.t0,
@@ -501,7 +532,7 @@ export async function apply(ctx, rawConfig) {
       const target = path.join(stateDir, 'reply.json')
       fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
       fs.renameSync(target + '.tmp', target)
-      log(`reply -> ${JSON.stringify(text.slice(0, 120))} (turn ${turnRef.turn}, ${rec.durationMs}ms)`)
+      log(`reply -> ${JSON.stringify(text.slice(0, 120))} (turn ${turnRef.turn}, followUp=${followUp}, ${rec.durationMs}ms)`)
     } catch (e) { log('writeReply failed: ' + e.message) }
   }
 

@@ -15,7 +15,7 @@
 | 需要 | 说明 |
 |---|---|
 | Windows 11 x64 | 实测 Windows 11（26300）；Win10 理论可但未测 |
-| [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) | 构建需要；只运行发布版的话装 .NET 8 Desktop Runtime 即可 |
+| .NET 8 | **默认不需要 SDK**：预编译 VoiceWake 在已有 .NET 8 Desktop Runtime 时约 9MB，没有时 `setup.ps1` 自动用自带运行时的 ~74MB self-contained 包；仅 `-FromSource` 源码构建时才需要 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) |
 | Python 3.9–3.14 | TTS 用（实测 3.13）；`scripts/setup.ps1` 会 `pip install` edge-tts |
 | [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/) 桌面版 | 实测 **0.3.0-rc.2**；需要有 CUA（computer use）和 `cordis` agent preset、plugin manager |
 | 可用模型 | **能看图、支持 reasoning effort**。实测 `deepseek-v4.1-flash-1214`（DeepSeek V4.1 Flash 1214，computer use 是它的重点能力）；已登录 DeepSeek 账号或模型提供方 |
@@ -31,7 +31,7 @@ cd DeepSpeak
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 ```
 
-`setup.ps1` 等价于依次执行下面三步（可单独跑）：
+`setup.ps1` 默认依次执行：① 下载模型 → ② 安装 edge-tts → ③ **下载预编译 VoiceWake**（从 latest release；不需要 .NET SDK、不需要 NuGet 还原）。等价的单步命令如下：
 
 ```powershell
 # ① 从官方源下载两个模型到 models\（约 260MB，不进 Git）
@@ -40,9 +40,17 @@ powershell -ExecutionPolicy Bypass -File scripts\download-models.ps1
 # ② 安装 edge-tts（从固定 commit；PyPI 7.4.2 有 403 问题）
 python -m pip install -r scripts\requirements-tts.txt
 
-# ③ 构建 → dist\VoiceWake\VoiceWake.exe
-powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
+# ③ 下载预编译包 → dist\VoiceWake\VoiceWake.exe（快；无需 SDK/NuGet）
+#    一般直接用 setup.ps1；如只想单独做这一步，可看 release 里的 VoiceWake-win-x64.zip
+
+# 可选：从源码构建（需要 .NET 8 SDK；首次 NuGet restore 可能数分钟）
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -FromSource
 ```
+
+**安装慢在哪**：.NET 8 SDK 获取 + NuGet restore 是最容易拖到 20–30 分钟的两步；默认快路径已跳过。
+上游 `org.k2fsa.sherpa.onnx` 会拉全平台 runtime（约 330MB，实际只用 win-x64），
+所以源码构建首次还原偏慢。模型 265MB 慢时可加 `-HfBase https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main`；
+下载中断后重跑会续传。运行期 Edge-TTS 约 5–20 秒/条，属于网络延迟，不是安装卡住。
 
 模型清单（下载脚本会自动处理）：
 
@@ -140,8 +148,10 @@ workspacePath: 'D:/DeepSpeak'
 | `vad.silenceMs` | `800` | 停顿多久算说完 |
 | `vad.maxUtteranceMs` | `20000` | 最长一句 |
 | `vad.noSpeechTimeoutMs` | `5000` | 唤醒后多久没说话就取消 |
-| `yieldToOtherMicApps` | `true` | 自动让路总开关；`false` = 与所有应用共用麦克风 |
-| `yieldOnlyProcesses` | `["shandianshuo"]` | 只对这些进程名让路（不含 `.exe`；空数组 = 所有应用）。录屏/会议软件不在名单内，默认与 VoiceWake 共存（WASAPI 共享模式） |
+| `followUpWaitMs` | `5000` | 模型带 `[[FOLLOW_UP]]` 时自动续听窗的等待时长（毫秒） |
+| `followUpStopWords` | 常见停止词列表 | 续听时额外停止词；内置识别「不用继续对话了 / 取消 / 停止 / 先这样…」等变体 |
+| `yieldToOtherMicApps` | `false` | 旧版「让路」开关；默认完全共享（任何应用占麦时 KWS 都继续监听、不抢麦、不打断） |
+| `yieldOnlyProcesses` | `[]` | 仅旧让路开关开启时才生效；默认空 |
 | `playCueSound` | `true` | 唤醒提示音（`data\wake-chime.wav`，第一次自动生成） |
 | `overlayMs` | `6000` | 「已识别」胶囊停留时长 |
 | `asrIdleMinutes` | `5` | ASR 空闲多少分钟卸载（0=不卸载） |
@@ -173,19 +183,17 @@ workspacePath: 'D:/DeepSpeak'
 ## 6. 常见问题
 
 **唤醒没反应 / 不弹胶囊**
-- 看 `logs\voicewake.*.log` 是否在监听；确认麦克风没被其它程序独占（我们用共享模式；
-  若 `yieldOnlyProcesses` 名单里的程序正在录音，会显示「让路中」并在其停止后自动恢复）。
+- 看 `logs\voicewake.*.log` 是否在监听；默认用 WASAPI **共享模式**与其他应用共用麦克风，
+  不会因闪电说/录屏/会议占麦而让路。若麦克风被别的程序设成**独占**，共享采集会失败，请把对方改回共享模式。
 - `models\sherpa-onnx-kws-...` 是否存在、文件是否齐（`scripts\download-models.ps1 -Force`）。
 - 调低 `kws.threshold`（例如 0.15）再试；或换 `config\keywords.txt` 为一个你读得更顺的词。
 
-**录屏 / 会议时 VoiceWake 一直「让路中」、不响应唤醒**
-- VoiceWake 用的是 WASAPI **共享模式**采集，正常可以和录屏软件、会议软件同时用麦克风。
-  旧逻辑会对任何占麦的应用让路；现在默认只对 `yieldOnlyProcesses` 里的「闪电说」让路。
-- 日志 `yield: another app is capturing the mic [xxx (pid=...)]` 的方括号里就是占麦程序；
-  如果它是你希望共存的录屏软件，从 `yieldOnlyProcesses` 里删掉它，或直接打开托盘菜单
-  **「录屏时也监听（关闭自动让路）」**（等价于把 `yieldToOtherMicApps` 设为 `false`，重启后恢复默认）。
-- 若录屏软件把麦克风设为「独占模式」，共享采集会失败：在录屏软件的音频设置里改用共享模式，
-  或关闭它的麦克风（只录系统声音）。
+**闪电说 / 录屏 / 会议占用麦克风时，VoiceWake 怎么工作**
+- 默认完全共享：VoiceWake 用 WASAPI **共享模式**只监听唤醒词「你好小艺」，不抢麦、不打断对方，
+  也不因闪电说占麦而暂停 KWS（`yieldToOtherMicApps` 默认 `false`、`yieldOnlyProcesses` 默认 `[]`）。
+  听到唤醒词后才开始正常录音/识别/执行。旧版 `yield: ...` 日志默认不再出现。
+- 若录屏软件把麦克风设为「独占模式」，共享采集会失败：在录屏软件里改回共享模式，或关闭它的麦克风。
+- 闪电说录音时可能把**系统输出**静音（不是麦克风共享的问题）：这时回复可能没声音，先解除系统静音/等它结束录音。
 
 **说了话但没有交给 DeepSeek**
 - `data\voice-bridge\bridge.log` 有没有 `delivered cmd-...`？没有 → 插件没装好/没启用，看第 3 步。
@@ -200,7 +208,7 @@ workspacePath: 'D:/DeepSpeak'
 - DeepSeek Harness 的回复是否为空？纯工具调用轮次不会触发朗读。
 - **整个系统都没声音**：一些语音输入软件（如「闪电说」）录音时会把默认输出设备静音（mute=true / vol=0），
   正常结束录音会恢复；如果它卡死就会一直静音。检查系统音量/输出设备，必要时结束卡住的录音进程并取消静音
-  （VoiceWake 日志里的 `yield: another app is capturing the mic` 可以帮你判断谁在占用麦克风）。
+  （VoiceWake 默认不再让路；它仍会照常监听唤醒词）。
 
 **弹了授权 / 没权限操作**
 - 语音会话应自动 `danger-full-access` + 自动同意 CUA 应用授权；若你改过 `permissionPreset` 或

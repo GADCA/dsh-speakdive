@@ -67,8 +67,10 @@ public sealed class AppSettings
     public KwsSettings Kws { get; set; } = new();
     public AsrSettings Asr { get; set; } = new();
     public VadSettings Vad { get; set; } = new();
-    public bool YieldToOtherMicApps { get; set; } = true;
-    /// <summary>只对这些进程名让路（不含 .exe；空数组 = 所有应用）。录屏时想同时监听：把录屏进程排除即可。</summary>
+    /// <summary>旧版「让路」开关，默认关闭：VoiceWake 以 WASAPI 共享模式与其他应用完全共享麦克风，
+    /// 不抢麦、不中断其他应用，也不在自己的 KWS 上主动暂停。</summary>
+    public bool YieldToOtherMicApps { get; set; } = false;
+    /// <summary>仅当 YieldToOtherMicApps=true 时生效的旧版名单；默认空。</summary>
     public string[] YieldOnlyProcesses { get; set; } = Array.Empty<string>();
     public bool PlayCueSound { get; set; } = true;
     public int OverlayMs { get; set; } = 6000;
@@ -79,6 +81,10 @@ public sealed class AppSettings
     public string TtsVoice { get; set; } = "zh-CN-XiaoxiaoNeural";
     public string TtsRate { get; set; } = "+0%";
     public string TtsPython { get; set; } = "";
+    /// <summary>模型回复带 [[FOLLOW_UP]] 时，播完回复后自动开续听窗的等待时长（毫秒，默认 5 秒）。</summary>
+    public int FollowUpWaitMs { get; set; } = 5000;
+    /// <summary>续听时额外的「停止词」；内置还识别 不用了 / 算了 / 取消 / 停止 … 的常见变体。</summary>
+    public string[] FollowUpStopWords { get; set; } = { "不用了", "不用", "算了", "取消", "停止", "不需要了", "没事了", "先这样", "结束" };
 
     public static readonly JsonSerializerOptions JsonOpts = new()
     {

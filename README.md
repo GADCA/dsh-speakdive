@@ -39,10 +39,11 @@
 - **本地语音识别**：唤醒后 SenseVoice 离线转写，自适应 VAD 自动判停，胶囊实时显示转写文本。
 - **操作任意软件**：通过 DeepSeek Harness 的 computer use 看屏、点击、输入、运行 PowerShell / 文件工具。
 - **语音回复**：任务结束后胶囊再次出现，用 Edge-TTS（默认晓晓 `zh-CN-XiaoxiaoNeural`）按句合成并朗读回复。
+- **自动续听（follow-up）**：只有助手判断「确实需要用户再回答 / 补充下一步」时，才会在回复末尾附一个隐藏标记 `[[FOLLOW_UP]]`（不会显示在回复胶囊里，也不会被朗读）。回复播完后自动再开一轮 5 秒聆听窗，**不用再叫唤醒词**；5 秒没说话，或说「不用了 / 算了 / 取消…」等停止词就结束，否则用户可以直接接着说下一条。**没带标记就正常结束、不续听**。
 - **成本控制**：只有唤醒后才调用模型；每条指令先判档（low / high / max），步数或错误达到阈值后自动升档。
 - **长期记忆**：只记录用户明确要求记的事实；按指令召回相关条目注入当前消息，不常驻 system prompt。
 - **免手动权限**：只为「语音助手」会话开启 `danger-full-access` 与 CUA 应用授权自动同意。
-- **麦克风礼让 / 录屏共存**：只对语音输入法「闪电说」自动让路（`yieldOnlyProcesses`）；录屏、会议等应用共用麦克风时继续监听（WASAPI 共享模式）。托盘菜单提供「录屏时也监听（关闭自动让路）」开关；空闲 5 分钟自动卸载 ASR（约 400MB → 130MB）。
+- **麦克风完全共享**：与「闪电说」、录屏、会议等任何应用共用麦克风（WASAPI 共享模式）——不抢麦、不打断对方，也不因别家占麦而暂停 KWS。始终只监听唤醒词「你好小艺」，听到后再正常运行；空闲 5 分钟自动卸载 ASR（约 400MB → 130MB）。
 - **可配置**：唤醒词与阈值、TTS 音色与语速、思考档位与升档阈值、授权策略均可通过配置调整。
 
 ## 界面预览
@@ -67,7 +68,7 @@
 
 ## 安装
 
-> 环境要求：Windows 11 x64；.NET 8 SDK；Python 3.9–3.14；DeepSeek Harness 桌面版 0.3.0-rc.2（已登录，具备 CUA 与可看图的模型）；麦克风与扬声器。完整要求见下方「系统要求」。
+> 环境要求：Windows 11 x64；Python 3.9–3.14（TTS）；DeepSeek Harness 桌面版 0.3.0-rc.2（已登录，具备 CUA 与可看图的模型）；麦克风与扬声器。**默认安装不需要 .NET SDK**：`setup.ps1` 会下载预编译 VoiceWake，直接跳过 SDK 下载与 NuGet 还原；只有显式 `-FromSource` 才需要 .NET 8 SDK。完整要求见下方「系统要求」。
 
 ### 方式一：发给 AI Agent 自动安装（推荐）
 
@@ -83,9 +84,21 @@
 git clone https://github.com/GADCA/DeepSpeak.git
 cd DeepSpeak
 
-# 1) 下载模型（约 260MB）→ 2) 安装 edge-tts → 3) 构建 VoiceWake
+# 默认快路径：模型 (~265MB) + edge-tts + 预编译 VoiceWake（约 9MB；不需要 .NET SDK / NuGet）
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+
+# 可选：从源码构建（需要 .NET 8 SDK；首次 NuGet restore 可能较慢）
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -FromSource
 ```
+
+`setup.ps1` 默认会：
+
+- 下载两个模型；
+- `pip install` 固定 commit 的 edge-tts；
+- 从 [latest release](https://github.com/GADCA/DeepSpeak/releases/latest) 下载预编译 VoiceWake 到 `dist\VoiceWake\`：
+  - 已有 .NET 8 Desktop Runtime → `VoiceWake-win-x64.zip`（~9 MB）；
+  - 没有检测到 Desktop Runtime → 自动改用 `VoiceWake-selfcontained-win-x64.zip`（~74 MB，自带运行时，**不需要安装 .NET**）；
+- 预编译下载失败时才回退到源码构建（此时才需要 .NET SDK）。
 
 等价的三个步骤，也可以单独执行：
 
@@ -94,6 +107,8 @@ powershell -ExecutionPolicy Bypass -File scripts\download-models.ps1
 python -m pip install -r scripts\requirements-tts.txt
 powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 ```
+
+> 预编译包由当前仓库源码构建（win-x64），包含 sherpa-onnx (Apache-2.0)、NAudio (MIT) 等第三方二进制；许可文本随 Release 一并提供。模型不打进包，仍由脚本从官方源下载（见下表）。
 
 模型不进入 Git，由脚本从官方源下载：
 
@@ -112,12 +127,27 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 `https://gadca.github.io/DeepSpeak/market/index.json` → 搜索 **DeepSpeak voice bridge** → 安装。
 该索引只包含语音桥插件；VoiceWake、模型和 edge-tts 仍需按上文执行 `scripts\setup.ps1`。
 
+### 安装耗时与常见卡点
+
+这些是另一台干净的 Windows 11 机器按本 README 安装后排查出的卡点；默认快路径已经避开其中最耗时的两项。
+
+| 卡点 | 耗时 / 原因 | 解决方案 |
+|---|---|---|
+| .NET 8 SDK 下载 + NuGet 还原 | **旧路径的最大头，可占 20–30 分钟安装的大部分** | 默认快路径**不需要 SDK、不需要 NuGet**（`setup.ps1` 直接下载预编译 VoiceWake）。只有 `-FromSource` 才构建源码：Microsoft 直连下载可能很慢，请从 Visual Studio 官方 CDN 下 SDK zip 或 `winget install Microsoft.DotNet.SDK.8`，解压到 `%USERPROFILE%\.dotnet8`（`publish.ps1` 会自动找到），也可以 `-Dotnet <path>` 指定。 |
+| NuGet restore 体积大 | 首次可能数分钟；上游 `org.k2fsa.sherpa.onnx` meta 包把 Android / Linux / macOS / Windows 各平台 runtime 都列为依赖（缓存全量约 330 MB，实际只用 win-x64 31 MB） | 用预编译包可直接跳过；源码构建时首次还原只能等（之后有缓存）。 |
+| 模型 ~265 MB 下载慢 / 中断 | 网络而定，可能 5–15 分钟 | 重跑 `download-models.ps1` 会断点续传；HuggingFace 慢时加 `-HfBase 'https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main'`；KWS 也可用 `-KwsUrl <镜像地址>`。 |
+| `edge-tts` 安装 | 约 1.4 MB 依赖，通常很快 | 固定了含 v2-token 修复的 commit；若 GitHub archive 抽风，重跑 `python -m pip install -r scripts\requirements-tts.txt`。 |
+| TTS 回复很慢 | **运行期**约 5–20 秒/条，长回复更慢（实测 7s / 6s / 19s；最长一轮从唤醒到播完 ~31s），走 Edge-TTS 网络，不是安装卡住 | 提示词已限制回复 10–30 字、最多两句；回复越短越快；命中的句子会缓存；也可临时设 `ttsEnabled: false`（只显文字、不朗读）。 |
+| 日志正常但系统没声音 | 闪电说等语音输入法**录音时会把系统输出设备静音**（`mute=True`），这是它自身行为 | 先检查/解除系统静音（例如任务栏音量图标或音量合成器）。VoiceWake 不抢麦、也不会暂停监听。 |
+| 安全边界 | 语音会话默认 `danger-full-access` + CUA 自动同意，约等于你本人权限 | **不在电脑旁时请暂停监听或退出 VoiceWake**；需要更保守可改 `permissionPreset` / 关闭 `autoApproveCuaAccess`（见“安全与隐私”）。 |
+
 ### 系统要求
 
 | 项目 | 要求 |
 |---|---|
 | 操作系统 | Windows 11 x64（实测 26300） |
-| 运行时 | [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)（构建）；[Python 3.9–3.14](https://www.python.org/downloads/)（TTS） |
+| VoiceWake 运行 | 默认用预编译包，**不需要 SDK**：[已有 .NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) 时下 9 MB 版，否则 `setup.ps1` 自动下 74 MB self-contained 版；仅 `-FromSource` 构建时需要 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) |
+| Python | [Python 3.9–3.14](https://www.python.org/downloads/)（仅 Edge-TTS 语音回复需要） |
 | Agent 宿主 | [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/) 桌面版（实测 0.3.0-rc.2，需 CUA、`cordis` preset、plugin manager） |
 | 模型 | 能看图、支持 reasoning effort；实测 DeepSeek V4.1 Flash 1214（`deepseek-v4.1-flash-1214`），已登录账号或配置好 provider |
 | 硬件 | 麦克风 + 扬声器；无需 GPU。模型约 260MB，内存峰值约 500MB |
@@ -142,8 +172,10 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 | `wakeWord` / `keywordsFile` | `你好小艺` / `config/keywords.txt` | 唤醒词及拼音 token 表 |
 | `kws.threshold` / `kws.score` | `0.25` / `1.0` | 越低越容易唤醒，误触也越多 |
 | `vad.silenceMs` | `800` | 静音判停时长 |
-| `yieldToOtherMicApps` | `true` | 自动让路总开关；`false` = 与所有应用共用麦克风 |
-| `yieldOnlyProcesses` | `["shandianshuo"]` | 只对这些进程名让路（空数组 = 所有应用）；录屏软件不在名单内，默认与 VoiceWake 共存 |
+| `followUpWaitMs` | `5000` | 模型带 `[[FOLLOW_UP]]` 时，自动续听窗的等待时长（毫秒）；超时自动结束 |
+| `followUpStopWords` | 常见停止词列表 | 续听时额外停止词；内置还会识别 不用继续对话了 / 取消 / 停止 / 先这样 … 的常见变体 |
+| `yieldToOtherMicApps` | `false` | 旧版「让路」开关；默认关闭 = 与所有应用完全共享麦克风，任何应用占麦时 KWS 都继续监听 |
+| `yieldOnlyProcesses` | `[]` | 仅旧让路开关开启时才生效；默认空 |
 | `asrIdleMinutes` | `5` | ASR 空闲卸载时间（0 = 不卸载） |
 | `ttsEnabled` / `ttsVoice` / `ttsRate` | `true` / `zh-CN-XiaoxiaoNeural` / `+0%` | 回复朗读开关、音色、语速 |
 | `ttsPython` | `""` | 指定 python.exe 路径；空 = 自动查找 |
@@ -158,7 +190,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
   -> VoiceWake：VAD 判停 + SenseVoice 本地转写 -> data/inbox/cmd-*.json
   -> DSH 插件：轻量 LLM 判档 + 记忆召回 -> 固定会话「语音助手」
   -> DeepSeek V4.1 Flash 1214 + CUA：截图、点击、输入、PowerShell
-  -> turn/end -> reply.json -> 胶囊再现 + Edge-TTS 晓晓朗读
+  -> turn/end -> reply.json（带 followUp 标记 → 朗读完后自动续听 5 秒）-> 胶囊再现 + Edge-TTS 晓晓朗读
 ```
 
 模块与目录：
@@ -171,8 +203,9 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 ## 安全与隐私
 
 - 默认配置下，「语音助手」会话是 **`danger-full-access` + 免审批**，并自动同意 CUA 的
-  「Allow for this session」。它能做的约等于你本人能做的。要收紧：把 `permissionPreset` 改为
-  `workspace-write`，把 `autoApproveCuaAccess` 设为 `false`。
+  「Allow for this session」。它能做的约等于你本人能做的。**不在电脑旁时请暂停监听或退出
+  VoiceWake**（托盘菜单即可）；要收紧：把 `permissionPreset` 改为 `workspace-write`，
+  把 `autoApproveCuaAccess` 设为 `false`。
 - 唤醒词检测与 ASR 在本机离线完成。唤醒后的转写文本和 CUA 截图会发送给你配置的模型提供方；
   TTS 开启时，回复文本会发送给 Microsoft Edge Read Aloud 服务。不需要可设 `ttsEnabled: false`。
 - `data/` 与 `logs/` 包含转写、记忆、日志和缓存，均为明文且已被 `.gitignore` 排除，不要提交。
@@ -182,7 +215,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 
 - 唤醒词：TTS 正样本 7/7 命中，负样本 0/8 误报（干净音频基线）。
 - 简单指令：判档约 0.3s + 模型约 0.7–0.9s；打开窗口类 CUA 操作约 5.7s；长任务实测 33 步 / 102s，过程中自动升档。
-- TTS 一条 1.3 秒的回复，从回复生成到播完约 5.7s（含合成与播放）。
+- TTS 延迟取决于 Edge-TTS 网络：短回复实测 5–7s 播完；长回复可达 19s，最长一轮从唤醒到播完约 31s；回复越短越快。
 - 长任务整体仍是「截图→模型→动作」的秒级循环，不是实时视频流方案。
 - 仅支持 Windows 11；UAC 安全桌面、DRM 受保护窗口可能无法操作。
 - 这是原型：没有安装器与 GUI 配置页；单机实测，未做多机兼容性测试。
@@ -196,6 +229,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 - [docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md) — 给 AI Agent 的安装与验收手册
 - [docs/DESIGN-NOTES.md](docs/DESIGN-NOTES.md) — 架构决策与踩坑记录
 - [docs/TESTING.md](docs/TESTING.md) — 实机验证数据
+- [docs/FOLLOWUP_TEST.md](docs/FOLLOWUP_TEST.md) — 自动续听（`[[FOLLOW_UP]]`）的测试方案与实测记录
 - [docs/PUBLISHING.md](docs/PUBLISHING.md) — DSH 插件索引与官方市场现状
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 参与贡献
 - [AGENTS.md](AGENTS.md) — 给 AI 的仓库入口说明

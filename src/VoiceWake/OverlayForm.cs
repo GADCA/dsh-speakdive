@@ -328,6 +328,16 @@ public sealed class OverlayForm : Form
         ShowNow();
     }
 
+    /// <summary>自动续听：同一套聆听窗（不响铃、不用唤醒词），提示用户直接接着说。</summary>
+    public void ShowFollowUp()
+    {
+        _mode = Mode.Listening;
+        _title = "继续聆听";
+        _subtitle = "直接说 · 不用唤醒";
+        _phase = 0;
+        ShowNow();
+    }
+
     public void ShowThinking()
     {
         _mode = Mode.Thinking;
