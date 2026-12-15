@@ -1,4 +1,4 @@
-# DeepSpeak - one-command setup for a fresh Windows checkout.
+﻿# DeepSpeak - one-command setup for a fresh Windows checkout.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 #
