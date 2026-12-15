@@ -1,4 +1,4 @@
-﻿# dsh-speakdive - build & publish VoiceWake (framework-dependent, win-x64).
+﻿# DeepSpeak - build & publish VoiceWake (framework-dependent, win-x64).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
