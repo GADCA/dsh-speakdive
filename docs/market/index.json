@@ -1,0 +1,46 @@
+{
+  "format": 1,
+  "title": {
+    "en": "DeepSpeak",
+    "zh": "DeepSpeak"
+  },
+  "description": {
+    "en": "Voice-first, always-on computer use for DeepSeek Harness (Windows).",
+    "zh": "面向 DeepSeek Harness 的 Windows 常驻语音 computer-use 插件索引。"
+  },
+  "plugins": [
+    {
+      "name": "@local/voice-wake-bridge",
+      "title": {
+        "en": "DeepSpeak voice bridge",
+        "zh": "DeepSpeak 语音唤醒桥"
+      },
+      "description": {
+        "en": "Watches VoiceWake's inbox and delivers every recognized voice command into a persistent DSH session. The session runs computer use for you and its reply is spoken back through Edge-TTS. Requires the DeepSpeak VoiceWake app and local models (one-click setup in the repo).",
+        "zh": "监听 VoiceWake 的 inbox，把每条语音指令送进固定的 DSH 会话并用 computer use 执行；干完活后回复会由 Edge-TTS 晓晓念出来。还需要 DeepSpeak 的 VoiceWake 程序与本地模型（仓库内一键脚本）。"
+      },
+      "icon": "icon.svg",
+      "author": "DeepSpeak contributors",
+      "homepage": "https://github.com/GADCA/DeepSpeak",
+      "repository": {
+        "url": "https://github.com/GADCA/DeepSpeak",
+        "directory": "dsh-voice-bridge"
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1797342425,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/GADCA/DeepSpeak",
+            "commit": "3ba917d36f6b960a65b568f899f917b2b2a8ea94",
+            "path": "dsh-voice-bridge"
+          },
+          "engines": {
+            "dsh": "^0.3.0-rc.2"
+          }
+        }
+      ]
+    }
+  ]
+}
