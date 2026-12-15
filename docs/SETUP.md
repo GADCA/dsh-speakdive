@@ -186,6 +186,9 @@ workspacePath: 'D:/DeepSpeak'
   若 403：`python -m pip install -r scripts\requirements-tts.txt`（必须这个 commit，PyPI 7.4.2 会 403）。
 - `ttsPython` 指到你装 edge-tts 的那个 python；`python -c "import edge_tts"` 应成功。
 - DeepSeek Harness 的回复是否为空？纯工具调用轮次不会触发朗读。
+- **整个系统都没声音**：一些语音输入软件（如「闪电说」）录音时会把默认输出设备静音（mute=true / vol=0），
+  正常结束录音会恢复；如果它卡死就会一直静音。检查系统音量/输出设备，必要时结束卡住的录音进程并取消静音
+  （VoiceWake 日志里的 `yield: another app is capturing the mic` 可以帮你判断谁在占用麦克风）。
 
 **弹了授权 / 没权限操作**
 - 语音会话应自动 `danger-full-access` + 自动同意 CUA 应用授权；若你改过 `permissionPreset` 或
