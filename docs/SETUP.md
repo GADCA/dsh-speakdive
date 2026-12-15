@@ -140,7 +140,8 @@ workspacePath: 'D:/DeepSpeak'
 | `vad.silenceMs` | `800` | 停顿多久算说完 |
 | `vad.maxUtteranceMs` | `20000` | 最长一句 |
 | `vad.noSpeechTimeoutMs` | `5000` | 唤醒后多久没说话就取消 |
-| `yieldToOtherMicApps` | `true` | 别的应用（如语音输入法）在录音时自动让路 |
+| `yieldToOtherMicApps` | `true` | 自动让路总开关；`false` = 与所有应用共用麦克风 |
+| `yieldOnlyProcesses` | `["shandianshuo"]` | 只对这些进程名让路（不含 `.exe`；空数组 = 所有应用）。录屏/会议软件不在名单内，默认与 VoiceWake 共存（WASAPI 共享模式） |
 | `playCueSound` | `true` | 唤醒提示音（`data\wake-chime.wav`，第一次自动生成） |
 | `overlayMs` | `6000` | 「已识别」胶囊停留时长 |
 | `asrIdleMinutes` | `5` | ASR 空闲多少分钟卸载（0=不卸载） |
@@ -173,9 +174,18 @@ workspacePath: 'D:/DeepSpeak'
 
 **唤醒没反应 / 不弹胶囊**
 - 看 `logs\voicewake.*.log` 是否在监听；确认麦克风没被其它程序独占（我们用共享模式；
-  若别的程序正在录音，会显示「让路中」并在其停止后自动恢复）。
+  若 `yieldOnlyProcesses` 名单里的程序正在录音，会显示「让路中」并在其停止后自动恢复）。
 - `models\sherpa-onnx-kws-...` 是否存在、文件是否齐（`scripts\download-models.ps1 -Force`）。
 - 调低 `kws.threshold`（例如 0.15）再试；或换 `config\keywords.txt` 为一个你读得更顺的词。
+
+**录屏 / 会议时 VoiceWake 一直「让路中」、不响应唤醒**
+- VoiceWake 用的是 WASAPI **共享模式**采集，正常可以和录屏软件、会议软件同时用麦克风。
+  旧逻辑会对任何占麦的应用让路；现在默认只对 `yieldOnlyProcesses` 里的「闪电说」让路。
+- 日志 `yield: another app is capturing the mic [xxx (pid=...)]` 的方括号里就是占麦程序；
+  如果它是你希望共存的录屏软件，从 `yieldOnlyProcesses` 里删掉它，或直接打开托盘菜单
+  **「录屏时也监听（关闭自动让路）」**（等价于把 `yieldToOtherMicApps` 设为 `false`，重启后恢复默认）。
+- 若录屏软件把麦克风设为「独占模式」，共享采集会失败：在录屏软件的音频设置里改用共享模式，
+  或关闭它的麦克风（只录系统声音）。
 
 **说了话但没有交给 DeepSeek**
 - `data\voice-bridge\bridge.log` 有没有 `delivered cmd-...`？没有 → 插件没装好/没启用，看第 3 步。

@@ -220,6 +220,7 @@ Report what you changed, the concrete evidence (log lines), and anything the use
 | `bridge.log` never appears | DSH not running / plugin not enabled / wrong DSH profile. Recheck step 2. |
 | `bridge.log` shows a different inbox | Set `inboxDir`/`stateDir`/`workspacePath` in `cordis.patch.yml` and reload |
 | VoiceWake log repeats `yield: another app is capturing the mic` | Another app is recording (e.g. 闪电说). Close/stop it; it may also mute system audio while recording. |
+| VoiceWake says `yield` / 让路中 during screen recording | Default yield only applies to processes in `settings.json` → `yieldOnlyProcesses` (repo default: `["shandianshuo"]`). If the recorder is in that list, remove it; or enable the tray item 「录屏时也监听（关闭自动让路）」 / set `yieldToOtherMicApps: false`. The `[name (pid=…)]` in the yield log tells you which app holds the mic. The recorder must capture in shared mode, not exclusive. |
 | Reply text appears but no sound | Check `voicewake.*.log` for `tts speak failed`; test helper: `python scripts\edge_tts_helper.py --voice zh-CN-XiaoxiaoNeural --rate +0% --text-file <utf8.txt> --out <out.mp3>`; check Windows output device not muted and `ttsPython` points to the right Python |
 | DSH asks for permissions | The plugin auto-approves only the 「语音助手」 session's CUA app card. If you changed `permissionPreset`/`autoApproveCuaAccess`, restore defaults or approve in DSH. |
 | User hears no beep/overlay | Check tray icon, microphone not muted, `kws.threshold`; see docs/SETUP.md troubleshooting |

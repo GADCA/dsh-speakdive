@@ -25,6 +25,7 @@
     "minSpeechMs": 150
   },
   "yieldToOtherMicApps": true,
+  "yieldOnlyProcesses": ["shandianshuo"],
   "playCueSound": true,
   "overlayMs": 6000,
   "asrIdleMinutes": 5,

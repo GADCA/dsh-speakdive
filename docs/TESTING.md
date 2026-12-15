@@ -271,3 +271,15 @@ v7–v9 重写绘制：
 - `AppConfig.JsonOpts` 加 `PropertyNameCaseInsensitive=true`：修掉 settings.json（camelCase）此前从未被读入的问题。
 
 机制、状态文件、安全边界与手动控制见 [DESIGN-NOTES.md](DESIGN-NOTES.md)。
+
+## 9. 录屏共存（2026-12-15 22:18）
+
+- 旧行为：`CheckYield` 对任何其它 `AudioSessionStateActive` 的 capture session 都让路；录屏软件一用麦克风，
+  VoiceWake 就进入「让路中」并暂停 KWS。
+- 新行为：`settings.json` → `yieldOnlyProcesses`（`["shandianshuo"]`）只对「闪电说」让路；其它程序
+  （录屏、会议）占用麦克风时继续监听（WASAPI 共享模式）。托盘菜单新增「录屏时也监听（关闭自动让路）」
+  可一键关闭全部自动让路（`yieldToOtherMicApps=false`）；让路日志会带占麦进程名 `[name (pid=…)]`。
+- 验证（22:18）：用 `spike/KwsSpike mic --seconds 12` 作第二个共享采集进程：
+  - 改前：KwsSpike 一开麦 → `yield: another app is capturing the mic -> pausing KWS` → 结束才恢复；
+  - 改后：KwsSpike 占麦 12s 期间**没有 yield**；同时用系统 TTS 播「你好小艺」→ `WAKE #1 keyword matched`
+    → ASR 正确转写「你好，小艺。」（command 为空，正常取消）。

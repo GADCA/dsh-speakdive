@@ -42,7 +42,7 @@
 - **成本控制**：只有唤醒后才调用模型；每条指令先判档（low / high / max），步数或错误达到阈值后自动升档。
 - **长期记忆**：只记录用户明确要求记的事实；按指令召回相关条目注入当前消息，不常驻 system prompt。
 - **免手动权限**：只为「语音助手」会话开启 `danger-full-access` 与 CUA 应用授权自动同意。
-- **麦克风礼让**：检测到其它应用正在录音时自动暂停监听，结束后恢复；空闲 5 分钟自动卸载 ASR（约 400MB → 130MB）。
+- **麦克风礼让 / 录屏共存**：只对语音输入法「闪电说」自动让路（`yieldOnlyProcesses`）；录屏、会议等应用共用麦克风时继续监听（WASAPI 共享模式）。托盘菜单提供「录屏时也监听（关闭自动让路）」开关；空闲 5 分钟自动卸载 ASR（约 400MB → 130MB）。
 - **可配置**：唤醒词与阈值、TTS 音色与语速、思考档位与升档阈值、授权策略均可通过配置调整。
 
 ## 界面预览
@@ -142,7 +142,8 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 | `wakeWord` / `keywordsFile` | `你好小艺` / `config/keywords.txt` | 唤醒词及拼音 token 表 |
 | `kws.threshold` / `kws.score` | `0.25` / `1.0` | 越低越容易唤醒，误触也越多 |
 | `vad.silenceMs` | `800` | 静音判停时长 |
-| `yieldToOtherMicApps` | `true` | 其它应用录音时让路 |
+| `yieldToOtherMicApps` | `true` | 自动让路总开关；`false` = 与所有应用共用麦克风 |
+| `yieldOnlyProcesses` | `["shandianshuo"]` | 只对这些进程名让路（空数组 = 所有应用）；录屏软件不在名单内，默认与 VoiceWake 共存 |
 | `asrIdleMinutes` | `5` | ASR 空闲卸载时间（0 = 不卸载） |
 | `ttsEnabled` / `ttsVoice` / `ttsRate` | `true` / `zh-CN-XiaoxiaoNeural` / `+0%` | 回复朗读开关、音色、语速 |
 | `ttsPython` | `""` | 指定 python.exe 路径；空 = 自动查找 |

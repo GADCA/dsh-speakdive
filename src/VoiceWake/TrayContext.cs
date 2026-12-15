@@ -15,6 +15,7 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ContextMenuStrip _menu;
     private readonly Control _ui;
     private readonly ToolStripMenuItem _pauseItem;
+    private readonly ToolStripMenuItem _coexistItem;
     private readonly ToolStripMenuItem _autostartItem;
     private readonly ToolStripMenuItem _statusItem;
     private readonly System.Windows.Forms.Timer _resetStatus = new() { Interval = 1500 };
@@ -44,6 +45,15 @@ internal sealed class TrayContext : ApplicationContext
         _statusItem = new ToolStripMenuItem("启动中…") { Enabled = false };
         _pauseItem = new ToolStripMenuItem("暂停监听");
         _pauseItem.Click += (_, _) => TogglePause();
+        _coexistItem = new ToolStripMenuItem("录屏时也监听（关闭自动让路）") { CheckOnClick = true };
+        _coexistItem.Checked = !_settings.YieldToOtherMicApps;
+        _coexistItem.Click += (_, _) =>
+        {
+            _engine.SetYieldToOtherMicApps(!_coexistItem.Checked);
+            Log.Info("tray coexist toggle -> " + (_coexistItem.Checked ? "ON" : "OFF"));
+            UpdateStatusText();
+        };
+        _coexistItem.ToolTipText = "与其他应用共用麦克风（WASAPI 共享模式）。录屏/开会时勾选；结束后取消勾选。";
         _autostartItem = new ToolStripMenuItem("开机自启") { CheckOnClick = true };
         _autostartItem.Checked = Autostart.IsEnabled();
         _autostartItem.Click += (_, _) => SetAutostart(_autostartItem.Checked);
@@ -65,6 +75,7 @@ internal sealed class TrayContext : ApplicationContext
         _menu.Items.Add(_statusItem);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(_pauseItem);
+        _menu.Items.Add(_coexistItem);
         _menu.Items.Add(testItem);
         _menu.Items.Add(_autostartItem);
         _menu.Items.Add(openData);
@@ -327,7 +338,7 @@ internal sealed class TrayContext : ApplicationContext
         string s;
         switch (_state)
         {
-            case EngineState.Listening: s = $"● 监听中 — 说「{_settings.WakeWord}」"; break;
+            case EngineState.Listening: s = $"● 监听中 — 说「{_settings.WakeWord}」" + (_settings.YieldToOtherMicApps ? "" : "（录屏共存）"); break;
             case EngineState.Woken: s = "正在聆听…"; break;
             case EngineState.Recognizing: s = "正在识别…"; break;
             case EngineState.Showing: s = "已识别" + (string.IsNullOrEmpty(detail) ? "" : "：" + Shorten(detail, 24)); break;

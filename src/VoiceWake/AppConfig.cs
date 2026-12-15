@@ -68,6 +68,8 @@ public sealed class AppSettings
     public AsrSettings Asr { get; set; } = new();
     public VadSettings Vad { get; set; } = new();
     public bool YieldToOtherMicApps { get; set; } = true;
+    /// <summary>只对这些进程名让路（不含 .exe；空数组 = 所有应用）。录屏时想同时监听：把录屏进程排除即可。</summary>
+    public string[] YieldOnlyProcesses { get; set; } = Array.Empty<string>();
     public bool PlayCueSound { get; set; } = true;
     public int OverlayMs { get; set; } = 6000;
     /// <summary>ASR 模型空闲多少分钟后卸载（0 = 不卸载）。下次唤醒时再懒加载。</summary>

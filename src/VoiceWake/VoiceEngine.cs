@@ -590,25 +590,33 @@ public sealed class VoiceEngine : IDisposable
     private void CheckYield()
     {
         if (_disposed) return;
-        if (!_s.YieldToOtherMicApps) return;
         bool other = false;
+        string hits = "";
         try
         {
             using var en = new MMDeviceEnumerator();
             var dev = en.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Console);
             var mgr = dev.AudioSessionManager;
             mgr.RefreshSessions();
+            var names = new List<string>();
+            var only = _s.YieldOnlyProcesses;
             for (int i = 0; i < mgr.Sessions.Count; i++)
             {
                 var ss = mgr.Sessions[i];
                 int pid = 0;
                 try { pid = (int)ss.GetProcessID; } catch { }
-                if (ss.State == AudioSessionState.AudioSessionStateActive && pid != 0 && pid != _myPid)
-                {
-                    other = true;
-                    break;
-                }
+                if (ss.State != AudioSessionState.AudioSessionStateActive || pid == 0 || pid == _myPid) continue;
+                if (!_s.YieldToOtherMicApps) continue;
+                string pname = "";
+                try { pname = System.Diagnostics.Process.GetProcessById(pid).ProcessName; } catch { }
+                // 只对名单里的程序让路（默认 settings.json: 闪电说）。录屏软件、会议软件等
+                // 与 VoiceWake 共用 WASAPI 共享模式麦克风，不需要停顿。
+                if (only != null && only.Length > 0 &&
+                    !only.Any(x => string.Equals(x?.Trim(), pname, StringComparison.OrdinalIgnoreCase))) continue;
+                names.Add(string.IsNullOrEmpty(pname) ? $"pid={pid}" : $"{pname} (pid={pid})");
             }
+            other = names.Count > 0;
+            hits = string.Join(", ", names);
         }
         catch { return; }
 
@@ -628,7 +636,7 @@ public sealed class VoiceEngine : IDisposable
         if (other)
         {
             ResetKws();
-            Log.Info("yield: another app is capturing the mic -> pausing KWS");
+            Log.Info($"yield: another app is capturing the mic [{hits}] -> pausing KWS");
             RaiseState(EngineState.Yielding, "别的应用正在用麦克风，我先让路");
         }
         else
@@ -637,6 +645,15 @@ public sealed class VoiceEngine : IDisposable
             Log.Info("yield: mic is free again -> resuming KWS");
             if (!_userPaused) RaiseState(EngineState.Listening, "监听中");
         }
+    }
+
+    /// <summary>Runtime toggle from the tray menu: when false VoiceWake keeps listening while other
+    /// apps (screen recorder, meeting, etc.) capture the same mic - WASAPI shared mode allows it.</summary>
+    public void SetYieldToOtherMicApps(bool enabled)
+    {
+        _s.YieldToOtherMicApps = enabled;
+        Log.Info(enabled ? "coexist mode OFF: will yield to other mic apps" : "coexist mode ON: keep listening with other mic apps");
+        CheckYield();
     }
 
     // ---------------- pause / resume ----------------
