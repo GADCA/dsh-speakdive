@@ -29,11 +29,11 @@
       "versions": [
         {
           "version": "1.0.0",
-          "publishTimestamp": 1797342425,
+          "publishTimestamp": 1797345262,
           "source": {
             "type": "git",
             "url": "https://github.com/GADCA/dsh-speakdive",
-            "commit": "3ba917d36f6b960a65b568f899f917b2b2a8ea94",
+            "commit": "1afeb582429865bf5a43e9028c94bbc63f38939b",
             "path": "dsh-voice-bridge"
           },
           "engines": {

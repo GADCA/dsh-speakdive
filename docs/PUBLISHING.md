@@ -10,7 +10,7 @@
 - 仓库：<https://github.com/GADCA/dsh-speakdive>
 - GitHub Pages：<https://gadca.github.io/dsh-speakdive/>
 - **插件索引 URL**：<https://gadca.github.io/dsh-speakdive/market/index.json>
-  （已启用 Pages：`main` / `/docs`；索引 `source.commit = 3ba917d36f6b960a65b568f899f917b2b2a8ea94`）
+  （已启用 Pages：`main` / `/docs`；索引 `source.commit = 1afeb582429865bf5a43e9028c94bbc63f38939b`；更名后已重新生成）
 - 仓库已设置 topics：`dsh-plugin`、`deepseek-harness`、`voice-assistant`、`computer-use`、`windows`。
 - 用户安装：DSH → 插件 → 打开实验性的「自定义插件索引」→ 发现 → 添加索引源（上面的 URL）→
   搜索 **dsh-speakdive voice bridge** → 安装。
