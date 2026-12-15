@@ -2,6 +2,8 @@
 
 目标：在 **Windows 11** 上跑通「说一句『你好小艺』→ 电脑自己操作 → 晓晓语音汇报」。
 
+> 想把安装交给 AI agent：直接把仓库交给它，并让它阅读 [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md)。
+
 > 这套东西由两部分组成：
 > 1. **VoiceWake.exe**（本仓库 `src/VoiceWake`）：本地唤醒 + 本地 ASR + 悬浮窗 + 朗读；
 > 2. **DSH 插件**（`dsh-voice-bridge/`）：把语音指令送进 DeepSeek Harness 的 agent 执行，并把回复写回来。
