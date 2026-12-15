@@ -4,6 +4,8 @@ This folder is served by GitHub Pages (source: `main` / `/docs`). `index.json` l
 DeepSpeak bridge (`dsh-voice-bridge/`) as an installable git-source version, so DSH users can
 add the index URL under **Plugins → Discover → Add index source** and click **Install**.
 
+Live URL: <https://gadca.github.io/DeepSpeak/market/index.json>
+
 It is generated, not hand-edited:
 
 ```powershell

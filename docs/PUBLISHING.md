@@ -5,6 +5,16 @@
 > 官方文档站 <https://deepseek-harness.github.io/deepseek-harness/en/guide/plugin-market>，
 > 以及 IT之家 2026-11-05 的[官方公告报道](https://www.ithome.com/0/102/3011.htm)。
 
+## 当前状态（2026-12-15 已上线）
+
+- 仓库：<https://github.com/GADCA/DeepSpeak>
+- GitHub Pages：<https://gadca.github.io/DeepSpeak/>
+- **插件索引 URL**：<https://gadca.github.io/DeepSpeak/market/index.json>
+  （已启用 Pages：`main` / `/docs`；索引 `source.commit = 3ba917d36f6b960a65b568f899f917b2b2a8ea94`）
+- 仓库已设置 topics：`dsh-plugin`、`deepseek-harness`、`voice-assistant`、`computer-use`、`windows`。
+- 用户安装：DSH → 插件 → 打开实验性的「自定义插件索引」→ 发现 → 添加索引源（上面的 URL）→
+  搜索 **DeepSpeak voice bridge** → 安装。
+
 ## 结论
 
 1. **目前没有能让第三方插件投稿的「官方插件商城」。**
