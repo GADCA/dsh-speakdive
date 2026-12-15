@@ -1,10 +1,10 @@
-# DeepSpeak 语音唤醒桥 · `@local/voice-wake-bridge`
+# dsh-speakdive 语音唤醒桥 · `@local/voice-wake-bridge`
 
 DeepSeek Harness（DSH）的 Host 插件（bundle）：把 **VoiceWake** 识别出的语音指令送进
 DSH 里一个固定的会话 **「语音助手」**，由该会话的 agent 用 **computer use** 执行；
 干完活后把最终文字回复写回 `reply.json`，VoiceWake 会让胶囊再次出现并用 Edge-TTS 晓晓朗读。
 
-> 这是 [DeepSpeak](../README.md) 的一部分：完整的唤醒词、本地 ASR、悬浮窗、TTS 在 `src/VoiceWake/`。
+> 这是 [dsh-speakdive](../README.md) 的一部分：完整的唤醒词、本地 ASR、悬浮窗、TTS 在 `src/VoiceWake/`。
 > 本插件只做 DSH 这一侧的桥接，纯 Node ESM，**不依赖任何第三方 npm 包**。
 
 ## 数据流

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-If you are an AI agent asked to **install DeepSpeak** on this Windows machine:
+If you are an AI agent asked to **install dsh-speakdive** on this Windows machine:
 read and follow [docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md) end to end, and do not
 report success until its acceptance checklist passes (or state clearly what remains pending).
 

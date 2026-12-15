@@ -1,7 +1,7 @@
-# INSTALL_FOR_AGENTS.md — install DeepSpeak with an AI agent
+# INSTALL_FOR_AGENTS.md — install dsh-speakdive with an AI agent
 
 This document is for an **AI agent with PowerShell access on a Windows 11 machine** that has been
-asked to install [DeepSpeak](https://github.com/GADCA/DeepSpeak). Follow the steps in order and
+asked to install [dsh-speakdive](https://github.com/GADCA/dsh-speakdive). Follow the steps in order and
 run the acceptance checks. Ask the user only where noted (login, microphone test, installing
 prerequisites). Do not report success until the acceptance section passes or you state exactly
 what failed.
@@ -33,8 +33,8 @@ Test-Path "$Root\dsh-voice-bridge\package.json"
 If not in the repo and `git` exists:
 
 ```powershell
-git clone https://github.com/GADCA/DeepSpeak.git
-Set-Location DeepSpeak
+git clone https://github.com/GADCA/dsh-speakdive.git
+Set-Location dsh-speakdive
 $Root = (Get-Location).Path
 ```
 
@@ -128,16 +128,16 @@ Get-Content "$Root\data\voice-bridge\bridge.log" -Tail 20
 ```
 
 You should see a line like
-`voice-wake-bridge ready (inbox=C:\...\DeepSpeak\data\inbox)`.
+`voice-wake-bridge ready (inbox=C:\...\dsh-speakdive\data\inbox)`.
 The default paths are derived from the plugin file location, so they follow the repo root.
 
 If `inbox=` points to a wrong directory (e.g. DSH copied the plugin instead of linking it), edit
 `dsh-voice-bridge\cordis.patch.yml` → `config` and uncomment/set absolute paths:
 
 ```yaml
-inboxDir: 'D:/DeepSpeak/data/inbox'
-stateDir: 'D:/DeepSpeak/data/voice-bridge'
-workspacePath: 'D:/DeepSpeak'
+inboxDir: 'D:/dsh-speakdive/data/inbox'
+stateDir: 'D:/dsh-speakdive/data/voice-bridge'
+workspacePath: 'D:/dsh-speakdive'
 ```
 
 Then reload the plugin (`plugin_manager set_plugin` on `include:voice-wake-bridge`, `enabled: true`)

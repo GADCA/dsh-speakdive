@@ -1,4 +1,4 @@
-﻿# DeepSpeak - one-command setup for a fresh Windows checkout.
+﻿# dsh-speakdive - one-command setup for a fresh Windows checkout.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 #
@@ -19,7 +19,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Write-Host '=== DeepSpeak setup ===' -ForegroundColor Cyan
+Write-Host '=== dsh-speakdive setup ===' -ForegroundColor Cyan
 Write-Host "repo root: $Root"
 
 if (-not $SkipModels) {
