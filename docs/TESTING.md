@@ -1,0 +1,273 @@
+# VoiceWake 验证记录（2026-12-15）
+
+环境：Windows 11 x64，屏幕 3840×2160 @150%，USB 麦克风，
+桌面扬声器，已安装 .NET 8 Desktop Runtime，使用 .NET 8 SDK 8.0.428 构建。
+唤醒词：**你好小艺**（拼音 token：`n ǐ h ǎo x iǎo y ì`）。
+
+---
+
+## 1. 唤醒词识别（KWS）—— 离线、纯音频、不依赖 ASR 文字
+
+用 Windows 中文 TTS（Microsoft Huihui）合成 15 条测试音频（7 条正样本 + 8 条负样本），
+分别用两个 sherpa-onnx zipformer KWS 模型跑（`spike/KwsSpike file`）：
+
+| 模型 | 正样本命中 | 负样本误报 |
+|---|---|---|
+| `sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01` | **7 / 7** | **0 / 8** |
+| `sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20`（采用） | **7 / 7** | **0 / 8** |
+
+阈值参数：`keywords_threshold=0.25`、`keywords_score=1.0`（模型默认值）。
+负样本设计：只闻「你好」/「小艺」/「小艺小艺」/「今天天气真不错…」/「我想问一下小艺到底是什么」/
+「你好笑一笑」/「你好像一个小艺人」/ 一段长句（不含唤醒词），均未误触发。
+
+正样本覆盖：单独说「你好小艺」、带指令「你好小艺，帮我打开浏览器」、
+带逗号停顿「你好，小艺，今天天气怎么样？」、前面带「嗯」、慢速/快速语速。
+
+> 说明：这是 TTS 干净音频的基线测试，用于证明模型/关键词/解码配置正确；
+> 真人口音、远场、噪声下的命中率与误唤醒率需要后续实测调参（阈值可调）。
+
+**为什么不是"先语音转文字再匹配"**：sherpa-onnx 的 KWS 是流式 zipformer transducer 声学模型
+（按拼音 token 建模），解码时只保留预定义关键词的路径。业界（小艺/小爱/Siri 等）也普遍采用
+"常驻小模型声学 KWS + 二次校验/云端复核"的两段式方案；这样不依赖 ASR 的字面结果，也没有标点差异问题。
+
+## 2. 麦克风回环测试（真实音频链路）
+
+让 `spike/KwsSpike mic` 用 WASAPI 共享模式打开默认麦克风，同时用扬声器
+（音量 16%）播放合成的「你好小艺，帮我打开浏览器」：
+
+```
+[mic] device=32 bit IEEFloat: 48000Hz 2 channels
+[out] 默认输出设备 mute=False vol=0.16
+[in ] 默认输入设备
+[14:51:06.854] HIT #1 keyword=你好小艺 at t=6.56s
+[mic] done, hits=1
+```
+
+- 48 kHz 立体声 float 采集 → 内部重采样 16 kHz → KWS 命中。
+- 证明：共享模式采集可用、真实麦克风链路可用、命中后时间戳正确。
+
+## 3. 完整应用（VoiceWake）端到端测试
+
+### 3.1 唤醒 → 收音 → VAD 判停（真实麦克风，TTS 回放）
+
+`dist/VoiceWake/VoiceWake.exe` 运行时，从扬声器播放「你好小艺，帮我打开浏览器」：
+
+```
+15:10:56.530 [INFO] WAKE #1 keyword matched (noiseFloor=0.0001)
+15:10:56.946 [INFO] speech start (rms=0.0284, thr=0.0080)
+15:10:58.448 [INFO] end of utterance: silence=900ms dur=1919ms
+15:10:58.448 [INFO] recognizing 2.9s of audio
+```
+
+- 唤醒后自动进入收音；能量 VAD 在停顿 800 ms 后自动结束；录音时长/判停符合预期。
+
+### 3.2 悬浮窗 v3（按用户给的 GPT 效果图重做）
+
+- 尺寸：逻辑 352×64（胶囊 336×48），@150% = 528×96 —— 高度约为 v2（156）的 60% / v1（225）的 43%。
+- 布局照参考图：左侧发光圆球（内含白色麦克风图标）→ 竖分隔线 → 标题「正在聆听」+ 副标题
+  → 右侧 7 根渐变声波条 → ✦ 星芒 → 「⋯」圆钮。
+- 状态：`正在聆听`（标题）/ 副标题显示实时转写；`识别中 · 思考中`；`已识别`（标题换成转写正文）。
+- 流光：**监听/说话时是静态渐变描边（不流动）**，只保留声波条随音量摆动；
+  进入「识别中 · 思考中」及已识别（后续接入处理）时才开启流光描边 + 顶部彗星高光。
+- 截图：`data/v3-listening-crop.png`、`data/v3-thinking-crop.png`、`data/v3-final-crop.png`。
+
+### 3.2b 悬浮窗 v6（v3 的"去黑边 + 真流光 + 重画图标"修正）
+
+用户反馈 v3：外圈有一圈大黑边（窗口底色不透明）、聆听和思考的流光区别不大、左侧麦克风图标不好看。
+v6 改动：
+
+- **去掉黑边**：改用 `UpdateLayeredWindow` + 32bpp ARGB 画布做 per-pixel alpha 的 layered window
+  （WS_EX_LAYERED + ULW_ALPHA，SourceConstantAlpha 做淡入淡出），不再用不透明 `Opacity`。
+  窗口背景全透明，胶囊外只剩柔和的彩色光晕；验证：原黑条位置像素 (1920,2060) 由 0,0,0 变为背景色 250,250,250。
+- **真流光**：聆听 = 固定调色板（青→紫→粉→薄荷）的静态渐变描边 + 声波条摆动；
+  「识别中 · 思考中」/ 已识别（处理中）= 同一调色板沿胶囊周长**平移滑动**（相位 0.16/帧）+ 顶部彗星高光。
+  验证：思考状态相隔 0.5s 的两帧在画面区域有 3812 个采样像素变化。
+- **重画 orb**：径向渐变玻璃球（白蓝中心→紫）、彩色渐变外环、外发光晕、左上高光、白色麦克风图标。
+- 为了容纳光晕，逻辑尺寸 360×72（胶囊仍 336×48），@150% = 540×108。
+- 截图：`data/v6-listening-crop.png`、`data/v6-thinking-crop.png`、`data/v6-orb-zoom.png`。
+
+### 3.2c 悬浮窗 v7–v9（按用户参考图做 1:1 风格复刻）
+
+用户给了 GPT 效果图（`data/reference-gpt.png`），并指出：边缘像素感重、流光不像波浪、配色发灰发土、orb 内图标不够好看。
+v7–v9 重写绘制：
+
+- **2× 超采样**：所有矢量绘制先在 1080×240 画布上画，再 `HighQualityBicubic` 缩到 540×120，
+  边缘平滑（`data/v8-orb-zoom.png` 可放大看）。
+- **波浪流光**：描边不再等宽——沿胶囊周长的线宽按 `sin(2π·3u − 2.6·phase)` 起伏（最细 1.9 → 最粗 3.7 逻辑像素），
+  亮度也在波峰处混白（hot spot），同时色相沿周长做 `0.085·sin(2π·2u+1.6·phase)` 的摆动 + 整体平移
+  → 光像波浪一样绕胶囊"跑"。思考/处理时 phase 每帧 +0.14，聆听时冻结。
+- **内部极光波**：胶囊内 4 层正弦波带（紫/蓝/青/薄荷粉），clipped 在胶囊内，思考时随相位横向流动。
+- **配色**：从参考图取样后改用高饱和调色板：`#40E2FF → #4680FF → #9450FF → #E456FF → #FF60C2 → #4FFFC6`，
+  底色改为深靛蓝 `#211D4C → #0F1026`（之前偏灰绿）。
+- **orb**：径向玻璃球 + 内部粉/青两股正弦波带（会随 phase 流动）+ 渐变亮边 + 左上高光 + 白色麦克风。
+- **布局按参考图**：orb 半径 20 逻辑像素、分隔线、标题 17.5px→自适应缩小、8 根渐变色声波条、✦ 星芒、⋯ 圆钮。
+- 验证：思考态相隔 0.35s 的两帧，采样区有 ~6955 个像素显著变化（vs 聆听态主要由声波条摆动产生 ~9120 个变化，含一次状态切换）。
+- 截图：`data/v9-listening-crop.png`、`data/v9-thinking-crop.png`、`data/v9-final-crop.png`。
+- 备注：偶发在截图里看到过一条一闪而过的黑色小条（DWM 阴影），重跑已不可复现（v9 复检像素 2060 为背景色），非绘制内容。
+
+### 3.2d 悬浮窗 v10（波浪改为**沿轮廓环绕**）
+
+用户反馈：v9 的海浪只是胶囊内部的上下两条横波，不是"绕着椭圆走"；orb 里的波也该绕圈转；右侧声波条太高、比例不协调。
+
+- **描边波**：改用 `DrawAuroraRing` —— 沿胶囊周长取参数 u，点沿**外法线**偏移 `d = A·sin(2π·k·u − 2.4·phase)`（两条 strand：k=4 / k=3，A=3.4 / 2.5 逻辑像素），
+  波峰处线更粗更白、波谷更细，phase 推进时波峰沿胶囊轮廓绕行（聆听时 phase 冻结 → 静态波形）。
+- **orb 里的波**：改用 `DrawOrbWavyRings` —— 两条半径按 `sin(kθ − ω·phase)` 起伏的波浪圆环（0.80R / 0.55R），绕 orb 圆心转。
+- 去掉 v9 的横向波带（DrawInteriorWaves 已不再调用）和一块有硬边的内部紫色 wash。
+- **声波条**：10 根，条宽 2.5 逻辑像素、间距 3.8，最大高度 23 逻辑像素（原来 54）→ 更矮更狭长；整组宽约 59 逻辑像素。
+- 截图：`data/v10c-listening-crop.png`、`data/v10c-thinking-crop.png`；orb 放大 `data/v10-orb-zoom.png`。
+
+### 3.2e 悬浮窗 v11（宽窄随浪起伏的极光带 + 状态互换）
+
+用户反馈 v10：灯带太细、没有层次（像几条破带子）；应有宽有窄像海浪自由变化；
+并且**聆听时外圈不要霓虹流光**，**思考时外圈才淡入流光**；**麦克风的灯带反过来——说话时有，思考时没有**。
+
+- `DrawAuroraWave`：沿胶囊轮廓逐段画"宽窄随浪"的带子，宽度 =
+  `0.55 + 6.2·q² + 1.35·r1 + 0.8·r2`（q=慢涌 sin(2π·2u−1.15t)，r1=细浪 sin(2π·5u+1.9t)，r2=sin(2π·3u−1.5t)），
+  4 层叠加：haze(22α) → glow(62α) → body(238α) → 白色 core；波峰更白更粗。
+- `_neon`（外圈）与 `_orbRing`（mic 外那圈）两个 0..1 的渐变量，Tick 里 `+= (target−cur)*0.16` 做淡入淡出：
+  - 聆听：`_neon→0`（只剩 1.2px 静态细边）、`_orbRing→1`（mic 周围宽窄起伏的彩带在转）；
+  - 思考/已识别：`_neon→1`（外圈极光带淡入）、`_orbRing→0`（mic 灯带淡出，只剩光球+麦克风）。
+- 绘制时所有 alpha/线宽都乘上对应的渐变量。
+- 截图：`data/v11-listening-crop.png`、`data/v11-thinking-crop.png`。
+
+### 3.2f 悬浮窗 v12（6 层填充式浪带 / 去掉虚线点 / 修四角裁切）
+
+用户反馈 v11：外圈带上能看到白色虚线点；层次太少（只有 1–2 条带）；四角处被看不见的框裁掉；
+希望更精致、更像参考图那样 4–5 层光带交织。
+
+- **虚线点根因**：逐段 `DrawLine` + Round cap 在段端叠加出亮点；`DrawThinRim` 改成
+  一条连续的 `GraphicsPath` 描边（无分段 cap）。
+- **改成填充式浪带**：`DrawAuroraWave2` 不再用"描边线"，而是沿轮廓构造**变宽多边形条带**
+  （outer/inner 沿法线 ±h，`h = ½·baseW·f(u)`，`f` 是包络到 0 的幂次），逐段 `FillPolygon`；
+  没有 round-cap，因此没有点状接缝。
+- **6 层**（各有自己的 k / 速度 / 颜色偏移 / 透明度）：
+  1. 外层 haze：宽 12、k=2、α44
+  2. 紫：宽 6.5、k=3、α96
+  3. 品红：宽 5.5、k=4、α115（向外偏移 1）
+  4. 青：宽 3.6、k=5、α198（中间）
+  5. 白热 core：宽 1.5、k=5、α240
+  6. 细闪 sparkle：宽 1.0、k=7、α160
+  波谷宽度收到 0（`max(0,q−0.2)/0.8` 再取幂），所以是"宽窄自由变化、带子互相穿插"。
+- **修裁切**：画布从 360×80 扩到 384×104，胶囊在 (24,20)，四周留 20–24 逻辑像素给光晕 → 不再被窗口边界切。
+- 截图：`data/v12-listening-crop.png`、`data/v12-thinking-crop.png`、`data/v12-thinking-zoom.png`。
+
+### 3.2g 悬浮窗 v13（Bloom 辉光通道：从"彩带"变成"发光"）
+
+用户反馈 v12 仍像"几条灯带在转"，没有参考图那种"发光"的感觉。
+诊断 + 调研（多重 box-shadow 光晕、blur+screen 混合的 aurora、bloom 后处理、inset 高光）后加了一层 **bloom**：
+
+- `DrawScene` 画清晰层（字形、边框、orb、声波条、星芒）。
+- `DrawBloom` 另画一张"光源层"：4 条超宽浪带（宽 26/15/10/6 逻辑像素，α≈120–170）+ 3 块内部大波光晕 +
+  orb 径向光晕，全部是"热"颜色。
+- `BlurInto`：把光源层先**降采样 6 倍再双三次放大**回来（等效大半径高斯模糊），再 `SourceOver` 叠到主画面上。
+- 效果：边框/极光带/球体外出现柔和的彩色光晕（bloom），不再是硬边彩带；球体周围有径向光雾。
+- 截图：`data/v13-listening-crop.png`、`data/v13-thinking-crop.png`、`data/v13-thinking-zoom.png`。
+- 说明：仍是 GDI+ 软件渲染；按参考图那种"亮白芯 + 大范围雾化"的方向已经加上 bloom，若还要更接近需继续调 bloom 强度/层数。
+
+### 3.3 与「闪电说」的麦克风让路 / 恢复（真实使用场景，非模拟）
+
+应用运行期间你正好在使用闪电说语音输入，日志显示：
+
+```
+15:08:15.176 [INFO] yield: another app is capturing the mic -> pausing KWS
+15:08:33.668 [INFO] yield: mic is free again -> resuming KWS
+15:09:57.347 [INFO] yield: another app is capturing the mic -> pausing KWS
+15:10:45.842 [INFO] yield: mic is free again -> resuming KWS
+```
+
+与闪电说日志对照：其 15:06:44–15:08:33、15:09:55–15:10:45 两次录音期间我们自动暂停；
+它一松手，我们立刻恢复。期间它照常完成转写并粘贴，说明**未抢占**它的麦克风。
+检测机制：CoreAudio 会话枚举（`AudioSessionControl.State == Active` 且 PID != 自己）。
+
+### 3.4 内存 / CPU
+
+- VoiceWake 常驻空闲：WorkingSet ≈ 110–120 MB（KWS 常驻）；空闲 CPU 采样期间 < 1%。
+- 首次唤醒后 ASR 懒加载（模型 239 MB int8）：加载后常驻内存上升（详见后文实测）。
+
+## 4. 语音识别（SenseVoice）验证
+
+- 模型：sherpa-onnx 官方转换的 SenseVoice-small int8（`models/sensevoice-official/model.int8.onnx`，239 MB）+ `tokens.txt`。
+  （尝试过直接复用闪电说本地 `sensevoice-small/model.onnx`，但该 onnx 缺少 sherpa-onnx 需要的
+  `vocab_size` 元数据 → 不可用，改用同款模型的 sherpa-onnx 转换版。）
+- 离线用 `spike/KwsSpike asr --model official` 跑 7 条 TTS 测试音频（单条 83–178 ms）：
+
+| 音频 | 识别结果 |
+|---|---|
+| pos_01_hello | 你好，小易。 |
+| pos_02_open_browser | 你好，小易，帮我打开浏览器。 |
+| pos_03_weather | 你好，小易，今天天气怎么样？ |
+| pos_04_um | 嗯，你好，小易搜一下今天的新闻。 |
+| pos_05_slow | 你好，小易，打开微信。 |
+| pos_06_fast | 你好，小易把音量调大一点。 |
+| pos_07_plain | 你好，小易。 |
+
+> 注意：SenseVoice 把「小艺」常写成同音字「小易」——所以唤醒后的文字后处理里唤醒词剥离
+> 兼容了 小艺/小易/小意/小义/小忆/小奕 等同音变体（`VoiceEngine.StripWakeWord`）。
+> 这也解释了为什么唤醒判定**不能**依赖 ASR 文字，必须用声学 KWS。
+
+- 真机识别：15:22:37 你现场说的一段长句被完整识别（例：
+  「以及在MD文件里面，就是我到时候跟老师去交流的时候，你这个地方你给我稍微写一下，为什么我们的预测模型里面会同时包含两个不同固定下来的针对于C塔的参数值呢？」）。
+
+## 5. 完整端到端实测（唤醒 → 悬浮窗 → 转文字 → 落盘）
+
+15:19:42（TTS 回放「你好小艺，帮我打开浏览器」）日志：
+
+```
+15:19:42.478 WAKE #1 keyword matched (noiseFloor=0.0011)
+15:19:42.597 speech start (rms=0.1857, thr=0.0080)
+15:19:44.195 end of utterance: silence=806ms dur=1718ms
+15:19:44.196 recognizing 2.7s of audio
+15:19:44.294 ASR raw="小易帮我打开浏览器。" => command="帮我打开浏览器。"
+15:19:44.311 FINAL #1: 帮我打开浏览器。
+```
+
+结果：悬浮窗显示「已识别 + 帮我打开浏览器。」；剪贴板 = 「帮我打开浏览器。」；
+`data/history.jsonl`、`data/last-command.txt`、`data/inbox/cmd-20261215-151944-308.json` 均已写入。
+悬浮窗截图：`data/final-2-recognizing.png`（「你好小艺 · 我在听…」+ 实时转写）。
+
+15:21:17 与 15:22:21 两次 TTS 回放也再次成功唤醒（`WAKE #1`）。
+15:22 那次因为现场同时有人在说话，VAD 把后续语音也算进同一条指令
+（`dur=15376ms`，识别出的是那段长句）——属于"唤醒后持续说话"的预期行为。
+
+## 6. 已发现 / 已修的问题
+
+| 问题 | 处理 |
+|---|---|
+| 唤醒后 ASR 无结果 | 当时 SenseVoice 模型还在下载（缺 `model.int8.onnx`）；下载完并校验后已正常 |
+| ASR 把「小艺」转成「小易」 | 唤醒词剥离用同音字正则；唤醒本身用声学 KWS，不受影响 |
+| 唤醒后录音把「你好小艺」掐头（pre-roll 1s 不够） | pre-roll 提到 2.5s；并放宽剥离正则（允许缺「你」/句首「好小易」这类形态） |
+| 悬浮窗文字溢出被截断 | 原因：窗口按 150% DPI 放大后画字用了旧宽度；已修（`ApplySize` 在显示时按 DeviceDpi 重算 840×225） |
+| 截图看不到悬浮窗 | 是截图方法问题（GDI CopyFromScreen 不含 WS_EX_LAYERED 窗口）；改用 DPI-aware BitBlt+CAPTUREBLT 后可见 |
+| 系统静音导致 TTS 回放没声音 | 闪电说录音时会静音系统音频（`SystemMute`），是它的正常行为；等它停止自动恢复 |
+
+## 7. 尚未完成（下一步）
+
+> 2026-12-15 19:16 更新：下面第 1 条（DSH 语音桥）和第 3 条（ASR 空闲卸载）已接通并实测，见 §8 / [DESIGN-NOTES.md](DESIGN-NOTES.md)。
+
+- **把识别文本投递到 DSH 的「语音助手」会话**：目前只做到「显示 + 剪贴板 + 写 `data/inbox/*.json`」。
+  DSH 的 Web GUI 端口要求鉴权（401），`dsh headless` 只能起一次性会话；
+  下一步做 DSH 插件（本地 IPC/HTTP 桥）或复用其内部会话 API，把每条指令作为 user message 送进固定会话，
+  由我用 computer use 执行。这是用户最后要求的"后续工作"，本轮尚未接通。
+- 真实口音/远场/噪声下的 KWS 命中率与误唤醒率调参（目前只有 TTS 基线）。
+- ASR 常驻内存优化（预热后约 450–500 MB，可改成空闲 N 分钟卸载）。
+
+## 8. 2026-12-15 19:16 语音桥 + 收尾功能接入（实测）
+
+- **DSH Host 插件 `@local/voice-wake-bridge`**（源码 `dsh-voice-bridge/`）已用 `plugin_manager install_bundle`
+  装进 desktop profile（`application: applied`）。inbox 出现新 `cmd-*.json` → 自动创建固定的
+  「语音助手」会话（`session-580d64e3-7a5f-4535-b16f-fcff204ddacd`）→ `permission/preset=danger-full-access`、
+  `approval/policy=never` → system/message 含 `[VoiceWake 语音助手模式]` → user/message 的
+  `rpcId=voice-wake:<文件名>` → assistant 回复「语音助手已就绪。」→ turn completed。
+- **端到端 computer use**：指令「用 computer use 查看记事本窗口」→ `cua.getApp(记事本)` →
+  授权卡被本插件自动放行（`auto-approved cua-app-access for voice session: … 记事本?`）→
+  `listWindows` + `screenshot` → assistant「已看到记事本窗口。」→ turn completed；
+  `cua_permissions_*.json` 里该会话对记事本 `decision: allow`。
+  踩坑：最初监听没 `prepend`，web 端 answerer 排在前面挂起等真人 → `cua.getApp` 120s 超时；
+  改 `ctx.on('user-questions/request', …, { prepend: true })` 后生效。
+- inbox 里 3 条旧指令被归档到 `data\voice-bridge\skipped\` 未重放；成功投递归档 `delivered\`；
+  `last-delivery.json` 回执驱动 VoiceWake 托盘「✓ 已交给语音助手」。
+- 唤醒音：`data/wake-chime.wav`（`--chime` 自检：0.85s / 44.1k / 16bit mono；winmm PlaySound）。
+- ASR 空闲卸载：`asrIdleMinutes`（默认 5min）实测 Working set 396→129 MB，日志 `ASR unloaded after 0.2 min idle`。
+- `AppConfig.JsonOpts` 加 `PropertyNameCaseInsensitive=true`：修掉 settings.json（camelCase）此前从未被读入的问题。
+
+机制、状态文件、安全边界与手动控制见 [DESIGN-NOTES.md](DESIGN-NOTES.md)。

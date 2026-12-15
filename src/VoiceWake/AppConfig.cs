@@ -1,0 +1,144 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace VoiceWake;
+
+public static class AppPaths
+{
+    public static string Root { get; private set; } = "";
+
+    public static string FindRoot()
+    {
+        // 1) explicit override
+        var env = Environment.GetEnvironmentVariable("VOICEWAKE_ROOT");
+        if (!string.IsNullOrWhiteSpace(env) && Directory.Exists(env)) { Root = env; return Root; }
+
+        // 2) walk up from the executable dir looking for config\settings.json
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int i = 0; i < 8 && dir != null; i++, dir = dir.Parent)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "config", "settings.json")) &&
+                Directory.Exists(Path.Combine(dir.FullName, "models")))
+            { Root = dir.FullName; return Root; }
+        }
+        Root = AppContext.BaseDirectory;
+        return Root;
+    }
+
+    public static string Abs(string p) => Path.IsPathRooted(p) ? p : Path.Combine(Root, p);
+
+    public static string DataDir => Path.Combine(Root, "data");
+    public static string LogDir => Path.Combine(Root, "logs");
+}
+
+public sealed class KwsSettings
+{
+    public string ModelDir { get; set; } = "models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20";
+    public string Encoder { get; set; } = "";
+    public string Decoder { get; set; } = "";
+    public string Joiner { get; set; } = "";
+    public string Tokens { get; set; } = "";
+    public float Threshold { get; set; } = 0.25f;
+    public float Score { get; set; } = 1.0f;
+    public int NumThreads { get; set; } = 1;
+}
+
+public sealed class AsrSettings
+{
+    public string Model { get; set; } = "models/sensevoice-official/model.int8.onnx";
+    public string Tokens { get; set; } = "config/sensevoice-tokens.txt";
+    public string Language { get; set; } = "zh";
+    public bool UseItn { get; set; } = true;
+    public int NumThreads { get; set; } = 2;
+}
+
+public sealed class VadSettings
+{
+    public int SilenceMs { get; set; } = 800;
+    public int MaxUtteranceMs { get; set; } = 20000;
+    public int NoSpeechTimeoutMs { get; set; } = 5000;
+    public int MinSpeechMs { get; set; } = 150;
+}
+
+public sealed class AppSettings
+{
+    public string WakeWord { get; set; } = "你好小艺";
+    public string KeywordsFile { get; set; } = "config/keywords.txt";
+    public KwsSettings Kws { get; set; } = new();
+    public AsrSettings Asr { get; set; } = new();
+    public VadSettings Vad { get; set; } = new();
+    public bool YieldToOtherMicApps { get; set; } = true;
+    public bool PlayCueSound { get; set; } = true;
+    public int OverlayMs { get; set; } = 6000;
+    /// <summary>ASR 模型空闲多少分钟后卸载（0 = 不卸载）。下次唤醒时再懒加载。</summary>
+    public double AsrIdleMinutes { get; set; } = 5;
+    /// <summary>语音助手回复后朗读（Edge-TTS 晓晓）。</summary>
+    public bool TtsEnabled { get; set; } = true;
+    public string TtsVoice { get; set; } = "zh-CN-XiaoxiaoNeural";
+    public string TtsRate { get; set; } = "+0%";
+    public string TtsPython { get; set; } = "";
+
+    public static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,   // settings.json 用 camelCase（wakeWord…），属性是 PascalCase
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    public static AppSettings Load()
+    {
+        var path = Path.Combine(AppPaths.Root, "config", "settings.json");
+        try
+        {
+            if (File.Exists(path))
+                return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path), JsonOpts) ?? new AppSettings();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("settings load failed: " + ex.Message);
+        }
+        return new AppSettings();
+    }
+
+    public void Validate()
+    {
+        var kwsDir = AppPaths.Abs(Kws.ModelDir);
+        if (string.IsNullOrEmpty(Kws.Encoder)) Kws.Encoder = Path.Combine(kwsDir, "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx");
+        if (string.IsNullOrEmpty(Kws.Decoder)) Kws.Decoder = Path.Combine(kwsDir, "decoder-epoch-13-avg-2-chunk-16-left-64.onnx");
+        if (string.IsNullOrEmpty(Kws.Joiner)) Kws.Joiner = Path.Combine(kwsDir, "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx");
+        if (string.IsNullOrEmpty(Kws.Tokens)) Kws.Tokens = Path.Combine(kwsDir, "tokens.txt");
+        Kws.Encoder = AppPaths.Abs(Kws.Encoder);
+        Kws.Decoder = AppPaths.Abs(Kws.Decoder);
+        Kws.Joiner = AppPaths.Abs(Kws.Joiner);
+        Kws.Tokens = AppPaths.Abs(Kws.Tokens);
+        Asr.Model = AppPaths.Abs(Asr.Model);
+        Asr.Tokens = AppPaths.Abs(Asr.Tokens);
+        KeywordsFile = AppPaths.Abs(KeywordsFile);
+    }
+}
+
+/// <summary>Tiny file logger (one file per day, thread safe).</summary>
+public static class Log
+{
+    private static readonly object Gate = new();
+
+    public static void Info(string msg) => Write("INFO", msg);
+    public static void Warn(string msg) => Write("WARN", msg);
+    public static void Error(string msg) => Write("ERROR", msg);
+
+    private static void Write(string level, string msg)
+    {
+        try
+        {
+            lock (Gate)
+            {
+                Directory.CreateDirectory(AppPaths.LogDir);
+                var f = Path.Combine(AppPaths.LogDir, $"voicewake.{DateTime.Now:yyyy-MM-dd}.log");
+                File.AppendAllText(f, $"{DateTime.Now:HH:mm:ss.fff} [{level}] {msg}{Environment.NewLine}");
+            }
+        }
+        catch { /* logging must never crash the app */ }
+    }
+}

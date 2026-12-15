@@ -1,0 +1,446 @@
+using System.Drawing.Drawing2D;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+
+namespace VoiceWake;
+
+internal sealed class TrayContext : ApplicationContext
+{
+    private readonly AppSettings _settings;
+    private readonly VoiceEngine _engine;
+    private readonly OverlayForm _overlay;
+    private readonly NotifyIcon _tray;
+    private readonly ContextMenuStrip _menu;
+    private readonly Control _ui;
+    private readonly ToolStripMenuItem _pauseItem;
+    private readonly ToolStripMenuItem _autostartItem;
+    private readonly ToolStripMenuItem _statusItem;
+    private readonly System.Windows.Forms.Timer _resetStatus = new() { Interval = 1500 };
+    private readonly System.Windows.Forms.Timer _bridgePoll = new() { Interval = 400 };
+    private readonly System.Windows.Forms.Timer _replyPoll = new() { Interval = 400 };
+    private string? _lastInboxFile;
+    private int _bridgePolls;
+    private string _lastReplyId = "";
+    private bool _replySpeaking;
+    private ReplySpeaker? _speaker;
+    private EngineState _state = EngineState.Starting;
+    private System.Drawing.Icon? _icon;
+    private int _finalCount;
+
+    public TrayContext()
+    {
+        _settings = AppSettings.Load();
+        _settings.Validate();
+        AppPaths.FindRoot();
+
+        _ui = new Control();
+        _ = _ui.Handle; // force handle creation on the UI thread
+
+        _overlay = new OverlayForm();
+
+        _menu = new ContextMenuStrip();
+        _statusItem = new ToolStripMenuItem("启动中…") { Enabled = false };
+        _pauseItem = new ToolStripMenuItem("暂停监听");
+        _pauseItem.Click += (_, _) => TogglePause();
+        _autostartItem = new ToolStripMenuItem("开机自启") { CheckOnClick = true };
+        _autostartItem.Checked = Autostart.IsEnabled();
+        _autostartItem.Click += (_, _) => SetAutostart(_autostartItem.Checked);
+        var testItem = new ToolStripMenuItem("预览悬浮窗");
+        testItem.Click += (_, _) =>
+        {
+            _overlay.ShowListening(_settings.WakeWord);
+            _overlay.ShowPartial("帮我打开浏览器，搜一下今天的天气");
+            Task.Delay(1800).ContinueWith(_ => Ui(() => _overlay.ShowFinal("帮我打开浏览器，搜一下今天的天气")));
+            Task.Delay(5500).ContinueWith(_ => Ui(() => _overlay.FadeOut()));
+        };
+        var openData = new ToolStripMenuItem("打开数据目录");
+        openData.Click += (_, _) => OpenFolder(AppPaths.DataDir);
+        var openLog = new ToolStripMenuItem("查看日志");
+        openLog.Click += (_, _) => OpenFolder(AppPaths.LogDir);
+        var exit = new ToolStripMenuItem("退出");
+        exit.Click += (_, _) => ExitApp();
+
+        _menu.Items.Add(_statusItem);
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(_pauseItem);
+        _menu.Items.Add(testItem);
+        _menu.Items.Add(_autostartItem);
+        _menu.Items.Add(openData);
+        _menu.Items.Add(openLog);
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(exit);
+
+        _icon = BuildIcon(Color.FromArgb(110, 168, 254));
+        _tray = new NotifyIcon
+        {
+            Icon = _icon,
+            Text = "VoiceWake",
+            Visible = true,
+            ContextMenuStrip = _menu
+        };
+        _tray.DoubleClick += (_, _) =>
+        {
+            _overlay.ShowListening(_settings.WakeWord);
+            Task.Delay(1200).ContinueWith(_ => Ui(() => _overlay.FadeOut()));
+        };
+
+        _resetStatus.Tick += (_, _) => { _resetStatus.Stop(); UpdateStatusText(); };
+        _bridgePoll.Tick += (_, _) => PollBridgeDelivery();
+        _replyPoll.Tick += (_, _) => PollReply();
+
+        Directory.CreateDirectory(AppPaths.DataDir);
+        Directory.CreateDirectory(AppPaths.LogDir);
+
+        if (_settings.TtsEnabled)
+        {
+            string python = ReplySpeaker.FindPython(_settings.TtsPython);
+            if (python.Length > 0)
+            {
+                _speaker = new ReplySpeaker(_settings.TtsVoice, _settings.TtsRate,
+                    Path.Combine(AppPaths.Root, "scripts", "edge_tts_helper.py"),
+                    Path.Combine(AppPaths.DataDir, "voice-bridge", "tts-cache"), python);
+                Log.Info($"tts: voice={_settings.TtsVoice} python={python}");
+            }
+            else Log.Warn("tts: no python with edge_tts found — reply audio disabled");
+        }
+        _lastReplyId = ReadReplyId();
+        _replyPoll.Start();
+
+        _engine = new VoiceEngine(_settings);
+        _engine.StateChanged += (st, detail) => Ui(() => OnStateChanged(st, detail));
+        _engine.PartialText += text => Ui(() => { if (_state == EngineState.Woken) _overlay.ShowPartial(text); });
+        _engine.FinalText += text => Ui(() => OnFinalText(text));
+        _engine.Notice += text => Ui(() => { _overlay.ShowNotice(text); _resetStatus.Stop(); _resetStatus.Start(); });
+        _engine.Start();
+
+        if (Program.Preview)
+        {
+            Task.Delay(1500).ContinueWith(_ => Ui(() =>
+            {
+                _overlay.ShowListening(_settings.WakeWord);
+                _overlay.ShowPartial("帮我打开浏览器，搜一下今天的天气");
+                Log.Info("[preview] overlay shown: listening");
+                Task.Delay(1200).ContinueWith(_ => Ui(() => _overlay.Dump("listening")));
+            }));
+            Task.Delay(5000).ContinueWith(_ => Ui(() => { _overlay.ShowThinking(); Log.Info("[preview] thinking"); Task.Delay(1300).ContinueWith(_ => Ui(() => _overlay.Dump("thinking"))); }));
+            Task.Delay(8000).ContinueWith(_ => Ui(() => { _overlay.ShowFinal("帮我打开浏览器，搜一下今天的天气"); Log.Info("[preview] final"); Task.Delay(1300).ContinueWith(_ => Ui(() => _overlay.Dump("final"))); }));
+            Task.Delay(13000).ContinueWith(_ => Ui(() => { _overlay.FadeOut(); Log.Info("[preview] fadeout"); }));
+        }
+
+        Log.Info($"TrayContext started. root={AppPaths.Root} wake={_settings.WakeWord}");
+    }
+
+    private void Ui(Action a)
+    {
+        try
+        {
+            if (_ui.IsHandleCreated && !_ui.IsDisposed) _ui.BeginInvoke(a);
+            else a();
+        }
+        catch (Exception ex) { Log.Error("ui dispatch failed: " + ex); }
+    }
+
+    private void OnStateChanged(EngineState st, string detail)
+    {
+        if (Program.Preview) return;
+        _state = st;
+        switch (st)
+        {
+            case EngineState.Woken:
+                if (_settings.PlayCueSound)
+                {
+                    try { WakeChime.Play(Path.Combine(AppPaths.DataDir, "wake-chime.wav")); }
+                    catch (Exception ex) { Log.Warn("cue chime failed: " + ex.Message); try { System.Media.SystemSounds.Asterisk.Play(); } catch { } }
+                }
+                _overlay.ShowListening(_settings.WakeWord);
+                break;
+            case EngineState.Recognizing:
+                _overlay.ShowThinking();
+                break;
+            case EngineState.Listening:
+            case EngineState.Paused:
+            case EngineState.Yielding:
+            case EngineState.Error:
+            case EngineState.Starting:
+                if (!_replySpeaking) _overlay.FadeOut();
+                break;
+        }
+        UpdateStatusText(detail);
+    }
+
+    private void OnFinalText(string text)
+    {
+        _finalCount++;
+        _overlay.ShowFinal(text);
+        try { Clipboard.SetText(text); } catch (Exception ex) { Log.Warn("clipboard failed: " + ex.Message); }
+        SaveCommand(text);
+        Log.Info($"FINAL #{_finalCount}: {text}");
+        _resetStatus.Stop();
+        _resetStatus.Interval = 1500;
+        _resetStatus.Start();
+    }
+
+    private void SaveCommand(string text)
+    {
+        try
+        {
+            var now = DateTime.Now;
+            var rec = new CommandRecord { ts = now.ToString("yyyy-MM-dd HH:mm:ss"), text = text };
+            var jsonOpts = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+            var line = JsonSerializer.Serialize(rec, jsonOpts) + "\n";
+            File.AppendAllText(Path.Combine(AppPaths.DataDir, "history.jsonl"), line, new UTF8Encoding(false));
+
+            var inbox = Path.Combine(AppPaths.DataDir, "inbox");
+            Directory.CreateDirectory(inbox);
+            var inboxName = $"cmd-{now:yyyyMMdd-HHmmss-fff}.json";
+            File.WriteAllText(Path.Combine(inbox, inboxName),
+                JsonSerializer.Serialize(rec, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }), new UTF8Encoding(false));
+            File.WriteAllText(Path.Combine(AppPaths.DataDir, "last-command.txt"), text, new UTF8Encoding(false));
+
+            // 等 DSH「voice-wake-bridge」插件回执（data\voice-bridge\last-delivery.json），在托盘提示已交给语音助手。
+            _lastInboxFile = inboxName;
+            _bridgePolls = 0;
+            _bridgePoll.Stop();
+            _bridgePoll.Start();
+        }
+        catch (Exception ex) { Log.Warn("save command failed: " + ex.Message); }
+    }
+
+    /// <summary>Polls the DSH voice-bridge's last-delivery.json for an ack of the inbox command we just wrote.</summary>
+    private void PollBridgeDelivery()
+    {
+        if (_lastInboxFile == null) { _bridgePoll.Stop(); return; }
+        if (++_bridgePolls > 30) { _bridgePoll.Stop(); Log.Warn("bridge ack timeout for " + _lastInboxFile); return; }
+        try
+        {
+            var p = Path.Combine(AppPaths.DataDir, "voice-bridge", "last-delivery.json");
+            if (!File.Exists(p)) return;
+            using var doc = JsonDocument.Parse(File.ReadAllText(p));
+            var root = doc.RootElement;
+            string? file = root.TryGetProperty("file", out var f) ? f.GetString() : null;
+            if (!string.Equals(file, _lastInboxFile, StringComparison.Ordinal)) return;
+            string? status = root.TryGetProperty("status", out var s) ? s.GetString() : null;
+            _bridgePoll.Stop();
+            if (status == "delivered")
+            {
+                Log.Info("bridge ack: delivered " + file + " -> 语音助手");
+                _resetStatus.Stop();
+                _resetStatus.Interval = 4000;
+                _resetStatus.Start();
+                _statusItem.Text = "✓ 已交给语音助手 — 去 DSH「语音助手」看它执行";
+                _tray.Text = Shorten("已交给语音助手", 60);
+                SetIconColor(Color.FromArgb(150, 126, 255));
+            }
+            else
+            {
+                string err = root.TryGetProperty("error", out var e) ? (e.GetString() ?? "") : "";
+                Log.Warn($"bridge ack: delivery error for {file}: {err}");
+                _statusItem.Text = "语音助手投递失败，见 data\\voice-bridge\\bridge.log";
+            }
+        }
+        catch (Exception ex) { Log.Warn("bridge ack poll: " + ex.Message); }
+    }
+
+    // ------------------------------------------------------------------ 语音助手回复 → 胶囊再现 + TTS 朗读
+
+    private static string ReplyPath => Path.Combine(AppPaths.DataDir, "voice-bridge", "reply.json");
+
+    private static string ReadReplyId()
+    {
+        try
+        {
+            if (!File.Exists(ReplyPath)) return "";
+            using var doc = JsonDocument.Parse(File.ReadAllText(ReplyPath));
+            return doc.RootElement.TryGetProperty("id", out var id) ? (id.GetString() ?? "") : "";
+        }
+        catch { return ""; }
+    }
+
+    private void PollReply()
+    {
+        try
+        {
+            if (!File.Exists(ReplyPath)) return;
+            using var doc = JsonDocument.Parse(File.ReadAllText(ReplyPath));
+            var root = doc.RootElement;
+            string id = root.TryGetProperty("id", out var idEl) ? (idEl.GetString() ?? "") : "";
+            if (id.Length == 0 || string.Equals(id, _lastReplyId, StringComparison.Ordinal)) return;
+            _lastReplyId = id;
+            string text = root.TryGetProperty("text", out var txEl) ? (txEl.GetString() ?? "") : "";
+            if (text.Trim().Length == 0) return;
+            OnAssistantReply(text);
+        }
+        catch (JsonException) { /* file could be mid-write */ }
+        catch (IOException) { /* transient */ }
+        catch (Exception ex) { Log.Warn("reply poll: " + ex.Message); }
+    }
+
+    private void OnAssistantReply(string rawText)
+    {
+        var text = CleanReply(rawText);
+        if (text.Length == 0) return;
+        Log.Info("assistant reply: " + text);
+        _overlay.ShowReply(text);
+        _replySpeaking = true;
+        _engine.SetTtsSpeaking(true);
+        _resetStatus.Stop();
+        _statusItem.Text = "语音助手：" + Shorten(text, 40);
+        _tray.Text = Shorten("语音助手：" + text, 60);
+        SetIconColor(Color.FromArgb(150, 126, 255));
+
+        if (!_settings.TtsEnabled || _speaker == null)
+        {
+            FinishReply(false);
+            return;
+        }
+        _ = _speaker.SpeakAsync(text).ContinueWith(t =>
+        {
+            bool ok = t.Status == TaskStatus.RanToCompletion;
+            if (!ok) Log.Warn("tts speak failed: " + (t.Exception?.GetBaseException().Message ?? t.Status.ToString()));
+            Ui(() => FinishReply(ok));
+        });
+    }
+
+    private void FinishReply(bool spoke)
+    {
+        if (!_replySpeaking) return;
+        Log.Info(spoke ? "assistant reply spoken" : "assistant reply shown (no audio)");
+        _replySpeaking = false;
+        _engine.SetTtsSpeaking(false);
+        UpdateStatusText();
+        Task.Delay(spoke ? 700 : 3500).ContinueWith(_ => Ui(() => { if (!_replySpeaking) _overlay.FadeOut(); }));
+    }
+
+    private static string CleanReply(string raw)
+    {
+        var s = (raw ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+        s = Regex.Replace(s, @"\*\*|__|`", "");
+        s = Regex.Replace(s, @"(^|\s)#{1,6}\s*", " ");
+        s = Regex.Replace(s, @"\s+", " ");
+        return s.Trim();
+    }
+
+    private void UpdateStatusText(string? detail = null)
+    {
+        string s;
+        switch (_state)
+        {
+            case EngineState.Listening: s = $"● 监听中 — 说「{_settings.WakeWord}」"; break;
+            case EngineState.Woken: s = "正在聆听…"; break;
+            case EngineState.Recognizing: s = "正在识别…"; break;
+            case EngineState.Showing: s = "已识别" + (string.IsNullOrEmpty(detail) ? "" : "：" + Shorten(detail, 24)); break;
+            case EngineState.Paused: s = "已暂停监听"; break;
+            case EngineState.Yielding: s = "让路中 — 别的应用正在用麦克风"; break;
+            case EngineState.Error: s = "出错：" + Shorten(detail ?? "", 40); break;
+            default: s = "启动中…"; break;
+        }
+        _statusItem.Text = s;
+        _tray.Text = Shorten(s, 60);
+        SetIconColor(_state switch
+        {
+            EngineState.Listening => Color.FromArgb(110, 168, 254),
+            EngineState.Woken => Color.FromArgb(92, 214, 160),
+            EngineState.Recognizing => Color.FromArgb(92, 214, 160),
+            EngineState.Yielding => Color.FromArgb(245, 180, 84),
+            EngineState.Paused => Color.FromArgb(140, 144, 156),
+            EngineState.Error => Color.FromArgb(240, 96, 96),
+            _ => Color.FromArgb(110, 168, 254)
+        });
+        _pauseItem.Text = _engine.UserPaused ? "继续监听" : "暂停监听";
+    }
+
+    private void SetIconColor(Color c)
+    {
+        var old = _icon;
+        _icon = BuildIcon(c);
+        _tray.Icon = _icon;
+        try { old?.Dispose(); } catch { }
+    }
+
+    private void TogglePause()
+    {
+        _engine.SetUserPaused(!_engine.UserPaused);
+        _pauseItem.Text = _engine.UserPaused ? "继续监听" : "暂停监听";
+    }
+
+    private void SetAutostart(bool on)
+    {
+        try { Autostart.Set(on); Log.Info("autostart -> " + on); }
+        catch (Exception ex) { Log.Warn("autostart failed: " + ex.Message); }
+        _autostartItem.Checked = Autostart.IsEnabled();
+    }
+
+    private static void OpenFolder(string dir)
+    {
+        try { Directory.CreateDirectory(dir); System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "\"" + dir + "\"") { UseShellExecute = true }); } catch { }
+    }
+
+    private void ExitApp()
+    {
+        Log.Info("exit requested");
+        try { _tray.Visible = false; _tray.Dispose(); } catch { }
+        try { _engine.Dispose(); } catch { }
+        try { _overlay.Dispose(); } catch { }
+        ExitThread();
+    }
+
+    private static string Shorten(string s, int n) => string.IsNullOrEmpty(s) ? "" : (s.Length <= n ? s : s.Substring(0, n) + "…");
+
+    // ---- tray icon drawn on the fly ----
+    private static System.Drawing.Icon BuildIcon(Color accent)
+    {
+        using var bmp = new Bitmap(32, 32);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Color.Transparent);
+        using (var b = new SolidBrush(accent)) g.FillEllipse(b, 1, 1, 30, 30);
+        using (var wb = new SolidBrush(Color.White))
+        {
+            g.FillEllipse(wb, 13, 6, 6, 11);
+            using var pen = new Pen(Color.White, 2.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            g.DrawArc(pen, 9, 10, 14, 12, 0, 180);
+            g.DrawLine(pen, 16, 23, 16, 27);
+            g.DrawLine(pen, 11, 27, 21, 27);
+        }
+        var h = bmp.GetHicon();
+        return (System.Drawing.Icon)System.Drawing.Icon.FromHandle(h).Clone();
+    }
+
+    private sealed class CommandRecord
+    {
+        public string ts { get; set; } = "";
+        public string text { get; set; } = "";
+    }
+}
+
+internal static class Autostart
+{
+    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string ValueName = "VoiceWake";
+
+    public static bool IsEnabled()
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(RunKey);
+            return k?.GetValue(ValueName) != null;
+        }
+        catch { return false; }
+    }
+
+    public static void Set(bool on)
+    {
+        using var k = Registry.CurrentUser.CreateSubKey(RunKey);
+        if (on)
+        {
+            var exe = Environment.ProcessPath ?? "";
+            k.SetValue(ValueName, $"\"{exe}\" --autostart");
+        }
+        else
+        {
+            k.DeleteValue(ValueName, false);
+        }
+    }
+}

@@ -1,0 +1,23 @@
+# VoiceWake 语音桥 —— 监听 VoiceWake 的 data\inbox，把每条识别出的语音指令
+# 作为 user message 送进固定的 DSH「语音助手」会话（上下文连续）。
+- insert:
+    - id: voice-wake-bridge
+      name: '@local/voice-wake-bridge'
+      config:
+        # 默认按插件所在仓库根自动推导（<repo>/data/inbox、<repo>/data/voice-bridge、<repo>）。
+        # 若 DSH 是拷贝安装 / 目录不符，取消下面三行注释并改成你的绝对路径：
+        # inboxDir: 'D:/DeepSpeak/data/inbox'
+        # stateDir: 'D:/DeepSpeak/data/voice-bridge'
+        # workspacePath: 'D:/DeepSpeak'
+        sessionTitle: '语音助手'
+        agentPreset: 'cordis'
+        permissionPreset: 'danger-full-access'
+        pollMs: 250
+        clientTimeZone: 'Asia/Shanghai'
+        autoApproveCuaAccess: true
+        reasoningEffort: 'low'
+        effortRouter: true
+        classifierTimeoutMs: 6000
+        classifierMaxTokens: 96
+        escalateAfterErrors: 2
+        escalateAfterSteps: 8

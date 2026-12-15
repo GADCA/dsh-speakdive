@@ -1,0 +1,11 @@
+# Edge-TTS (Edge Read Aloud neural voices) for the spoken replies.
+# License: LGPL-3.0-only AND MIT - installed as a separate Python package and invoked via
+# scripts/edge_tts_helper.py (subprocess), not linked into VoiceWake.
+#
+# IMPORTANT (as of 2026-12-15): PyPI edge-tts 7.4.2 still uses the old Sec-MS-GEC v1 token and
+# intermittently gets HTTP 403 from Microsoft. The commit below includes the v2-token fix
+# (rany2/edge-tts PR #492). Install from this pinned archive URL until a fixed release is on PyPI.
+#
+#   python -m pip install -r scripts\requirements-tts.txt
+#
+edge-tts @ https://github.com/rany2/edge-tts/archive/cb000db4fc6ca508faf482ca4aa889f225835622.tar.gz

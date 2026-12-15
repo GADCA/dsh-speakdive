@@ -1,0 +1,35 @@
+{
+  "wakeWord": "你好小艺",
+  "keywordsFile": "config/keywords.txt",
+  "kws": {
+    "modelDir": "models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20",
+    "encoder": "",
+    "decoder": "",
+    "joiner": "",
+    "tokens": "",
+    "threshold": 0.25,
+    "score": 1.0,
+    "numThreads": 1
+  },
+  "asr": {
+    "model": "models/sensevoice-official/model.int8.onnx",
+    "tokens": "models/sensevoice-official/tokens.txt",
+    "language": "zh",
+    "useItn": true,
+    "numThreads": 2
+  },
+  "vad": {
+    "silenceMs": 800,
+    "maxUtteranceMs": 20000,
+    "noSpeechTimeoutMs": 5000,
+    "minSpeechMs": 150
+  },
+  "yieldToOtherMicApps": true,
+  "playCueSound": true,
+  "overlayMs": 6000,
+  "asrIdleMinutes": 5,
+  "ttsEnabled": true,
+  "ttsVoice": "zh-CN-XiaoxiaoNeural",
+  "ttsRate": "+0%",
+  "ttsPython": ""
+}

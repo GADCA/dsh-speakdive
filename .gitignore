@@ -1,0 +1,36 @@
+# build output
+bin/
+obj/
+dist/
+.dotnet_home/
+*.user
+*.suo
+.vs/
+
+# models (download: scripts/download-models.ps1)
+models/*
+!models/.gitkeep
+
+# runtime data & logs - may contain private transcripts / memory
+data/
+logs/
+*.log
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# secrets
+.env
+.env.*
+*.pem
+*.key
+secrets*.json
+
+# editors / OS
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store

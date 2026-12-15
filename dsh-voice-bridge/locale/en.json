@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "VoiceWake bridge",
+    "description": "Watches VoiceWake's data\\inbox and delivers every recognized voice command as a user message into one persistent \"语音助手\" session, so you can drive DSH hands-free. New commands only; stale inbox files are archived, not replayed. Disable this plugin to stop voice delivery."
+  }
+}

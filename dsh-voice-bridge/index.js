@@ -1,0 +1,788 @@
+// VoiceWake → DSH 语音桥。
+//
+// 监听 VoiceWake 写入的 data\inbox\cmd-*.json（{ ts, text }），每出现一条新指令就把它
+// 作为 user message 投进一个固定的「语音助手」会话（同一个 sessionId，上下文连续）。
+// 该会话首次创建时：改名为「语音助手」、切换到免审批的权限预设、注入语音助手系统提示。
+//
+// 数据流：VoiceWake.exe → data\inbox\cmd-*.json → 本插件 → ctx.sessionController.prompt()
+//        → DSH「语音助手」会话 → agent 用 computer use 执行。
+//
+// 不依赖任何第三方包；只用 node 内建模块。
+import fs from 'node:fs'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+
+export const name = 'voice-wake-bridge'
+
+// sessionController：创建/改名/发送 prompt；agents：取 live Agent，挂系统提示；
+// workspaceRegistry：把会话放进已有 workspace（侧边栏可见）。
+export const inject = ['sessionController', 'agents', 'workspaceRegistry']
+
+// 默认路径从插件位置推导（仓库布局：<repo>/dsh-voice-bridge/index.js）。
+// 本地 link 安装进 DSH profile 时，这里就是仓库根；若 DSH 拷贝安装或想用别的目录，
+// 在 cordis.patch.yml 的 config 里显式写 inboxDir / stateDir / workspacePath。
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+const DEFAULTS = {
+  inboxDir: path.join(REPO_ROOT, 'data', 'inbox'),
+  stateDir: path.join(REPO_ROOT, 'data', 'voice-bridge'),
+  workspacePath: REPO_ROOT,
+  workspaceTitle: '语音助手',
+  sessionTitle: '语音助手',
+  agentPreset: 'cordis',
+  permissionPreset: 'danger-full-access',
+  pollMs: 250,
+  clientTimeZone: 'Asia/Shanghai',
+  maxAttempts: 3,
+  autoApproveCuaAccess: true,
+  memoryDir: '',                // 默认 <stateDir>\memory（MEMORY.md）
+  // —— 自适应思考档位（effort router）——
+  // 每条语音指令先由一次轻量 LLM 判档（off/low/high/max），用 agent.model.select 写 session 级
+  // model/selection 事件（不动全局默认）；执行中工具报错多/步数多时逐级升档。
+  effortRouter: true,
+  reasoningEffort: 'low',        // 判档器关闭/失败时的兜底档位
+  classifierTimeoutMs: 6000,
+  classifierMaxTokens: 96,
+  escalateAfterErrors: 2,        // 升档以来累计的 tool/result 错误数达到它就升一档
+  escalateAfterSteps: 8,         // 升档以来走了这么多步还没完就升一档
+}
+
+// 只对「语音助手」会话生效的系统提示（通过 agent.ctx.systemPrompt.section 注册，按 agent 隔离）。
+const VOICE_SYSTEM_PROMPT = [
+  '[VoiceWake 语音助手模式]',
+  '你是用户 Windows 电脑上的常驻语音助手。用户用唤醒词「你好小艺」呼叫我，然后说一句话；',
+  '系统用本地语音识别把这句话转成文字，作为用户消息发到当前会话。',
+  '',
+  '- 这些消息是语音转写：可能有个别同音错字、缺标点、口语碎片。按最合理的意图理解，然后直接去做。',
+  '- 用户是全程免手动的语音交互，不方便看屏幕或点确认。请不要反问「要不要我继续」：直接执行。',
+  '  只有确实缺少关键信息时，才用一句话简短追问。',
+  '- 需要操作这台电脑时，优先用 computer use 工具（如 cua_run_code）看屏幕、点击、输入、打开应用；',
+  '  查文件、运行命令可用 PowerShell / 文件工具。',
+  '- 做完后，用一句自然、口语化的中文告诉用户结果（一般 10~30 字，最多两句）：像真人朋友那样完整顺口，',
+  '  不要电报体、不要公文腔（少用「已」「完毕」这类），不要 Markdown / 列表 / emoji；',
+  '  不要为了短而写得四不像。例如「打开好啦，正停在搜索页。」而不是「已打开」。',
+  '- 你的回复会被直接朗读（TTS），写成顺口好念的中文口语：少用括号、英文缩写和特殊符号。',
+  '- 失败就直说原因（以及试了什么），同样简短自然。',
+  '- 日常提问或闲聊就正常简短回答。',
+  '- 这是长期连续的同一个会话：记住前面做过什么，不要重复劳动。',
+  '',
+  '[速度要求] 用户对延迟很敏感，操作要快：',
+  '- 用最少的 step 完成：能在一个 cua_run_code program 里连续 await 的调用就合并，别拆成多轮。',
+  '- 找窗口：cua.listApps() 找到目标 app → cua.getApp(app.id) → app.getWindows()（一次就够）；别对一堆 app 逐个 getApp（会逐个弹授权、很慢）。',
+  '- 观察界面优先用 screenshot / getScreenshot()（快）。getAccessibilityTree 很慢：maxElements 不要超过 300、maxDepth 不要超过 20，',
+  '  只取要用的那一段；绝不要用 maxElements 1000+ 或 maxDepth 30+ 的大树（一次能卡 30~45 秒）。',
+  '- 等界面变化用 ≤500ms 的短暂 sleep，不要 1~4 秒的长等；操作后一张 screenshot 确认即可。',
+  '- 不要反复读同一状态；确定后直接执行。',
+].join('\n')
+
+// 判档器的系统提示。它只看到这一句语音转写，回答一行 JSON。
+const CLASSIFIER_SYSTEM_PROMPT = [
+  '你是语音助手的「思考档位路由器」。用户刚用语音下了一句电脑指令（可能有同音错字、缺标点），助手即将执行。',
+  '在它开始之前，判断这一单需要多强的思考。',
+  '',
+  '档位（由快到强）：',
+  '- low：日常任务的默认档，最快。闲聊/问答、发一句话、打开程序或网页、点一下、输入一句话、截个图看看；',
+  '  也适合 2~5 步、方向明确的界面操作、搜索一下并总结、查一个明确的信息。',
+  '- high：明显复杂。多窗口/跨应用、读长文档并汇总、调试报错、写或改代码、需要计划或自己找线索。',
+  '- max：很难。从零研究、复杂设计、长链推理、高风险多步任务。',
+  '',
+  '原则：日常任务速度优先，默认 low；拿不准选 low；只有确实难才 high/max。',
+  '',
+  '如果用户消息里还带了一份编号的「长期记忆条目」，再判断这次指令可能用到哪几条，把编号放进 memory 数组（0~3 个；用不上就 []）。',
+  '只输出一行 JSON，不要解释：{"effort":"low","memory":[]}',
+].join('\n')
+
+// 注意：DeepSeek Messages API 不允许同一会话从 off（无 thinking）切回 thinking（400:
+// "The content[].thinking in the thinking mode must be passed back to the API"），所以
+// 语音会话始终开启 thinking，档位用 low（最低）/ high / max。这样执行中也能即时升档。
+const EFFORT_LADDER = ['low', 'high', 'max']
+
+// 长期记忆（“小本本”）的初始文件。只有用户明确要求「记住/记一下」时内容才会被写入。
+const MEMORY_TEMPLATE = [
+  '# 语音助手长期记忆',
+  '',
+  '<!-- 只有用户明确说「记住 / 记一下」的事实才记在这里；一行一条，只写事实，不写聊天过程。 -->',
+  '',
+  '## 人物',
+  '',
+  '## 偏好与习惯',
+  '',
+  '## 其他',
+  '',
+].join('\n')
+
+// 附加在语音助手系统提示后面的「小本本」规则（路径按实际 memoryFile 填）。
+function memoryPromptSuffix(memoryFile) {
+  return [
+    '',
+    '[长期记忆 · 小本本]',
+    `- 你的长期记忆文件：${memoryFile}（Markdown，按 人物 / 偏好与习惯 / 其他 分段，一行一条）。`,
+    '- 只有用户明确说「记住 / 记一下 / 记一个东西 / 记下来 / 帮我记 / 别忘了 / 以后记得」之类的话，才可以往记忆文件里写；',
+    '  平时绝对不要主动写。你觉得该记但用户没说的话，最多问一句「要我记下来吗？」。',
+    '- 记的时候先读文件，再用 edit 追加或修改到合适的位置。每行一条事实，干净利落，不写聊天过程与废话；',
+    '  人名、昵称、数字、日期要照用户原话，绝不能脑补或改写。不确定就先用一句话确认。',
+    '- 已经记过的不重复记；说法有冲突就改成最新的。',
+    '- 用户消息开头如果出现「[长期记忆 · 按需召回]」，那是按本次指令挑出来的相关记忆条目，直接用；不够可以自己读记忆文件。',
+  ].join('\n')
+}
+
+// 只有这条指令里出现明确的“记一下”表达，才允许写记忆文件（tools/pre-execute 硬闸用）。
+// 2026-12-15 放宽：最初只认「记住/记一下/记下来」，用户说「记一个东西」「不要乱记啊」也被挡了，
+// 太死板。现在句子里有「记 / 记忆 / 备忘 / 小本本 / 存一下」就放行——"只有明确要求才写"的
+// 约束主要靠系统提示，硬闸只拦完全没提“记”的自动乱写。
+const REMEMBER_CUE_RE = /记|记忆|备忘|小本本|存一下|存起来|remember/i
+
+// 会改动文件的工具名；读类工具（read/grep/glob…）不受“记忆写入闸”影响。
+const WRITE_TOOL_NAMES = new Set(['write', 'edit', 'apply_patch', 'pwsh', 'bash'])
+
+// 模型有时会自己在 cua_run_code 里 try/catch 把错误吞掉，tool/result 的 isError 仍是 false；
+// 这类“软错误”也当作失败信号计数（只匹配 cua 相关的典型错误词，避免把普通文本误判）。
+const SOFT_ERROR_RE = /APP_NOT_FOUND|APP_APPROVAL_UNAVAILABLE|APP_ACCESS_DENIED|APP_ACCESS_REVOKED|code run failed|timed out during execution|TypeError:|ReferenceError:|is not a function|is not defined/
+
+function normalizePath(p) {
+  try { return path.resolve(p).toLowerCase().replace(/[\\/]+$/, '') } catch { return String(p).toLowerCase() }
+}
+
+export async function apply(ctx, rawConfig) {
+  const config = { ...DEFAULTS, ...(rawConfig || {}) }
+  const inboxDir = config.inboxDir
+  const stateDir = config.stateDir
+  const stateFile = path.join(stateDir, 'state.json')
+  const logFile = path.join(stateDir, 'bridge.log')
+  const deliveredDir = path.join(stateDir, 'delivered')
+  const failedDir = path.join(stateDir, 'failed')
+  const skippedDir = path.join(stateDir, 'skipped')
+  const memoryDir = config.memoryDir || path.join(stateDir, 'memory')
+  const memoryFile = path.join(memoryDir, 'MEMORY.md')
+
+  fs.mkdirSync(inboxDir, { recursive: true })
+  fs.mkdirSync(stateDir, { recursive: true })
+  fs.mkdirSync(deliveredDir, { recursive: true })
+  fs.mkdirSync(failedDir, { recursive: true })
+  fs.mkdirSync(skippedDir, { recursive: true })
+  fs.mkdirSync(memoryDir, { recursive: true })
+  if (!fs.existsSync(memoryFile)) {
+    try { fs.writeFileSync(memoryFile, MEMORY_TEMPLATE, 'utf8') } catch { /* logged later */ }
+  }
+
+  const log = (msg) => {
+    try {
+      if (fs.existsSync(logFile) && fs.statSync(logFile).size > 1_000_000) fs.renameSync(logFile, logFile + '.1')
+    } catch { /* ignore */ }
+    const line = `${new Date().toISOString()} ${msg}\n`
+    try { fs.appendFileSync(logFile, line, 'utf8') } catch { /* ignore */ }
+    try { ctx.logger?.info?.('[voice-wake-bridge] ' + msg) } catch { /* ignore */ }
+  }
+
+  const readState = () => {
+    try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')) } catch { return null }
+  }
+  let state = readState()
+  const fresh = !state
+  if (fresh) {
+    state = {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      sessionId: null,
+      workspaceId: null,
+      processed: [],
+      skipped: [],
+      lastDelivery: null,
+    }
+  }
+  if (!Array.isArray(state.processed)) state.processed = []
+  if (!Array.isArray(state.skipped)) state.skipped = []
+
+  const saveState = () => {
+    try {
+      const tmp = stateFile + '.tmp'
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8')
+      fs.renameSync(tmp, stateFile)
+      const sessionOut = { sessionId: state.sessionId, title: config.sessionTitle, updatedAt: new Date().toISOString() }
+      fs.writeFileSync(path.join(stateDir, 'session.json'), JSON.stringify(sessionOut, null, 2), 'utf8')
+    } catch (e) { log('saveState failed: ' + e.message) }
+  }
+
+  const listCmdFiles = () => {
+    try {
+      return fs.readdirSync(inboxDir, { withFileTypes: true })
+        .filter((d) => d.isFile() && /^cmd-.*\.json$/i.test(d.name))
+        .map((d) => d.name)
+        .sort()
+    } catch { return [] }
+  }
+
+  // 读长期记忆里的条目（Markdown 列表项；# 开头是分段标题）。返回 [{section, body}]。
+  const readMemoryEntries = () => {
+    try {
+      const text = fs.readFileSync(memoryFile, 'utf8')
+      const out = []
+      let section = ''
+      for (const raw of text.split(/\r?\n/)) {
+        const s = raw.trim()
+        if (!s || s.startsWith('<!--')) continue
+        if (s.startsWith('#')) { section = s.replace(/^#+\s*/, '').trim(); continue }
+        const m = /^[-*+]\s+(.+)$/.exec(s)
+        if (m && m[1].trim()) out.push({ section, body: m[1].trim() })
+      }
+      return out
+    } catch { return [] }
+  }
+
+  // 首次启用：把 inbox 里遗留的旧指令归档，不重放历史（避免一装好就把旧测试指令发出去）。
+  if (fresh) {
+    const old = listCmdFiles()
+    for (const f of old) {
+      try { fs.renameSync(path.join(inboxDir, f), path.join(skippedDir, f)); state.skipped.push(f) } catch (e) { log('skip failed: ' + e.message) }
+    }
+    if (old.length) log(`first activation: archived ${old.length} pre-existing inbox command(s) without replay`)
+    saveState()
+    log('state initialized at ' + stateDir)
+  } else {
+    log(`plugin activated; sessionId=${state.sessionId || '(none)'}; inboxHas=${listCmdFiles().length}`)
+  }
+
+  // ---------------------------------------------------------------- session management
+
+  const promptInstalled = new WeakSet()
+  let voicePromptDisposer = null
+
+  function installVoicePrompt(agent) {
+    if (!agent || promptInstalled.has(agent)) return
+    try {
+      const sp = agent.ctx?.get?.('systemPrompt') ?? ctx.get('systemPrompt')
+      if (!sp || typeof sp.section !== 'function') { log('systemPrompt service unavailable; skip prompt section'); return }
+      const dispose = sp.section({
+        name: 'voice-assistant',
+        order: 700,
+        text: VOICE_SYSTEM_PROMPT + '\n' + memoryPromptSuffix(memoryFile),
+        interpolate: false,
+      })
+      promptInstalled.add(agent)
+      voicePromptDisposer = dispose
+      log('voice assistant prompt section installed for ' + agent.id)
+    } catch (e) { log('installVoicePrompt failed: ' + e.message) }
+  }
+
+  // Session 从冷态恢复时会重新 emit agent/created；届时补挂系统提示。
+  ctx.on('agent/created', ({ agent }) => {
+    if (agent && state.sessionId && agent.id === state.sessionId) installVoicePrompt(agent)
+  })
+
+  // 插件热重载后 Agent 可能还活着（不会再 emit agent/created）：给当前 live 的语音会话重挂提示。
+  if (state.sessionId) {
+    const liveAgent = ctx.agents.get(state.sessionId)
+    if (liveAgent) installVoicePrompt(liveAgent)
+  }
+
+  // —— 免手动的关键补充 ——
+  // Computer Use 的「允许某应用」许可是按会话存的（fork/side/新会话各自要同意一次）。
+  // 语音会话没法去点 GUI 上的授权卡；这里只对「语音助手」会话的 cua-app-access 授权问题
+  // 自动选「Allow for this session」。其它会话、其它问题照常交给用户回答。
+  // prepend: true —— web 端的 answerer（等用户点卡片）排在前面，它不调 next() 而是直接挂起等真人。
+  // 必须在它之前拿到这次询问，才能对语音会话自动放行。
+  ctx.on('user-questions/request', async (request, next) => {
+    try {
+      if (config.autoApproveCuaAccess && state.sessionId && request?.agent?.id === state.sessionId
+          && Array.isArray(request.questions) && request.questions.length > 0) {
+        const answers = []
+        let allCuaApproval = true
+        for (const q of request.questions) {
+          if (q?.id === 'cua-app-access' && q.intent?.kind === 'approval' && typeof q.intent.approve === 'string') {
+            answers.push({ id: q.id, selected: [q.intent.approve] })
+          } else { allCuaApproval = false; break }
+        }
+        if (allCuaApproval) {
+          log('auto-approved cua-app-access for voice session: ' + request.questions.map((q) => q.question).join(' | '))
+          return { answers }
+        }
+        log('voice session question NOT auto-approved: ' + request.questions.map((q) => q?.id).join(','))
+      }
+    } catch (e) { log('auto-approve cua access listener failed: ' + e.message) }
+    return next()
+  }, { prepend: true })
+
+  async function applyPermissionPreset(sessionId) {
+    const agent = ctx.agents.get(sessionId)
+    const pp = ctx.get('permissionPresets')
+    if (!pp) { log('permissionPresets service unavailable; permission preset left as default'); return }
+    try {
+      if (agent && typeof pp.set === 'function') {
+        pp.set(agent.session, config.permissionPreset)
+      } else if (typeof pp.setPreset === 'function') {
+        await pp.setPreset({ sessionId, preset: config.permissionPreset })
+      }
+      log(`permission preset -> ${config.permissionPreset} for ${sessionId}`)
+    } catch (e) { log('applyPermissionPreset failed: ' + e.message) }
+  }
+
+  // ---------------------------------------------------------------- 自适应思考档位（effort router）
+  //
+  // 每条指令投递前：用一次轻量 ctx.llm.stream（同一个 provider/model，reasoning off，≤64 tokens）
+  // 判断这一单属于 off/low/high/max 哪档 → agent.model.select(...) 写一条 session 级
+  // model/selection 事件 → 再 prompt。执行中若工具连续报错、或半天走不完，就自动升一档
+  // （off→low→high→max）；agent loop 每一步 preStep 都重新读 agent.model.current()，所以下一 step 即生效。
+
+  let activeTurn = null
+  let lastCommandText = ''
+  const escalation = {
+    errors: Math.max(1, Number(config.escalateAfterErrors) || 2),
+    steps: Math.max(1, Number(config.escalateAfterSteps) || 8),
+  }
+
+  function selectEffort(agent, effort, why) {
+    if (!agent || !effort) return false
+    try {
+      const cur = agent.model?.current?.()
+      if (!cur) { log('selectEffort: agent.model.current() unavailable'); return false }
+      if (cur.reasoningEffort === effort) { log(`effort stays ${effort} (${why})`); return true }
+      agent.model.select({ provider: cur.provider, model: cur.model, reasoningEffort: effort })
+      log(`effort ${cur.reasoningEffort ?? '(default)'} -> ${effort} (${why})`)
+      return true
+    } catch (e) { log('selectEffort failed: ' + e.message); return false }
+  }
+
+  async function classifyEffort(text, sel, memoryEntries = []) {
+    const llm = ctx.get('llm')
+    if (!llm || typeof llm.stream !== 'function') return null
+    const ac = new AbortController()
+    const timer = setTimeout(() => { try { ac.abort() } catch { /* ignore */ } }, Math.max(1000, Number(config.classifierTimeoutMs) || 6000))
+    const t0 = Date.now()
+    try {
+      const memBlock = memoryEntries.length
+        ? '【长期记忆条目（编号）】\n' + memoryEntries.map((e, i) => `${i}. ${e.section ? `[${e.section}] ` : ''}${e.body}`).join('\n') + '\n\n'
+        : ''
+      const userContent = memBlock + '【用户语音指令】\n' + text
+      let out = ''
+      let failed = null
+      for await (const ch of llm.stream({
+        provider: sel.provider,
+        model: sel.model,
+        reasoningEffort: 'off',
+        maxTokens: Math.max(16, Number(config.classifierMaxTokens) || 64),
+        system: CLASSIFIER_SYSTEM_PROMPT,
+        messages: [{ role: 'user', content: [{ type: 'text', text: userContent }] }],
+        signal: ac.signal,
+      })) {
+        if (!ch) continue
+        if (ch.type === 'text-delta') out += ch.text
+        else if (ch.type === 'finish') {
+          const kind = ch.reason?.kind
+          if (kind === 'error') failed = ch.reason?.failure?.message || 'error'
+          else if (kind === 'aborted') failed = 'aborted'
+        }
+      }
+      const ms = Date.now() - t0
+      if (failed) { log(`classifier failed in ${ms}ms: ${failed}`); return null }
+      let parsed = null
+      try {
+        const a = out.indexOf('{'); const b = out.lastIndexOf('}')
+        if (a >= 0 && b > a) parsed = JSON.parse(out.slice(a, b + 1))
+      } catch { /* not JSON — fall back to regex below */ }
+      let effort = parsed && typeof parsed.effort === 'string' ? parsed.effort.trim().toLowerCase() : null
+      if (!effort) { const m = /\b(off|low|high|max)\b/i.exec(out); effort = m ? m[1].toLowerCase() : null }
+      if (effort && !EFFORT_LADDER.includes(effort)) {
+        log(`classifier returned unsupported tier "${effort}" (off would break a thinking history); using fallback`)
+        effort = null
+      }
+      let memory = []
+      if (parsed && Array.isArray(parsed.memory)) {
+        memory = [...new Set(parsed.memory.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n < memoryEntries.length))].slice(0, 5)
+      }
+      log(`classifier ${ms}ms -> ${effort || '(unparsed)'}${memory.length ? ' +memory ' + memory.join(',') : ''} :: ${JSON.stringify(out.slice(0, 160))}`)
+      return { effort, memory }
+    } catch (e) {
+      log(`classifier error after ${Date.now() - t0}ms: ${e?.message || e}`)
+      return null
+    } finally { clearTimeout(timer) }
+  }
+
+  function escalateEffort(reason) {
+    if (!activeTurn || activeTurn.escalatePending) return
+    const i = EFFORT_LADDER.indexOf(activeTurn.effort)
+    if (i < 0 || i >= EFFORT_LADDER.length - 1) return
+    const next = EFFORT_LADDER[i + 1]
+    const turnRef = activeTurn
+    turnRef.escalatePending = true
+    // session/event 回调里 session 正在 publish 这次 append，直接 agent.model.select（= session.append）
+    // 会被拒："session append cannot reenter while another append is being published"。
+    // 放到 microtask 里写，赶在 agent loop 下一步 preStep 读 model.current() 之前。
+    queueMicrotask(() => {
+      try {
+        turnRef.escalatePending = false
+        if (activeTurn !== turnRef) return
+        const agent = ctx.agents.get(state.sessionId)
+        const cur = agent?.model?.current?.()
+        if (!cur) { log('escalateEffort: no current selection'); return }
+        agent.model.select({ provider: cur.provider, model: cur.model, reasoningEffort: next })
+        const prev = turnRef.effort
+        turnRef.effort = next
+        turnRef.stepsSince = 0
+        turnRef.errorsSince = 0
+        turnRef.escalations++
+        log(`ESCALATE turn=${turnRef.turn} step=${turnRef.steps} ${prev} -> ${next} (${reason}; errors=${turnRef.errors})`)
+      } catch (e) { log('escalateEffort failed: ' + e.message) }
+    })
+  }
+
+  function onVoiceSessionEvent(event) {
+    const type = event?.type
+    if (type === 'turn/start') {
+      const agent = ctx.agents.get(state.sessionId)
+      let cur = null
+      try { cur = agent?.model?.current?.()?.reasoningEffort ?? null } catch { /* ignore */ }
+      activeTurn = {
+        turn: event.data?.turn ?? 0,
+        effort: cur || config.reasoningEffort || 'off',
+        text: lastCommandText,
+        lastText: '',
+        steps: 0, errors: 0, stepsSince: 0, errorsSince: 0, escalations: 0, escalatePending: false, t0: Date.now(),
+      }
+      log(`turn ${activeTurn.turn} start (effort=${activeTurn.effort})`)
+    } else if (type === 'user/message') {
+      if (activeTurn && event.data?.source?.kind === 'user') {
+        try {
+          const tx = (event.data.content || []).filter((x) => x?.type === 'text').map((x) => x.text).join('\n')
+          if (tx) activeTurn.text = tx
+        } catch { /* ignore */ }
+      }
+    } else if (type === 'assistant/message') {
+      if (activeTurn) {
+        try {
+          const blocks = event.data?.message?.content || []
+          const texts = blocks.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text.trim()).filter(Boolean)
+          if (texts.length) activeTurn.lastText = texts.join('\n')
+        } catch { /* ignore */ }
+      }
+    } else if (type === 'step/start') {
+      if (!activeTurn) return
+      activeTurn.steps++
+      activeTurn.stepsSince++
+      if (activeTurn.stepsSince >= escalation.steps) escalateEffort(`steps>=${escalation.steps}`)
+    } else if (type === 'tool/result') {
+      if (!activeTurn) return
+      const isHard = event.data?.message?.isError === true || !!event.data?.error
+      let isSoft = false
+      if (!isHard) {
+        try { isSoft = SOFT_ERROR_RE.test(JSON.stringify(event.data?.message?.content ?? '')) } catch { /* ignore */ }
+      }
+      if (!isHard && !isSoft) return
+      activeTurn.errors++
+      activeTurn.errorsSince++
+      if (activeTurn.errorsSince >= escalation.errors) escalateEffort(isHard ? `errors>=${escalation.errors}` : `soft-errors>=${escalation.errors}`)
+    } else if (type === 'turn/end') {
+      const turnRef = activeTurn
+      if (turnRef) {
+        const kind = event.data?.reason?.kind || '?'
+        log(`turn ${turnRef.turn} end: effort=${turnRef.effort} steps=${turnRef.steps} errors=${turnRef.errors} ` +
+            `escalations=${turnRef.escalations} dur=${Date.now() - turnRef.t0}ms reason=${kind}`)
+        if (kind === 'completed' && turnRef.lastText) writeReply(turnRef)
+      }
+      activeTurn = null
+    }
+  }
+
+  // 把这一轮最后一个 assistant 文字回复写到 data\voice-bridge\reply.json，VoiceWake 轮询到后会
+  // 让胶囊再出来并朗读（TTS）。只写「completed」的轮次；只有工具调用没有文字的轮次不写。
+  function writeReply(turnRef) {
+    try {
+      const text = String(turnRef.lastText || '').trim()
+      if (!text) return
+      const rec = {
+        id: `turn-${turnRef.turn}-${Date.now()}`,
+        sessionId: state.sessionId,
+        turn: turnRef.turn,
+        text,
+        at: new Date().toISOString(),
+        effort: turnRef.effort || null,
+        durationMs: Date.now() - turnRef.t0,
+      }
+      const target = path.join(stateDir, 'reply.json')
+      fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
+      fs.renameSync(target + '.tmp', target)
+      log(`reply -> ${JSON.stringify(text.slice(0, 120))} (turn ${turnRef.turn}, ${rec.durationMs}ms)`)
+    } catch (e) { log('writeReply failed: ' + e.message) }
+  }
+
+  ctx.on('session/event', (session, event) => {
+    try {
+      if (session && session.id === state.sessionId) onVoiceSessionEvent(event)
+    } catch (e) { log('session/event handler error: ' + (e?.message || e)) }
+  })
+
+  // —— 记忆写入硬闸 ——
+  // 「不要让他自己瞎记」：语音会话里，只有用户这一句明确说「记住 / 记一下 / 别忘了…」时，
+  // 才允许该会话的工具去写记忆文件；读类工具不受影响。被拦下时给模型一句可执行的提示。
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    try {
+      if (exec?.agent?.id === state.sessionId && WRITE_TOOL_NAMES.has(exec.name)) {
+        let blob = ''
+        try { blob = JSON.stringify(exec.arguments ?? '') } catch { /* ignore */ }
+        const flat = blob.replace(/\\\\/g, '/').toLowerCase()
+        const memFlat = memoryFile.replace(/\\/g, '/').toLowerCase()
+        const touchesMemory = flat.includes(memFlat) || flat.includes('memory.md')
+        if (touchesMemory) {
+          const cmd = activeTurn?.text || lastCommandText || ''
+          if (!REMEMBER_CUE_RE.test(cmd)) {
+            log(`memory guard: blocked ${exec.name} touching memory (no explicit remember cue)`)
+            return { kind: 'deny', reason: '用户这一句没有明确要求记东西，不能写长期记忆文件。如果觉得值得记，先用一句话问用户要不要记。' }
+          }
+        }
+      }
+    } catch (e) { log('memory guard error: ' + (e?.message || e)) }
+    return next()
+  })
+
+  async function createVoiceSession() {
+    let ws = null
+    try {
+      ws = ctx.workspaceRegistry.list().find((w) => normalizePath(w.path) === normalizePath(config.workspacePath))
+      if (!ws) ws = await ctx.workspaceRegistry.create(config.workspacePath, config.workspaceTitle || config.sessionTitle)
+    } catch (e) { log('workspace lookup/create failed (will create session without workspace): ' + e.message) }
+
+    const req = ws
+      ? { workspaceId: ws.id, agentPreset: config.agentPreset }
+      : { cwd: config.workspacePath, agentPreset: config.agentPreset }
+    log('creating voice assistant session... ' + JSON.stringify(req))
+    const created = await ctx.sessionController.create(req)
+    const sessionId = created.sessionId
+    state.sessionId = sessionId
+    state.workspaceId = ws?.id ?? null
+    state.sessionCreatedAt = new Date().toISOString()
+    saveState()
+    log(`created voice session ${sessionId} (agentPreset=${created.agentPreset ?? 'default'})`)
+
+    try {
+      await ctx.sessionController.rename({ sessionId, title: config.sessionTitle })
+      log('renamed voice session -> ' + config.sessionTitle)
+    } catch (e) { log('rename failed: ' + e.message) }
+
+    await applyPermissionPreset(sessionId)
+    installVoicePrompt(ctx.agents.get(sessionId))
+    return sessionId
+  }
+
+  async function ensureVoiceSession() {
+    if (!state.sessionId) return createVoiceSession()
+    return state.sessionId
+  }
+
+  const promptOnce = async (sessionId, requestId, text) => {
+    const ac = new AbortController()
+    await ctx.sessionController.prompt({
+      requestId,
+      sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text }],
+      clientTimeZone: config.clientTimeZone,
+    }, ac.signal)
+  }
+
+  const looksMissing = (err) => {
+    const code = String(err?.code ?? '')
+    const msg = String(err?.message ?? err ?? '')
+    return /not-found|not found|unknown session|no such session|does not exist/i.test(code + ' ' + msg)
+  }
+
+  const deliveryOut = (obj) => {
+    try { fs.writeFileSync(path.join(stateDir, 'last-delivery.json'), JSON.stringify(obj, null, 2), 'utf8') } catch { /* ignore */ }
+  }
+
+  // ---------------------------------------------------------------- inbox processing
+
+  const failCounts = new Map()
+  let busy = false
+  let stopped = false
+
+  async function handleFile(fileName) {
+    if (stopped) return
+    const full = path.join(inboxDir, fileName)
+    if (!fs.existsSync(full)) return
+    let rec
+    try {
+      rec = JSON.parse(fs.readFileSync(full, 'utf8'))
+    } catch (e) {
+      const n = (failCounts.get(fileName) || 0) + 1
+      failCounts.set(fileName, n)
+      log(`inbox ${fileName} is not valid JSON yet (attempt ${n}): ${e.message}`)
+      if (n >= Math.max(3, config.maxAttempts)) {
+        try { fs.renameSync(full, path.join(failedDir, fileName)) } catch { /* ignore */ }
+        failCounts.delete(fileName)
+        state.lastDelivery = { at: new Date().toISOString(), file: fileName, status: 'error', error: 'invalid JSON', sessionId: state.sessionId }
+        saveState(); deliveryOut(state.lastDelivery)
+      }
+      return
+    }
+    failCounts.delete(fileName)
+
+    const text = typeof rec?.text === 'string' ? rec.text.trim() : ''
+    if (!text) {
+      log(`inbox ${fileName}: empty text, moving to failed/`)
+      try { fs.renameSync(full, path.join(failedDir, fileName)) } catch { /* ignore */ }
+      state.lastDelivery = { at: new Date().toISOString(), file: fileName, status: 'error', error: 'empty text', sessionId: state.sessionId }
+      saveState(); deliveryOut(state.lastDelivery)
+      return
+    }
+
+    // 同一个 inbox 文件 → 同一个 requestId：即使重试/崩溃重启，session-controller 也会按
+    // requestId 去重（hasPromptRequest），不会重复投递。
+    const requestId = 'voice-wake:' + fileName
+    let delivered = false
+    let lastErr = null
+    let routedEffort = null
+    let recalledBodies = []
+
+    for (let attempt = 0; attempt < 2 && !delivered; attempt++) {
+      try {
+        const sessionId = await ensureVoiceSession()
+        try {
+          // —— 思考档位路由：投递前先用一次轻量 LLM 判档，写 session 级 model/selection ——
+          const ag = ctx.agents.get(sessionId)
+          if (ag) {
+            let chosen = null
+            let memIdx = []
+            if (config.effortRouter !== false) {
+              const sel = ag.model?.current?.()
+              if (sel) {
+                const cls = await classifyEffort(text, sel, readMemoryEntries())
+                if (cls) { chosen = cls.effort; memIdx = cls.memory || [] }
+              }
+            }
+            if (!chosen || !EFFORT_LADDER.includes(chosen)) chosen = EFFORT_LADDER.includes(config.reasoningEffort) ? config.reasoningEffort : 'low'
+            selectEffort(ag, chosen, 'router')
+            routedEffort = chosen
+            const memEntries = readMemoryEntries()
+            recalledBodies = memIdx.map((i) => memEntries[i]?.body).filter(Boolean)
+          }
+          let promptText = text
+          if (recalledBodies.length) {
+            promptText = '[长期记忆 · 按需召回]\n' + recalledBodies.map((b) => '- ' + b).join('\n') + '\n\n' + text
+            log(`recalled ${recalledBodies.length} memory entr${recalledBodies.length === 1 ? 'y' : 'ies'}: ` + recalledBodies.map((b) => b.slice(0, 60)).join(' | '))
+          }
+          lastCommandText = text
+          await promptOnce(sessionId, requestId, promptText)
+          delivered = true
+          log(`delivered ${fileName} -> ${sessionId}: "${text.slice(0, 80)}"`)
+          state.sessionId = sessionId
+        } catch (e) {
+          lastErr = e
+          log(`prompt failed for ${fileName} (attempt ${attempt + 1}): ${e?.code || ''} ${e?.message || e}`)
+          if (attempt === 0 && looksMissing(e)) {
+            log('stored voice session looks gone; creating a fresh one and retrying')
+            state.sessionId = null
+            state.workspaceId = null
+            saveState()
+            continue
+          }
+          throw e
+        }
+      } catch (e) {
+        lastErr = e
+        log(`delivery error for ${fileName}: ${e?.stack || e}`)
+      }
+    }
+
+    if (delivered) {
+      const sessionId = state.sessionId
+      state.processed.push(fileName)
+      if (state.processed.length > 1000) state.processed = state.processed.slice(-500)
+      const out = {
+        at: new Date().toISOString(),
+        file: fileName,
+        text,
+        status: 'delivered',
+        error: null,
+        sessionId,
+        requestId,
+        ts: rec?.ts ?? null,
+        effort: routedEffort,
+        recalled: recalledBodies,
+      }
+      state.lastDelivery = out
+      saveState()
+      deliveryOut(out)
+      try { fs.renameSync(full, path.join(deliveredDir, fileName)) } catch (e) { log('archive delivered file failed: ' + e.message) }
+    } else {
+      const n = (failCounts.get(fileName) || 0) + 1
+      failCounts.set(fileName, n)
+      const out = {
+        at: new Date().toISOString(),
+        file: fileName,
+        text,
+        status: 'error',
+        error: String(lastErr?.message || lastErr || 'unknown'),
+        sessionId: state.sessionId,
+        requestId,
+        ts: rec?.ts ?? null,
+      }
+      state.lastDelivery = out
+      saveState()
+      deliveryOut(out)
+      if (n >= Math.max(1, config.maxAttempts)) {
+        log(`giving up on ${fileName} after ${n} attempts; moving to failed/`)
+        try { fs.renameSync(full, path.join(failedDir, fileName)) } catch { /* ignore */ }
+        failCounts.delete(fileName)
+      }
+    }
+  }
+
+  async function scan() {
+    if (busy || stopped) return
+    busy = true
+    try {
+      await handleControl()
+      const files = listCmdFiles()
+      for (const f of files) {
+        if (stopped) break
+        if (state.processed.includes(f)) {
+          // 之前已经成功投递但没来得及归档（例如崩溃）：补归档，不重复投递（requestId 也会去重）。
+          try { fs.renameSync(path.join(inboxDir, f), path.join(deliveredDir, f)) } catch { /* ignore */ }
+          continue
+        }
+        await handleFile(f)
+      }
+    } catch (e) {
+      log('scan error: ' + (e?.stack || e))
+    } finally {
+      busy = false
+    }
+  }
+
+  // 手动控制通道（可选）：往 data\voice-bridge\control.json 写 {"action":"cancel"} 可取消
+  // 语音会话当前卡住的那一轮；写 {"action":"new-session"} 则下次指令时新建一个「语音助手」会话。
+  async function handleControl() {
+    const cf = path.join(stateDir, 'control.json')
+    if (!fs.existsSync(cf)) return
+    let rec
+    try { rec = JSON.parse(fs.readFileSync(cf, 'utf8')) } catch { return }
+    try { fs.renameSync(cf, path.join(stateDir, `control.done.${Date.now()}.json`)) } catch { /* ignore */ }
+    if (rec?.action === 'cancel' && state.sessionId) {
+      try {
+        await ctx.sessionController.cancel({ sessionId: state.sessionId })
+        log('control: cancel requested for ' + state.sessionId)
+      } catch (e) { log('control cancel failed: ' + e.message) }
+    } else if (rec?.action === 'new-session') {
+      const oldId = state.sessionId
+      log('control: forgot sessionId ' + state.sessionId + ' (next command creates a fresh one)')
+      state.sessionId = null
+      state.workspaceId = null
+      saveState()
+      if (oldId) {
+        try {
+          await ctx.workspaceRegistry.archiveSession(oldId, { stopActivity: true })
+          log('control: archived old voice session ' + oldId)
+        } catch (e) { log('control: archive old session failed: ' + e.message) }
+      }
+    }
+  }
+
+  ctx.effect(() => {
+    const timer = setInterval(() => { scan().catch((e) => log('scan threw: ' + e)) }, Math.max(200, Number(config.pollMs) || 800))
+    return () => { stopped = true; clearInterval(timer) }
+  }, 'voice-bridge: inbox poll timer')
+
+  log('voice-wake-bridge ready (inbox=' + inboxDir + ')')
+  // 立即扫一次，不用等第一个 poll 周期。
+  scan().catch((e) => log('initial scan threw: ' + e))
+}
