@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Check bridge syntax
+        run: node --check dsh-voice-bridge/index.js
+
+      - name: Check Python syntax
+        run: python -m py_compile scripts/edge_tts_helper.py scripts/make_market_index.py
+
+      - name: Validate JSON files
+        shell: python
+        run: |
+          import json, pathlib
+          for name in (
+              "docs/market/index.json",
+              "dsh-voice-bridge/package.json",
+              "config/settings.json",
+          ):
+              json.loads(pathlib.Path(name).read_text(encoding="utf-8"))
+          print("json ok")
+
+      - name: Build VoiceWake (win-x64)
+        run: dotnet publish src/VoiceWake/VoiceWake.csproj -c Release -r win-x64 --self-contained false -o dist/VoiceWake --nologo

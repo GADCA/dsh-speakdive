@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="vb-pill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#35d9ff"/>
+      <stop offset="0.5" stop-color="#7a6bff"/>
+      <stop offset="1" stop-color="#ff63c8"/>
+    </linearGradient>
+  </defs>
+  <rect x="2.5" y="9" width="31" height="18" rx="9" fill="url(#vb-pill)"/>
+  <rect x="4.5" y="11" width="27" height="14" rx="7" fill="#141a3a" fill-opacity="0.72"/>
+  <g fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round">
+    <rect x="10.4" y="14.2" width="4.2" height="7.6" rx="2.1" fill="#ffffff" stroke="none"/>
+    <path d="M8.6 18.6a4.9 4.9 0 0 0 7.8 0"/>
+    <path d="M12.5 23.4v2.4"/>
+    <path d="M10.3 25.8h4.4"/>
+  </g>
+  <g fill="none" stroke="#7ff0ff" stroke-width="1.8" stroke-linecap="round">
+    <path d="M20.2 15.6c1.4 1.6 1.4 3.2 0 4.8"/>
+    <path d="M23.6 13.8c2.6 2.8 2.6 5.6 0 8.4"/>
+  </g>
+  <circle cx="29.2" cy="18" r="1.6" fill="#ff9fe0"/>
+</svg>
