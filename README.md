@@ -40,7 +40,7 @@
 **微信 0–34s、原神 34–91.3s 以 1.0× 原速连续播放**：不加速、不跳剪、不裁切；画面常驻「原速 1.0× · 未加速」。旁白为 AI 合成（晓晓），演示为真实录屏。
 
 - 视频：[16:9 · 1080p（B站 / 视频号）](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_16x9_1080p.mp4) · [3:4 · 1080×1440（小红书，无 QR / 外链）](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_3x4_1080x1440.mp4)
-- 物料：[封面 16:9](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_cover_v3_16x9.png) · [封面 3:4](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_cover_v3_3x4.png) · [字幕 SRT](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_zh.srt) · [发布文案](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_copy_zh.md)
+- 物料：[封面 16:9](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_cover_v3_16x9.png) · [封面 3:4](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_cover_v3_3x4.png) · [字幕 SRT](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_zh.srt) · [发布文案](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_copy_zh.md) · [原速与数据核对](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_verify_zh.md)
 - 数据与权利：`docs/BENCHMARK.md`、`docs/RIGHTS_REVIEW.md`。演示中的 Windows / 微信 / 原神 等名称与画面归各自权利人所有，仅作兼容性演示，无合作或背书关系；**商业投放前请先读权利自查 §3–§4**。
 
 ## 功能
