@@ -1,8 +1,9 @@
 <div align="center">
-  <img src="docs/images/logo.svg" width="72" height="72" alt="dsh-speakdive logo" />
-  <h1>dsh-speakdive</h1>
-  <p><strong>Windows 常驻后台的语音 Computer-Use 助手</strong></p>
-  <p>本地唤醒词 · 本地 ASR · DeepSeek Harness CUA · Edge-TTS 语音回复</p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/brand-hero-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/brand-hero-light.png" />
+    <img src="docs/images/brand-hero-light.png" width="900" alt="dsh-speakdive — 说一句话，电脑自己干活。Windows 常驻语音 Computer-Use 助手" />
+  </picture>
   <p>
     <a href="https://github.com/GADCA/dsh-speakdive/releases"><img src="https://img.shields.io/github/v/release/GADCA/dsh-speakdive?label=Release&amp;color=2563eb" height="20" alt="Release" /></a>
     <a href="https://github.com/GADCA/dsh-speakdive/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GADCA/dsh-speakdive/ci.yml?label=CI" height="20" alt="CI" /></a>

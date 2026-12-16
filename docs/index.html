@@ -4,10 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>dsh-speakdive</title>
+  <link rel="icon" type="image/png" href="images/favicon.png" />
+  <meta name="theme-color" content="#05070B" />
+  <meta property="og:image" content="https://gadca.github.io/dsh-speakdive/images/brand-hero-light.png" />
   <style>
     :root { color-scheme: light dark; }
     body { max-width: 720px; margin: 64px auto; padding: 0 24px; font: 16px/1.65 system-ui, -apple-system, "Segoe UI", sans-serif; }
     h1 { margin: 0 0 4px; font-size: 32px; letter-spacing: -0.02em; }
+    .brand { display: flex; align-items: center; gap: 14px; margin-bottom: 6px; }
+    .brand img { width: 82px; height: auto; display: block; }
+    .brand h1 { margin: 0; }
     .tag { color: #666; margin: 0 0 24px; }
     h2 { margin: 32px 0 8px; font-size: 18px; }
     code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
@@ -17,7 +23,10 @@
   </style>
 </head>
 <body>
-  <h1>dsh-speakdive</h1>
+  <div class="brand">
+    <img src="images/logo.png" alt="dsh-speakdive logo" width="82" />
+    <h1>dsh-speakdive</h1>
+  </div>
   <p class="tag">Windows 上常驻后台的语音 Computer-Use 助手。说「你好小yi」，电脑看屏、点击、输入，完成后语音汇报。</p>
 
   <p><a href="https://github.com/GADCA/dsh-speakdive">GitHub 仓库</a> ·

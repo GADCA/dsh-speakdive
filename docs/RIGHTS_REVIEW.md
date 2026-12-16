@@ -66,6 +66,7 @@
 - **旁白**：v3 用晓晓 `zh-CN-XiaoxiaoNeural`；**v4 用云健 `zh-CN-YunjianNeural`（AI 合成，+16%）**，demo 里助手仍是晓晓。平台发布时请按平台要求勾选“AI 生成”声明；片尾/文案已写“旁白为 AI 合成语音”。
 - **演示原声**：用户本人与助手语音；无第三方音乐（§3 已核）。
 - **画面**：自制动效 + 用户本人录屏 + 用户自有的 GitHub 仓库截图。未使用任何图库素材。
+- **标志**：README / Pages 使用的新标志由项目作者提供（2026-12-16 更新）。原图保留为 `docs/images/logo-source.png`；裁掉透明留白后的 README 标志为 `docs/images/logo.png`，另导出 `brand-hero-light.png` / `brand-hero-dark.png` / `favicon.png`。归本项目品牌素材，未使用第三方 logo。
 - **字体**：Noto Sans SC（SIL OFL 1.1）、Archivo（OFL）、JetBrains Mono（OFL）。OFL 允许用于视频/商用设计且不要求署名；本说明仍作记录。
 - **代码/模型许可**：代码 MIT；依赖/模型许可见 `THIRD_PARTY_NOTICES.md`。视频本身不重新分发字体/音乐文件。
 
