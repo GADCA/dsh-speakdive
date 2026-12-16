@@ -1,6 +1,6 @@
 # Third-party components and model sources
 
-DeepSpeak's own code is MIT-licensed (see [LICENSE](LICENSE)). It builds on the following
+dsh-speakdive's own code is MIT-licensed (see [LICENSE](LICENSE)). It builds on the following
 components, models and services. **None of their code or weights are vendored in this repository**
 (except the tiny metadata `config/keywords.txt` keyword list, which is ours). The prebuilt
 VoiceWake release zips are compiled from this repository's source and include binaries of the
@@ -26,7 +26,7 @@ Apache-2.0 / MIT components below; those zips also ship `LICENSE` and this notic
   Set `"ttsEnabled": false` in `config/settings.json` for a fully local (text-only) reply.
 - **Tool dependencies**: DeepSeek Harness is a separate product; check its license before use.
 - Trademarks (DeepSeek, DeepSeek Harness, Microsoft Edge, etc.) belong to their owners.
-  DeepSpeak is a community prototype and is not endorsed by DeepSeek or Microsoft.
+  dsh-speakdive is a community prototype and is not endorsed by DeepSeek or Microsoft.
 - If you redistribute a built binary, ship the applicable third-party license texts alongside it.
   The prebuilt release zips do this. Model weights are **not** included in release zips; they are
   downloaded on demand from their upstream sources.

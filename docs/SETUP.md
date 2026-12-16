@@ -1,4 +1,4 @@
-# DeepSpeak 安装与配置
+# dsh-speakdive 安装与配置
 
 目标：在 **Windows 11** 上跑通「说一句『你好小yi』→ 电脑自己操作 → 晓晓语音汇报」。
 
@@ -26,8 +26,8 @@
 ## 2. 拉代码 + 一键准备
 
 ```powershell
-git clone https://github.com/<your-name>/DeepSpeak.git
-cd DeepSpeak
+git clone https://github.com/<your-name>/dsh-speakdive.git
+cd dsh-speakdive
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 ```
 
@@ -80,12 +80,12 @@ models\sensevoice-official\
 
 **方式 A（推荐，不用命令行）：在 DeepSeek Harness 里对助手说**
 
-> 用 `plugin_manager` 把本地的 `<DeepSpeak 绝对路径>\dsh-voice-bridge` 安装成 bundle，然后启用它。
+> 用 `plugin_manager` 把本地的 `<dsh-speakdive 绝对路径>\dsh-voice-bridge` 安装成 bundle，然后启用它。
 
 等价于工具调用：
 
 ```
-plugin_manager { action: "install_bundle", target: "F:\\...\\DeepSpeak\\dsh-voice-bridge" }
+plugin_manager { action: "install_bundle", target: "F:\\...\\dsh-speakdive\\dsh-voice-bridge" }
 ```
 
 装好后 DSH 的插件页会出现 **语音唤醒桥**（bundle 名 `@local/voice-wake-bridge`，行 id
@@ -95,17 +95,17 @@ plugin_manager { action: "install_bundle", target: "F:\\...\\DeepSpeak\\dsh-voic
 **方式 B：DSH CLI**（如果 `dsh` 在 PATH 上）
 
 ```powershell
-dsh plugin --profile desktop add "F:\...\DeepSpeak\dsh-voice-bridge"
+dsh plugin --profile desktop add "F:\...\dsh-speakdive\dsh-voice-bridge"
 ```
 
 **插件配置**：`dsh-voice-bridge/cordis.patch.yml`。默认路径按「插件所在仓库根」自动推导
 （`<repo>\data\inbox`、`<repo>\data\voice-bridge`、`workspacePath = <repo>`）。
-**如果 DSH 是拷贝安装、或日志里的 inbox 不是你的 DeepSpeak 目录**，把下面三行取消注释并改成绝对路径：
+**如果 DSH 是拷贝安装、或日志里的 inbox 不是你的 dsh-speakdive 目录**，把下面三行取消注释并改成绝对路径：
 
 ```yaml
-inboxDir: 'D:/DeepSpeak/data/inbox'
-stateDir: 'D:/DeepSpeak/data/voice-bridge'
-workspacePath: 'D:/DeepSpeak'
+inboxDir: 'D:/dsh-speakdive/data/inbox'
+stateDir: 'D:/dsh-speakdive/data/voice-bridge'
+workspacePath: 'D:/dsh-speakdive'
 ```
 
 改完让 DSH 重载插件（或重启 DSH）。安装成功的标志：`data\voice-bridge\bridge.log` 出现
@@ -197,7 +197,7 @@ workspacePath: 'D:/DeepSpeak'
 
 **说了话但没有交给 DeepSeek**
 - `data\voice-bridge\bridge.log` 有没有 `delivered cmd-...`？没有 → 插件没装好/没启用，看第 3 步。
-- `data\voice-bridge\bridge.log` 的 `inbox=` 路径是否等于你的 `DeepSpeak\data\inbox`？不是 → 改 cordis.patch.yml 路径。
+- `data\voice-bridge\bridge.log` 的 `inbox=` 路径是否等于你的 `dsh-speakdive\data\inbox`？不是 → 改 cordis.patch.yml 路径。
 - DeepSeek Harness 要开着；插件跑在它的 Host 里。
 
 **有回复但没声音**

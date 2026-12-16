@@ -105,7 +105,7 @@ OpenAI 把“电脑操作”单独做成了产品；对标意义比模型跑分�
 
 ### 3.3 我们相对它站在哪
 
-| | OpenAI Skydive | DeepSpeak（本项目） |
+| | OpenAI Skydive | dsh-speakdive（本项目） |
 |---|---|---|
 | 平台 | 仅 macOS 26+ | **Windows 11 x64** |
 | 待机监听 | 后台监听也扣每周额度 | **本地唤醒，0 token，不花钱** |
@@ -123,7 +123,7 @@ OpenAI 把“电脑操作”单独做成了产品；对标意义比模型跑分�
 - **Dodaios**：本地 agent OS，语音/聊天驱动，支持自带模型。
 - **Omnipilot / AnovaX / Legato / Project JARVIS** 等：各有侧重（MCP、多 Agent、浏览器、跨平台）。
 
-DeepSpeak 的差异点不是“又一个通用 Agent 框架”，而是把 **Windows 常驻语音链路** 串成一个完整原型：
+dsh-speakdive 的差异点不是“又一个通用 Agent 框架”，而是把 **Windows 常驻语音链路** 串成一个完整原型：
 本地 KWS（离线、0 token）→ 本地 SenseVoice → DeepSeek Harness 的 CUA → Edge-TTS 晓晓语音汇报 → 插件 / 一条命令安装；并公开实测成本与速度。
 
 ## 5. 唤醒词与品牌风险

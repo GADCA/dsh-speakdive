@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Live E2E driver for the DeepSpeak follow-up-listening feature.
+"""Live E2E driver for the dsh-speakdive follow-up-listening feature.
 
 Writes a test command into data/inbox (same path as a recognised voice command),
 waits for VoiceWake to enter FOLLOW-UP, optionally plays a WAV through the

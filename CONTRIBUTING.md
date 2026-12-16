@@ -1,6 +1,6 @@
-# Contributing to DeepSpeak
+# Contributing to dsh-speakdive
 
-DeepSpeak 是一个很小的、单机跑通的原型。欢迎任何让「说一句 → 电脑自己干活 → 开口汇报」更可靠、更便宜、更开放的工作。
+dsh-speakdive 是一个很小的、单机跑通的原型。欢迎任何让「说一句 → 电脑自己干活 → 开口汇报」更可靠、更便宜、更开放的工作。
 
 ## 可以帮什么忙
 

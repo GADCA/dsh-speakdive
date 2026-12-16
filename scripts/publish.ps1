@@ -1,4 +1,4 @@
-﻿# DeepSpeak - build & publish VoiceWake from source (win-x64).
+﻿# dsh-speakdive - build & publish VoiceWake from source (win-x64).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\publish.ps1

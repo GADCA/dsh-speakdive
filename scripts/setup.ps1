@@ -1,4 +1,4 @@
-﻿# DeepSpeak - one-command setup for a fresh Windows checkout.
+﻿# dsh-speakdive - one-command setup for a fresh Windows checkout.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 #
@@ -26,12 +26,12 @@ param(
   [switch]$SkipBuild,
   [switch]$FromSource,
   [switch]$SelfContainedPrebuilt,
-  [string]$PrebuiltBase = 'https://github.com/GADCA/DeepSpeak/releases/latest/download',
+  [string]$PrebuiltBase = 'https://github.com/GADCA/dsh-speakdive/releases/latest/download',
   [string]$PrebuiltZip = ''
 )
 
 $ErrorActionPreference = 'Stop'
-Write-Host '=== DeepSpeak setup ===' -ForegroundColor Cyan
+Write-Host '=== dsh-speakdive setup ===' -ForegroundColor Cyan
 Write-Host "repo root: $Root"
 
 function Find-DotnetExe {

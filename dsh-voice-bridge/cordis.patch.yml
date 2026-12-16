@@ -6,9 +6,9 @@
       config:
         # 默认按插件所在仓库根自动推导（<repo>/data/inbox、<repo>/data/voice-bridge、<repo>）。
         # 若 DSH 是拷贝安装 / 目录不符，取消下面三行注释并改成你的绝对路径：
-        # inboxDir: 'D:/DeepSpeak/data/inbox'
-        # stateDir: 'D:/DeepSpeak/data/voice-bridge'
-        # workspacePath: 'D:/DeepSpeak'
+        # inboxDir: 'D:/dsh-speakdive/data/inbox'
+        # stateDir: 'D:/dsh-speakdive/data/voice-bridge'
+        # workspacePath: 'D:/dsh-speakdive'
         sessionTitle: '语音助手'
         agentPreset: 'cordis'
         permissionPreset: 'danger-full-access'

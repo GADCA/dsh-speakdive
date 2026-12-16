@@ -1,12 +1,12 @@
 <div align="center">
-  <img src="docs/images/logo.svg" width="72" height="72" alt="DeepSpeak logo" />
-  <h1>DeepSpeak</h1>
+  <img src="docs/images/logo.svg" width="72" height="72" alt="dsh-speakdive logo" />
+  <h1>dsh-speakdive</h1>
   <p><strong>Windows 常驻后台的语音 Computer-Use 助手</strong></p>
   <p>本地唤醒词 · 本地 ASR · DeepSeek Harness CUA · Edge-TTS 语音回复</p>
   <p>
-    <a href="https://github.com/GADCA/DeepSpeak/releases"><img src="https://img.shields.io/github/v/release/GADCA/DeepSpeak?label=Release&amp;color=2563eb" height="20" alt="Release" /></a>
-    <a href="https://github.com/GADCA/DeepSpeak/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GADCA/DeepSpeak/ci.yml?label=CI" height="20" alt="CI" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/GADCA/DeepSpeak?label=License&amp;color=16a34a" height="20" alt="MIT License" /></a>
+    <a href="https://github.com/GADCA/dsh-speakdive/releases"><img src="https://img.shields.io/github/v/release/GADCA/dsh-speakdive?label=Release&amp;color=2563eb" height="20" alt="Release" /></a>
+    <a href="https://github.com/GADCA/dsh-speakdive/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GADCA/dsh-speakdive/ci.yml?label=CI" height="20" alt="CI" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/GADCA/dsh-speakdive?label=License&amp;color=16a34a" height="20" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-475569" height="20" alt="Platform: Windows 11 x64" />
     <img src="https://img.shields.io/badge/.NET-8-512BD4" height="20" alt=".NET 8" />
     <img src="https://img.shields.io/badge/Python-3.9%2B-3776AB" height="20" alt="Python 3.9+" />
@@ -26,13 +26,14 @@
 </div>
 
 <p align="center">
-  <img src="docs/images/overlay-listening.png" alt="DeepSpeak 悬浮窗：正在聆听" width="720" />
+  <img src="docs/images/overlay-listening.png" alt="dsh-speakdive 悬浮窗：正在聆听" width="720" />
 </p>
 
-> DeepSpeak 把本地语音唤醒、本地语音识别、DeepSeek Harness 的 computer use 与 Edge-TTS 语音回复串成一条无需鼠标键盘的 Windows 桌面工作流。
+> dsh-speakdive 把本地语音唤醒、本地语音识别、DeepSeek Harness 的 computer use 与 Edge-TTS 语音回复串成一条无需鼠标键盘的 Windows 桌面工作流。
 > 说一句「你好小yi」，电脑自己看屏幕、点击、输入，完成后用语音汇报结果。
 > 当前为 Windows 11 实机验证的独立社区开源原型（MIT，2026-12-16），非 DeepSeek 官方项目。
 > 唤醒词文本写作「你好小yi」（口语读音仍为 xiǎo yì）；本项目是独立的社区项目，与华为及其他厂商无关，也不暗示任何认可或授权。
+> 本项目与 DeepSeek、OpenAI、腾讯、米哈游、华为均无关联或授权关系；演示中的第三方名称/画面仅作兼容性演示。名称、素材与发布自查见 [docs/RIGHTS_REVIEW.md](docs/RIGHTS_REVIEW.md)。
 
 ## 功能
 
@@ -75,15 +76,15 @@
 
 将下面这段发给能执行本地命令、能操作桌面的 AI Agent：
 
-> 请安装并验证 https://github.com/GADCA/DeepSpeak 。先阅读仓库里的 `docs/INSTALL_FOR_AGENTS.md`，按其中的步骤逐步执行并完成验收；需要我操作的地方直接告诉我。
+> 请安装并验证 https://github.com/GADCA/dsh-speakdive 。先阅读仓库里的 `docs/INSTALL_FOR_AGENTS.md`，按其中的步骤逐步执行并完成验收；需要我操作的地方直接告诉我。
 
 `docs/INSTALL_FOR_AGENTS.md` 包含前置检查、逐步命令、预期输出、验收清单、失败处理；根目录 [`AGENTS.md`](AGENTS.md) 也指向它。详细手动说明见 [docs/SETUP.md](docs/SETUP.md)。
 
 ### 方式二：命令行安装
 
 ```powershell
-git clone https://github.com/GADCA/DeepSpeak.git
-cd DeepSpeak
+git clone https://github.com/GADCA/dsh-speakdive.git
+cd dsh-speakdive
 
 # 默认快路径：模型 (~265MB) + edge-tts + 预编译 VoiceWake（约 9MB；不需要 .NET SDK / NuGet）
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
@@ -96,7 +97,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -FromSource
 
 - 下载两个模型；
 - `pip install` 固定 commit 的 edge-tts；
-- 从 [latest release](https://github.com/GADCA/DeepSpeak/releases/latest) 下载预编译 VoiceWake 到 `dist\VoiceWake\`：
+- 从 [latest release](https://github.com/GADCA/dsh-speakdive/releases/latest) 下载预编译 VoiceWake 到 `dist\VoiceWake\`：
   - 已有 .NET 8 Desktop Runtime → `VoiceWake-win-x64.zip`（~9 MB）；
   - 没有检测到 Desktop Runtime → 自动改用 `VoiceWake-selfcontained-win-x64.zip`（~74 MB，自带运行时，**不需要安装 .NET**）；
 - 预编译下载失败时才回退到源码构建（此时才需要 .NET SDK）。
@@ -121,11 +122,11 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 然后安装 DSH 插件（一次性）：
 
 1. 打开 DeepSeek Harness 桌面版，保持运行；
-2. 对 DSH 的助手说：`用 plugin_manager 把下面这个本地 bundle 安装并启用：<DeepSpeak 绝对路径>\dsh-voice-bridge`；
+2. 对 DSH 的助手说：`用 plugin_manager 把下面这个本地 bundle 安装并启用：<dsh-speakdive 绝对路径>\dsh-voice-bridge`；
 3. 确认 `data\voice-bridge\bridge.log` 出现 `voice-wake-bridge ready (inbox=...)`。
 
 或者通过 DSH 插件索引安装：打开「自定义插件索引」→ 发现 → 添加索引源
-`https://gadca.github.io/DeepSpeak/market/index.json` → 搜索 **DeepSpeak voice bridge** → 安装。
+`https://gadca.github.io/dsh-speakdive/market/index.json` → 搜索 **dsh-speakdive voice bridge** → 安装。
 该索引只包含语音桥插件；VoiceWake、模型和 edge-tts 仍需按上文执行 `scripts\setup.ps1`。
 
 ### 安装耗时与常见卡点
@@ -244,6 +245,15 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 
 完整公式、逐 turn 账本、来源与限制见 **[docs/BENCHMARK.md](docs/BENCHMARK.md)**。
 
+## 权利、合规与发布注意
+
+- **名称**：`dsh-speakdive`（DSH + SpeakDive）。旧名 `DeepSpeak` 与同名项目/App 冲突，已全仓/全片替换；不简称 SpeakDive，避免与已有同名听写工具混淆；不是 DeepSeek 官方项目。
+- **录屏内容**：演示片段为 1.0× 原速真实录屏，含 Windows 11、微信、原神 的界面与名称；属兼容性演示的指示性使用，**无授权合作/背书关系**。《原神》画面/商标风险最高：片尾已加免责声明、不将游戏画面用于封面、不使用游戏音频；**若付费投放，建议先将该段替换为系统/开源应用全过程演示**。
+- **对比表述**：数字来自 OpenAI 官方公开页（2026-12-14/16 查询）与本机实测；已注明日期、来源与“不同 benchmark 不可直接换算”；不使用贬损性措辞。最新模型/竞品信息可能变化，发布前可复核。
+- **AI 与授权**：旁白为 Edge-TTS 晓晓（AI 合成）；BGM 为 CC0 / CC BY 4.0（已署名）；字体为 OFL；代码 MIT。发布时请勾选平台的“AI 生成”标识；付费推广请依法标“广告”。
+- **小红书版**：3:4 成片不放二维码/完整外链，只写「GitHub 搜 dsh-speakdive」；B 站 16:9 版保留 URL 与二维码。正文已按此写好。
+- **完整自查**（含商标、唤醒词同音残留、微信自动化条款、音乐/字体授权、隐私、平台规则与整改清单）：[docs/RIGHTS_REVIEW.md](docs/RIGHTS_REVIEW.md)。
+
 ## 文档
 
 - [docs/SETUP.md](docs/SETUP.md) — 手动安装、配置、排错
@@ -252,6 +262,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 - [docs/TESTING.md](docs/TESTING.md) — 实机验证数据
 - [docs/FOLLOWUP_TEST.md](docs/FOLLOWUP_TEST.md) — 自动续听（`[[FOLLOW_UP]]`）的测试方案与实测记录
 - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 成本 / 速度实测，OpenAI Skydive 对比与社区项目调研
+- [docs/RIGHTS_REVIEW.md](docs/RIGHTS_REVIEW.md) — 名称、画面、音乐、对比表述与国内平台发布自查
 - [docs/PUBLISHING.md](docs/PUBLISHING.md) — DSH 插件索引与官方市场现状
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 参与贡献
 - [AGENTS.md](AGENTS.md) — 给 AI 的仓库入口说明
@@ -260,6 +271,6 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 
 - 本仓库代码：[MIT](LICENSE)
 - 第三方组件与模型来源：[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)（sherpa-onnx Apache-2.0、SenseVoice MIT、NAudio MIT、edge-tts LGPL-3.0-only AND MIT、.NET 8 MIT）
-- 问题反馈：[Issues](https://github.com/GADCA/DeepSpeak/issues) · 贡献：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 问题反馈：[Issues](https://github.com/GADCA/dsh-speakdive/issues) · 贡献：[CONTRIBUTING.md](CONTRIBUTING.md)
 - DSH 官方插件市场现状：目前**没有**第三方可投稿的中央市场（2026-12-15 查证，官方 2026-11 宣布将建设）；本仓库使用自定义插件索引分发，见 [docs/PUBLISHING.md](docs/PUBLISHING.md)
-- 非 DeepSeek 官方项目；DeepSeek、DeepSeek Harness、Microsoft Edge 等名称归各自所有者。
+- 非 DeepSeek / OpenAI / 腾讯 / 米哈游 / 华为 官方项目；DeepSeek、DeepSeek Harness、Windows、微信、原神、OpenAI、Skydive、Microsoft Edge 等名称/画面归各自权利人所有，仅作兼容性演示，无合作或背书关系。

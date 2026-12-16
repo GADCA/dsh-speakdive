@@ -1,4 +1,4 @@
-﻿# DeepSpeak - one-click model downloader.
+﻿# dsh-speakdive - one-click model downloader.
 #
 # Models are NOT stored in this repository (about 260 MB total). This script fetches them
 # from their official upstream sources into <repo>\models\, which is what config\settings.json

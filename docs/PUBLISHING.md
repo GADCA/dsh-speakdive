@@ -7,13 +7,13 @@
 
 ## 当前状态（2026-12-15 已上线）
 
-- 仓库：<https://github.com/GADCA/DeepSpeak>
-- GitHub Pages：<https://gadca.github.io/DeepSpeak/>
-- **插件索引 URL**：<https://gadca.github.io/DeepSpeak/market/index.json>
+- 仓库：<https://github.com/GADCA/dsh-speakdive>
+- GitHub Pages：<https://gadca.github.io/dsh-speakdive/>
+- **插件索引 URL**：<https://gadca.github.io/dsh-speakdive/market/index.json>
   （已启用 Pages：`main` / `/docs`；索引 `source.commit = 3ba917d36f6b960a65b568f899f917b2b2a8ea94`）
 - 仓库已设置 topics：`dsh-plugin`、`deepseek-harness`、`voice-assistant`、`computer-use`、`windows`。
 - 用户安装：DSH → 插件 → 打开实验性的「自定义插件索引」→ 发现 → 添加索引源（上面的 URL）→
-  搜索 **DeepSpeak voice bridge** → 安装。
+  搜索 **dsh-speakdive voice bridge** → 安装。
 
 ## 结论
 
@@ -48,7 +48,7 @@
 
 ## 上架步骤（需要你有 GitHub 账号）
 
-1. 在 GitHub 建一个**公开**仓库（例如 `DeepSpeak`），push 本目录的 `main` 分支。
+1. 在 GitHub 建一个**公开**仓库（例如 `dsh-speakdive`），push 本目录的 `main` 分支。
 2. 仓库 **Settings → Pages**：Source 选 `Deploy from a branch` → 分支 `main` / 目录 `/docs`。
    索引 URL 将是：
    `https://<user>.github.io/<repo>/market/index.json`
@@ -66,7 +66,7 @@
 5. 用户侧安装：
    1. DSH → 插件 → 打开实验性的 **自定义插件索引**（Custom plugin indexes）；
    2. 插件 → **发现** → **添加索引源** → 粘贴上面的 Pages URL；
-   3. 找到 **DeepSpeak voice bridge** → 安装。
+   3. 找到 **dsh-speakdive voice bridge** → 安装。
 6. 安装后按 [SETUP.md](SETUP.md) 用 `scripts\setup.ps1` 准备 VoiceWake + 模型。
 
 ## 索引格式要点（`format: 1`）
@@ -85,7 +85,7 @@
 - **版本更新**：每次发新 commit/新版本，都要更新 `index.json` 里的 `commit`、`publishTimestamp`
   （跑一遍生成脚本即可）。
 - **npm 名称**：当前包名是 `@local/voice-wake-bridge`（本地 link 用）。要 `npm publish` 时需改成
-  你自己拥有的唯一名字（如 `deepspeak-voice-bridge`），并同步改 `cordis.patch.yml` 的 `name`，
+  你自己拥有的唯一名字（如 `dsh-speakdive-voice-bridge`），并同步改 `cordis.patch.yml` 的 `name`，
   然后重新跑一遍生成脚本。仅走 git 源索引的话不必。
 - 本仓库不会替你执行任何外部写操作（创建 GitHub 仓库、加 topic、GitHub Pages、npm 发布）；
   这些需要你亲自做或明确授权。

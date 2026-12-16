@@ -1,8 +1,8 @@
 {
   "format": 1,
   "title": {
-    "en": "DeepSpeak",
-    "zh": "DeepSpeak"
+    "en": "dsh-speakdive",
+    "zh": "dsh-speakdive"
   },
   "description": {
     "en": "Voice-first, always-on computer use for DeepSeek Harness (Windows).",
@@ -12,18 +12,18 @@
     {
       "name": "@local/voice-wake-bridge",
       "title": {
-        "en": "DeepSpeak voice bridge",
-        "zh": "DeepSpeak 语音唤醒桥"
+        "en": "dsh-speakdive voice bridge",
+        "zh": "dsh-speakdive 语音唤醒桥"
       },
       "description": {
-        "en": "Watches VoiceWake's inbox and delivers every recognized voice command into a persistent DSH session. The session runs computer use for you and its reply is spoken back through Edge-TTS. Requires the DeepSpeak VoiceWake app and local models (one-click setup in the repo).",
-        "zh": "监听 VoiceWake 的 inbox，把每条语音指令送进固定的 DSH 会话并用 computer use 执行；干完活后回复会由 Edge-TTS 晓晓念出来。还需要 DeepSpeak 的 VoiceWake 程序与本地模型（仓库内一键脚本）。"
+        "en": "Watches VoiceWake's inbox and delivers every recognized voice command into a persistent DSH session. The session runs computer use for you and its reply is spoken back through Edge-TTS. Requires the dsh-speakdive VoiceWake app and local models (one-click setup in the repo).",
+        "zh": "监听 VoiceWake 的 inbox，把每条语音指令送进固定的 DSH 会话并用 computer use 执行；干完活后回复会由 Edge-TTS 晓晓念出来。还需要 dsh-speakdive 的 VoiceWake 程序与本地模型（仓库内一键脚本）。"
       },
       "icon": "icon.svg",
-      "author": "DeepSpeak contributors",
-      "homepage": "https://github.com/GADCA/DeepSpeak",
+      "author": "dsh-speakdive contributors",
+      "homepage": "https://github.com/GADCA/dsh-speakdive",
       "repository": {
-        "url": "https://github.com/GADCA/DeepSpeak",
+        "url": "https://github.com/GADCA/dsh-speakdive",
         "directory": "dsh-voice-bridge"
       },
       "versions": [
@@ -32,7 +32,7 @@
           "publishTimestamp": 1797342425,
           "source": {
             "type": "git",
-            "url": "https://github.com/GADCA/DeepSpeak",
+            "url": "https://github.com/GADCA/dsh-speakdive",
             "commit": "3ba917d36f6b960a65b568f899f917b2b2a8ea94",
             "path": "dsh-voice-bridge"
           },

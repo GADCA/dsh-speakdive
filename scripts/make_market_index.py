@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Generate docs/market/index.json - a DSH custom plugin index (format 1).
 
-Run it after you push DeepSpeak to GitHub (public repo, GitHub Pages from /docs):
+Run it after you push dsh-speakdive to GitHub (public repo, GitHub Pages from /docs):
 
     python scripts/make_market_index.py \
-        --repo-url https://github.com/<user>/DeepSpeak \
+        --repo-url https://github.com/<user>/dsh-speakdive \
         --commit <40-hex git commit sha>
 
 Users then add  https://<user>.github.io/<repo>/market/index.json  as an index source
@@ -49,7 +49,7 @@ def main() -> int:
 
     index = {
         "format": 1,
-        "title": {"en": "DeepSpeak", "zh": "DeepSpeak"},
+        "title": {"en": "dsh-speakdive", "zh": "dsh-speakdive"},
         "description": {
             "en": "Voice-first, always-on computer use for DeepSeek Harness (Windows).",
             "zh": "面向 DeepSeek Harness 的 Windows 常驻语音 computer-use 插件索引。",
@@ -57,16 +57,16 @@ def main() -> int:
         "plugins": [
             {
                 "name": pkg["name"],
-                "title": {"en": "DeepSpeak voice bridge", "zh": "DeepSpeak 语音唤醒桥"},
+                "title": {"en": "dsh-speakdive voice bridge", "zh": "dsh-speakdive 语音唤醒桥"},
                 "description": {
                     "en": "Watches VoiceWake's inbox and delivers every recognized voice command into a persistent DSH session. "
                           "The session runs computer use for you and its reply is spoken back through Edge-TTS. "
-                          "Requires the DeepSpeak VoiceWake app and local models (one-click setup in the repo).",
+                          "Requires the dsh-speakdive VoiceWake app and local models (one-click setup in the repo).",
                     "zh": "监听 VoiceWake 的 inbox，把每条语音指令送进固定的 DSH 会话并用 computer use 执行；"
-                          "干完活后回复会由 Edge-TTS 晓晓念出来。还需要 DeepSpeak 的 VoiceWake 程序与本地模型（仓库内一键脚本）。",
+                          "干完活后回复会由 Edge-TTS 晓晓念出来。还需要 dsh-speakdive 的 VoiceWake 程序与本地模型（仓库内一键脚本）。",
                 },
                 "icon": "icon.svg",
-                "author": "DeepSpeak contributors",
+                "author": "dsh-speakdive contributors",
                 "homepage": repo_url,
                 "repository": {"url": repo_url, "directory": "dsh-voice-bridge"},
                 "versions": [

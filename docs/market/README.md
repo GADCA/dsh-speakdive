@@ -1,16 +1,16 @@
 # docs/market — a DSH custom plugin index (format 1)
 
 This folder is served by GitHub Pages (source: `main` / `/docs`). `index.json` lists the
-DeepSpeak bridge (`dsh-voice-bridge/`) as an installable git-source version, so DSH users can
+dsh-speakdive bridge (`dsh-voice-bridge/`) as an installable git-source version, so DSH users can
 add the index URL under **Plugins → Discover → Add index source** and click **Install**.
 
-Live URL: <https://gadca.github.io/DeepSpeak/market/index.json>
+Live URL: <https://gadca.github.io/dsh-speakdive/market/index.json>
 
 It is generated, not hand-edited:
 
 ```powershell
 python scripts\make_market_index.py `
-  --repo-url https://github.com/<user>/DeepSpeak `
+  --repo-url https://github.com/<user>/dsh-speakdive `
   --commit <40-hex commit SHA containing dsh-voice-bridge/>
 ```
 
