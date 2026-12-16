@@ -1,6 +1,6 @@
 // VoiceWake → DSH 语音桥。
 //
-// 监听 VoiceWake 写入的 data\inbox\cmd-*.json（{ ts, text }），每出现一条新指令就把它
+// [speed-trial] 监听 VoiceWake 写入的 data\inbox\cmd-*.json（{ ts, text }），每出现一条新指令就把它
 // 作为 user message 投进一个固定的「语音助手」会话（同一个 sessionId，上下文连续）。
 // 该会话首次创建时：改名为「语音助手」、切换到免审批的权限预设、注入语音助手系统提示。
 //
@@ -10,6 +10,7 @@
 // 不依赖任何第三方包；只用 node 内建模块。
 import fs from 'node:fs'
 import path from 'node:path'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
@@ -30,7 +31,7 @@ const DEFAULTS = {
   workspacePath: REPO_ROOT,
   workspaceTitle: '语音助手',
   sessionTitle: '语音助手',
-  agentPreset: 'cordis',
+  agentPreset: 'minimal',
   permissionPreset: 'danger-full-access',
   pollMs: 250,
   clientTimeZone: 'Asia/Shanghai',
@@ -40,12 +41,31 @@ const DEFAULTS = {
   // —— 自适应思考档位（effort router）——
   // 每条语音指令先由一次轻量 LLM 判档（off/low/high/max），用 agent.model.select 写 session 级
   // model/selection 事件（不动全局默认）；执行中工具报错多/步数多时逐级升档。
-  effortRouter: true,
-  reasoningEffort: 'low',        // 判档器关闭/失败时的兜底档位
+  effortRouter: false,           // speed: 语音指令不再额外跑一次判档 LLM
+  reasoningEffort: 'off',        // speed: 新会话固定关 thinking（不切回，避免历史不兼容）
   classifierTimeoutMs: 6000,
   classifierMaxTokens: 96,
   escalateAfterErrors: 2,        // 升档以来累计的 tool/result 错误数达到它就升一档
   escalateAfterSteps: 8,         // 升档以来走了这么多步还没完就升一档
+  // —— 本地快路径（0 token；只处理“打开/启动某 app”这种单动作指令）——
+  localFastOpen: true,
+  localApps: {
+    wechat: {
+      aliases: ['微信', '微信电脑版', 'wechat'],
+      path: 'D:\\WeChat\\Weixin\\Weixin.exe',
+      args: [], workdir: 'D:\\WeChat\\Weixin', reply: '微信打开了。',
+    },
+    genshin: {
+      aliases: ['原神', '元神', 'genshin', 'genshinimpact'],
+      path: 'E:\\software\\Yuanshen\\Install\\Genshin Impact bilibili\\launcher.exe',
+      args: ['--game=hk4e_cn'],
+      workdir: 'E:\\software\\Yuanshen\\Install\\Genshin Impact bilibili',
+      reply: '原神启动了。',
+    },
+    notepad: { aliases: ['记事本', 'notepad'], path: 'notepad.exe', args: [], reply: '记事本打开了。' },
+    calculator: { aliases: ['计算器', 'calculator'], path: 'calc.exe', args: [], reply: '计算器打开了。' },
+    explorer: { aliases: ['资源管理器', '文件资源管理器', '此电脑', 'explorer'], path: 'explorer.exe', args: [], reply: '资源管理器打开了。' },
+  },
   // —— 自动续听 ——
   // 模型只在“确实需要用户再回答/补充”时，在回复最后单独输出 [[FOLLOW_UP]]。
   // 插件把标记剥掉（绝不进 reply.text，因此既不显示也不朗读），并写 followUp:true；
@@ -64,6 +84,8 @@ export function stripFollowUpMarker(raw) {
   return { text, followUp }
 }
 
+const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
 // 只对「语音助手」会话生效的系统提示（通过 agent.ctx.systemPrompt.section 注册，按 agent 隔离）。
 const VOICE_SYSTEM_PROMPT = [
   '[VoiceWake 语音助手模式]',
@@ -71,8 +93,9 @@ const VOICE_SYSTEM_PROMPT = [
   '系统用本地语音识别把这句话转成文字，作为用户消息发到当前会话。',
   '',
   '- 这些消息是语音转写：可能有个别同音错字、缺标点、口语碎片。按最合理的意图理解，然后直接去做。',
-  '- 用户是全程免手动的语音交互，不方便看屏幕或点确认。请不要反问「要不要我继续」：直接执行。',
-  '  只有确实缺少关键信息时，才用一句话简短追问。',
+  '- 用户是全程免手动的语音交互，不方便看屏幕或点确认。能直接做就直接执行，不要问「要不要我继续」这类多余的话。',
+  '- 只有确实缺少关键信息时，才用一句话简短追问，例如：让你代发消息却没给消息内容；约时间却没给时间或地点；',
+  '  让你选却没给选项。不要把缺失的关键信息替用户编掉；能问清就先问清，拿到回答再执行。',
   '- 需要操作这台电脑时，优先用 computer use 工具（如 cua_run_code）看屏幕、点击、输入、打开应用；',
   '  查文件、运行命令可用 PowerShell / 文件工具。',
   '- 做完后，用一句自然、口语化的中文告诉用户结果（一般 10~30 字，最多两句）：像真人朋友那样完整顺口，',
@@ -86,7 +109,8 @@ const VOICE_SYSTEM_PROMPT = [
   '[自动续听标记 · 只在确实需要用户接着说时使用]',
   '- 不是每一轮都续听。只有当你判断这一轮结束后，确实需要用户再回答/确认，或任务尚未完成、下一步要等用户给信息时：',
   '  在回复最后另起一行，单独输出精确标记 [[FOLLOW_UP]]（不要加反引号，不要解释标记）。',
-  '- 典型情况：你向用户提了一个需要答复的问题；让用户在几个选项里选一个；任务做了一半，需要用户确认或补充信息。',
+  '- 典型情况：你向用户提了一个需要答复的问题；让用户在几个选项里选一个；任务做了一半，需要用户确认或补充信息；',
+  '  让你代发消息却没给内容、约时间却没给时间或地点、让你选却没给选项。',
   '- 如果这一轮已经完成、只是普通汇报/闲聊/失败说明，不需要用户继续输入：绝对不要输出这个标记，正常结束即可。',
   '- 没有这个标记时，系统不会续听，会直接结束本轮并回到等待唤醒；所以只在确实需要用户接着说时才加，其他情况不用管。',
   '- 一次回复最多输出一个标记。带标记的这轮回复仍按上面的口语风格，把问题或要用户接的话自然说出来；',
@@ -95,6 +119,15 @@ const VOICE_SYSTEM_PROMPT = [
   '[速度要求] 用户对延迟很敏感，操作要快：',
   '- 用最少的 step 完成：能在一个 cua_run_code program 里连续 await 的调用就合并，别拆成多轮。',
   '- 找窗口：cua.listApps() 找到目标 app → cua.getApp(app.id) → app.getWindows()（一次就够）；别对一堆 app 逐个 getApp（会逐个弹授权、很慢）。',
+  '',
+  '[CUA 速查 · 少走弯路]',
+  '- 找运行中的 app：const apps=await cua.listApps(); inspect(apps)；再 cua.getApp(app.id)。',
+  '- 取窗口：const ws=await app.getWindows(); const w=await app.getWindow(ws[0].windowId)。',
+  '- 看屏：inspect(await w.getScreenshot())；最小化窗口先 await app.show()，等 1 秒再截图。',
+  '- 点击/输入/按键：await w.click([x, y])（坐标用最近截图的像素）；await w.typeText("文本")；await w.pressKey("Enter")。',
+  '- 启动没在跑的程序：pwsh 的 Start-Process <exe>；开完等 1–3 秒，用 cua.listApps()/cua.findApps("中文名") 找它。',
+  '- 没有 ex.launch()、cua.launchApp 这类用法；不确定方法签名时先 inspect(String(w.click))，不要瞎猜多花步骤。',
+  '- 验证：操作后一张截图/一次 read/setValue 就够；不要连续读同一状态。',
   '- 观察界面优先用 screenshot / getScreenshot()（快）。getAccessibilityTree 很慢：maxElements 不要超过 300、maxDepth 不要超过 20，',
   '  只取要用的那一段；绝不要用 maxElements 1000+ 或 maxDepth 30+ 的大树（一次能卡 30~45 秒）。',
   '- 等界面变化用 ≤500ms 的短暂 sleep，不要 1~4 秒的长等；操作后一张 screenshot 确认即可。',
@@ -145,7 +178,7 @@ function memoryPromptSuffix(memoryFile) {
     `- 你的长期记忆文件：${memoryFile}（Markdown，按 人物 / 偏好与习惯 / 其他 分段，一行一条）。`,
     '- 只有用户明确说「记住 / 记一下 / 记一个东西 / 记下来 / 帮我记 / 别忘了 / 以后记得」之类的话，才可以往记忆文件里写；',
     '  平时绝对不要主动写。你觉得该记但用户没说的话，最多问一句「要我记下来吗？」。',
-    '- 记的时候先读文件，再用 edit 追加或修改到合适的位置。每行一条事实，干净利落，不写聊天过程与废话；',
+    '- 记的时候先用可用工具（如 pwsh / 文件工具）读文件，再追加或修改到合适的位置（没有 edit 工具时用 pwsh，注意 UTF-8）。每行一条事实，干净利落，不写聊天过程与废话；',
     '  人名、昵称、数字、日期要照用户原话，绝不能脑补或改写。不确定就先用一句话确认。',
     '- 已经记过的不重复记；说法有冲突就改成最新的。',
     '- 用户消息开头如果出现「[长期记忆 · 按需召回]」，那是按本次指令挑出来的相关记忆条目，直接用；不够可以自己读记忆文件。',
@@ -279,8 +312,11 @@ export async function apply(ctx, rawConfig) {
       const sp = agent.ctx?.get?.('systemPrompt') ?? ctx.get('systemPrompt')
       if (!sp || typeof sp.section !== 'function') { log('systemPrompt service unavailable; skip prompt section'); return }
       const dispose = sp.section({
-        name: 'voice-assistant',
-        order: 700,
+        // 与 preset persona 同名：agent 作用域的同名段覆盖 preset 的 persona 前缀，
+        // 这样 minimal.persona.complete 不会与我们的完整语音段并存（否则报 multiple complete）。
+        name: 'deployment:persona-prefix',
+        order: 0,
+        complete: true, // minimal/任何 preset 的 persona.complete 会压制普通段；用完整语音段独占系统提示
         text: VOICE_SYSTEM_PROMPT + '\n' + memoryPromptSuffix(memoryFile),
         interpolate: false,
       })
@@ -508,6 +544,46 @@ export async function apply(ctx, rawConfig) {
     }
   }
 
+  // —— 本地快路径：仅“打开/启动 X”这种单动作指令，0 模型/0 token，直接开 app 并回话 ——
+  function tryLocalFastOpen(text) {
+    if (config.localFastOpen === false) return null
+    let t = String(text || '').trim()
+    t = t.replace(/^[\s“”"'「」]+|[\s。.!！?？~～]+$/g, '')
+    t = t.replace(/^(?:请|麻烦你?|帮我|给我|能不能|可以)?\s*/, '')
+    t = t.replace(/^(?:你好)?小[yi一姨艺医][，,。\s]*/i, '')
+    t = t.replace(/\s+/g, '')
+    const apps = config.localApps && typeof config.localApps === 'object' ? config.localApps : DEFAULTS.localApps
+    for (const [id, app] of Object.entries(apps)) {
+      for (const alias of app.aliases || []) {
+        const a = String(alias).replace(/\s+/g, '')
+        if (!a) continue
+        const re1 = new RegExp(`^(?:打开|启动|运行|开一下|开)(?:一下)?(?:我的)?${escapeRe(a)}(?:一下|吧|呗)?$`, 'i')
+        const re2 = new RegExp(`^(?:把)?${escapeRe(a)}(?:打开|启动|运行|开)(?:一下|吧|呗)?$`, 'i')
+        if (re1.test(t) || re2.test(t)) return { app, id }
+      }
+    }
+    return null
+  }
+
+  function localReply(text, durationMs) {
+    try {
+      const rec = {
+        id: `local-${Date.now()}-${randomUUID().slice(0, 8)}`,
+        sessionId: state.sessionId || null,
+        turn: null,
+        text,
+        followUp: false,
+        at: new Date().toISOString(),
+        effort: 'local',
+        durationMs: durationMs || null,
+      }
+      const target = path.join(stateDir, 'reply.json')
+      fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
+      fs.renameSync(target + '.tmp', target)
+      log(`local reply -> ${JSON.stringify(text)} (local fast path ${durationMs || 0}ms)`)
+    } catch (e) { log('localReply failed: ' + e.message) }
+  }
+
   // 把这一轮最后一个 assistant 文字回复写到 data\voice-bridge\reply.json，VoiceWake 轮询到后会
   // 让胶囊再出来并朗读（TTS）。只写「completed」的轮次；只有工具调用没有文字的轮次不写。
   function writeReply(turnRef) {
@@ -656,6 +732,48 @@ export async function apply(ctx, rawConfig) {
       return
     }
 
+    // —— 本地快路径：只接“打开/启动 微信/原神/记事本/计算器/资源管理器”整句 ——
+    // 不进 DSH、不跑分类器/模型，0 token；回复走同一条 reply.json → VoiceWake TTS。
+    if (config.localFastOpen !== false) {
+      const fast = tryLocalFastOpen(text)
+      if (fast) {
+        const t0 = Date.now()
+        try {
+          const child = spawn(fast.app.path, fast.app.args || [], {
+            cwd: fast.app.workdir || undefined,
+            detached: true,
+            stdio: 'ignore',
+          })
+          child.on('error', (e) => log(`local fast open error (${fast.id}): ${e.message}`))
+          child.unref()
+          log(`local fast open: "${text}" -> ${fast.id}`)
+          state.processed.push(fileName)
+          if (state.processed.length > 1000) state.processed = state.processed.slice(-500)
+          const out = {
+            at: new Date().toISOString(),
+            file: fileName,
+            text,
+            status: 'delivered',
+            error: null,
+            sessionId: state.sessionId || null,
+            requestId: 'voice-wake:' + fileName,
+            ts: rec?.ts ?? null,
+            effort: 'local',
+            recalled: [],
+            localFast: fast.id,
+          }
+          state.lastDelivery = out
+          saveState()
+          deliveryOut(out)
+          try { fs.renameSync(full, path.join(deliveredDir, fileName)) } catch (e) { log('archive delivered file failed: ' + e.message) }
+          localReply(fast.app.reply || '打开了。', Date.now() - t0)
+          return
+        } catch (e) {
+          log(`local fast open failed: ${e.message}`)
+        }
+      }
+    }
+
     // 同一个 inbox 文件 → 同一个 requestId：即使重试/崩溃重启，session-controller 也会按
     // requestId 去重（hasPromptRequest），不会重复投递。
     const requestId = 'voice-wake:' + fileName
@@ -679,8 +797,12 @@ export async function apply(ctx, rawConfig) {
                 const cls = await classifyEffort(text, sel, readMemoryEntries())
                 if (cls) { chosen = cls.effort; memIdx = cls.memory || [] }
               }
+            } else {
+              // speed: no classifier round-trip; recall the (small) memory file locally.
+              memIdx = readMemoryEntries().slice(0, 8).map((_, i) => i)
+              if (memIdx.length) log(`local memory recall (${memIdx.length})`)
             }
-            if (!chosen || !EFFORT_LADDER.includes(chosen)) chosen = EFFORT_LADDER.includes(config.reasoningEffort) ? config.reasoningEffort : 'low'
+            if (!chosen || !EFFORT_LADDER.includes(chosen)) chosen = ['off', ...EFFORT_LADDER].includes(config.reasoningEffort) ? config.reasoningEffort : 'low'
             selectEffort(ag, chosen, 'router')
             routedEffort = chosen
             const memEntries = readMemoryEntries()

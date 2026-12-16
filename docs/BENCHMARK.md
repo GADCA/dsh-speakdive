@@ -3,6 +3,8 @@
 > 所有数字都来自本机真实语音会话，不是估算的 demo 数据。  
 > 测试环境：Windows 11 x64，DeepSeek Harness 0.3.0-rc.2，模型 **DeepSeek V4.1 Flash 1214**（`deepseek-flash`），Edge-TTS 晓晓。  
 > 原始记录：`work`（未提交）里的 DSH 会话日志、`VoiceWake` 日志；下文给出可复核的统计口径与公式。
+>
+> **2026-12-16 晚补记**：本文是**速度改造前**的基准。之后语音会话改为 `minimal` preset（35→4 工具、首步 input 15,875→2,654–2,890 tokens）、固定 `reasoningEffort: off`、去掉判档 LLM，并落地本地开 app 快路径和 CUA 速查；拆解与前后对照见 [SPEED_TEARDOWN.md](SPEED_TEARDOWN.md)。
 
 ## 一句话结论
 

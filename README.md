@@ -238,6 +238,8 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 
 ## 成本、速度与 OpenAI Skydive 对比
 
+> **2026-12-16 晚已落地速度改造**：语音会话改 `minimal` preset（工具 35→4、system 26,950→2,603 字符、首步 input 15,875→2,654–2,890 tokens）、固定 `reasoningEffort: off`、去掉每条指令的 LLM 判档，并加本地「打开 app」快路径（0 token / 203ms）与 CUA 速查（同一记事本任务 25.97s/17 步 → 5.62s/4 步）。下方与 BENCHMARK 的数字是**改造前**的基准；拆解、改动与前后对照见 **[docs/SPEED_TEARDOWN.md](docs/SPEED_TEARDOWN.md)**。
+
 2026-12-16 在本机真实语音会话实测（DeepSeek V4.1 Flash 1214，高峰价；48 个 completed turn，¥2.326 总成本）：
 
 | 指标 | 实测 |
@@ -273,6 +275,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 - [docs/TESTING.md](docs/TESTING.md) — 实机验证数据
 - [docs/FOLLOWUP_TEST.md](docs/FOLLOWUP_TEST.md) — 自动续听（`[[FOLLOW_UP]]`）的测试方案与实测记录
 - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 成本 / 速度实测，OpenAI Skydive 对比与社区项目调研
+- [docs/SPEED_TEARDOWN.md](docs/SPEED_TEARDOWN.md) — Opensky 速度链路拆解 → 我们已落地的提速改造与前后实测（2026-12-16 晚）
 - [docs/ALTERNATIVES.md](docs/ALTERNATIVES.md) — Freefall / Opensky 开源电脑 Agent 调研（2026-12-16 快照）
 - [docs/OPENSKY_TRIAL_2026-12-16.md](docs/OPENSKY_TRIAL_2026-12-16.md) — Opensky main + DeepSeek 1214 实机实测：速度、token、常驻负载与失败记录
 - [docs/RIGHTS_REVIEW.md](docs/RIGHTS_REVIEW.md) — 名称、画面、音乐、对比表述与国内平台发布自查

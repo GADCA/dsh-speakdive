@@ -10,13 +10,13 @@
         # stateDir: 'D:/dsh-speakdive/data/voice-bridge'
         # workspacePath: 'D:/dsh-speakdive'
         sessionTitle: '语音助手'
-        agentPreset: 'cordis'
+        agentPreset: 'minimal'
         permissionPreset: 'danger-full-access'
         pollMs: 250
         clientTimeZone: 'Asia/Shanghai'
         autoApproveCuaAccess: true
-        reasoningEffort: 'low'
-        effortRouter: true
+        reasoningEffort: 'off'
+        effortRouter: false
         classifierTimeoutMs: 6000
         classifierMaxTokens: 96
         escalateAfterErrors: 2

@@ -5,6 +5,8 @@
 > 实测环境：Windows 11 x64 · 3840×2160 · 24 逻辑处理器 · 32 GB RAM · RTX 4070 Ti · Node 24.12.0 · npm 11.16.0 · Electron 45.7.0。
 > 测试对象：`F:\AIWorkspace\Deepseek-workspace\opensky`，main `934ab9f`（2026-12-16 20:03 北京），package version 0.7.0 + 0.7.0 之后的全部修复/DeepSeek 接入。
 
+> **2026-12-16 晚更新：已按要求把 Opensky 完整卸载（进程、自启项、配置、源码与试用资产），实测证据保留在仓库 docs；卸载与清理记录见 §9。**
+
 ## 1. 安装与 DeepSeek 接法（实际做了什么）
 
 1. `git clone --depth 1 https://github.com/saadkamal/opensky.git` 到 `F:\AIWorkspace\Deepseek-workspace\opensky`；`npm ci`（271 包，约 2 分钟）。
@@ -94,11 +96,11 @@
 
 ## 7. 复现与证据
 
-- 工作目录：`F:\AIWorkspace\Deepseek-workspace\opensky`（main `934ab9f`，已装 node_modules / Electron） + `F:\AIWorkspace\Deepseek-workspace\opensky-tests`（脚本、结果、日志）。
+- 工作目录：`F:\AIWorkspace\Deepseek-workspace\opensky`（main `934ab9f`，已装 node_modules / Electron） + `F:\AIWorkspace\Deepseek-workspace\opensky-tests`（脚本、结果、日志）。**两者及全部试用资产已于 2026-12-16 晚卸载删除（见 §9）；以下是当时的复现口径。**
 - 候选报告：[docs/ALTERNATIVES.md](ALTERNATIVES.md)（12-16 17:00 案头调研）。
 - 每个任务：`results/<name>.json`（由 CDP 驱动的 `#state/#answer/#approval` 时间线）；`results/summary.json`（汇总）。
 - 代理日志：`logs/proxy_stock.jsonl`、`logs/proxy_nothink.jsonl`（`usage`、`cost`、`duration_s`、`tool_calls`，不含 key/base64）；请求/响应内容可复核。
-- 截图：`results/*_screen.png` 只留本机（含个人桌面）；报告不含图。
+- 截图：`results/*_screen.png`（含个人桌面）曾只留本机，已随 §9 清理删除；报告不含图。
 - **限制**：单次运行；无官方 DeepSeek key；自定义网关 + 本地代理（nothink 复刻原生 DeepSeek 的 thinking disabled）；`reviewMode=never` 测速；没测 Whisper / auto-listen / 打包自启；网络/API 延迟波动；上游 main 可能每小时变化。
 
 ## 8. 交接补丁（21:20 之后，用户点麦克风报错后的追加）
@@ -109,3 +111,30 @@
 - **麦克风约束**：装好 8178 后，点麦克风报 `Invalid capture constraints`——Win 默认录音设备不接受 Opensky 写死的 `channelCount:1 + echoCancellation + noiseSuppression`。给 `opensky/app/bar.js` 加 fallback（原约束失败则 `getUserMedia({audio:true})`）。重启后点麦克风 → **绿色「正在聆听」**，再点一次停；没有模型请求。
 - **启动脚本** `opensky-tests/start-opensky.ps1` 现在自动拉起：proxy 8787（nothink）→ SenseVoice 8178 → Opensky（`Ctrl+Space` 显示）；`-Stop` 一起停。`asr-work` 是指向「音频分析」的英文 junction（解决 Start-Process 中文路径启动失败）；`whisper-venv` 保留未用。
 - **没测的**：实际对着麦克风说中文的端到端时延/识别准确率（只验证了 `/inference` 的 TTS WAV 与麦克风进入聆听态）；auto-listen 常驻开麦负载；之前 §2–§6 的 API/动作/资源结论不变。使用方式与报错解释见 `opensky-tests/使用说明.md`。
+
+## 9. 卸载与清理（2026-12-16 晚）
+
+用户要求「直接把 Opensky 卸载掉」之后执行；结论：**Opensky 的进程、自启项、配置、源码与试用资产已清空，旧语音会话与其它工程未受影响。**
+
+**卸载前检查**
+
+- 进程：无 Opensky / Electron 进程；8787（代理）、8178（本地 STT）、9222（CDP）均无监听。
+- 自启 / 安装痕迹：HKCU/HKLM 的 `Run`/`RunOnce`、启动文件夹、开始菜单 / 桌面快捷方式、卸载注册表项均无 Opensky。
+- 目录里唯一的 junction 是 `opensky-tests\asr-work → F:\AIWorkspace\workbuddy\音频分析`（另一个工程已有的 ASR 环境）。**先 `cmd /c rmdir` 只拆链接，确认目标仍在（12 项），再删目录。**
+
+**已删除（约 1.16 GB）**
+
+- `F:\AIWorkspace\Deepseek-workspace\opensky`（main `934ab9f` 源码 + node_modules + Electron，约 544 MB）
+- `F:\AIWorkspace\Deepseek-workspace\opensky-tests`（试用脚本、结果、日志、whisper 半截环境/模型等，约 320 MB）
+- `C:\Users\17288\AppData\Roaming\Opensky`（配置 / 缓存，约 14.6 MB）
+- `C:\Users\17288\AppData\Local\electron`（当天为 Opensky 下载的 Electron 缓存，约 151 MB）
+- `F:\AIWorkspace\Deepseek-workspace\dsh-speakdive宣传视频\work_v4\research_agents`（`src_opensky` / `src_freefall` 等克隆，约 132 MB）
+- `%TEMP%\electron-download-ZmS8gs`、`%TEMP%\opensky_README.md`（下载残留）
+
+**卸载后审计**
+
+- 上述 5 个目录与 2 个临时文件全部不存在；进程 / 端口 / 自启 / 注册表 / 快捷方式无残留；工作区里只剩仓库内保留的研究文档（`docs/OPENSKY_TRIAL_2026-12-16.md`、`docs/ALTERNATIVES.md` 等）。
+- `F:\AIWorkspace\workbuddy\音频分析` 完好（12 项），未删除。
+- 测试产物：删除 3 个测试会话（`session-285cc070…`、`session-e7659abf…`、`session-8515a1ad…`，含其投影缓存）；删除 21:46:30–21:53:30 写入的 100 个截图附件（24.7 MB）和 6 张临时截图（`wx-diag*.png`、`wx-full-diagnostic.png`、`speed_notepad.png`）；`state.json` 的 `sessionId` / `sessionCreatedAt` 置空，删掉过期的 `session.json`。插件重载后日志为 `plugin activated; sessionId=(none)`，**下次语音指令会新建一个干净的 minimal 会话**。
+- 保留：旧的真实语音会话 `session-1617cfb1…` / `session-580d64e3…`（未动）；`data/voice-bridge/state.before-fast.json`（改造前状态备份，指向旧会话 1617，可回滚）。改造与对照数字见 [SPEED_TEARDOWN.md](SPEED_TEARDOWN.md)。
+- 保留在仓库的 Opensky 资料只是调研/实测文字（本文、`ALTERNATIVES.md`）；本机目录已删除，复测需重新克隆安装。
