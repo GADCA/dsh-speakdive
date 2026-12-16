@@ -547,7 +547,7 @@ public sealed class VoiceEngine : IDisposable
         RaiseState(EngineState.Showing, message);
     }
 
-    // Matches the wake phrase, tolerating ASR homophones ("小yi/小易/小意/小义…" + the original 小艺 spelling,
+    // Matches the wake phrase, tolerating ASR homophones ("小yi/小易/小意/小义…" + the legacy spelling,
     // kept as a Unicode escape so it is not used as display/brand text) and a missing leading 你
     // (the very beginning of the wake phrase may be clipped by the streaming KWS latency).
     private static readonly Regex WakePrefix = new(
