@@ -210,7 +210,7 @@ public sealed class VoiceEngine : IDisposable
             else _noiseFloor += (rms - _noiseFloor) * 0.002;
 
             if (_userPaused || _yielding) return;
-            if (_ttsSpeaking) return; // TTS 播放期间冻结唤醒：别把助手自己说的话听成「你好小艺」
+            if (_ttsSpeaking) return; // TTS 播放期间冻结唤醒：别把助手自己说的话听成「你好小yi」
 
             if (_ringMax > 0)
             {
@@ -547,10 +547,11 @@ public sealed class VoiceEngine : IDisposable
         RaiseState(EngineState.Showing, message);
     }
 
-    // Matches the wake phrase, tolerating ASR variants ("小艺/小易/小意/小义…") and a missing leading 你
+    // Matches the wake phrase, tolerating ASR homophones ("小yi/小易/小意/小义…" + the original 小艺 spelling,
+    // kept as a Unicode escape so it is not used as display/brand text) and a missing leading 你
     // (the very beginning of the wake phrase may be clipped by the streaming KWS latency).
     private static readonly Regex WakePrefix = new(
-        @"(?:[你您]?\s*好\s*[，,。.、\s]*)?\s*(?:小艺|小易|小意|小义|小忆|小奕)(?:同学)?\s*[，,。.、!！?？\s]*",
+        @"(?:[你您]?\s*好\s*[，,。.、\s]*)?\s*(?:小yi|小易|小意|小义|小忆|小奕|\u5c0f\u827a)(?:同学)?\s*[，,。.、!！?？\s]*",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public static string StripWakeWord(string text)

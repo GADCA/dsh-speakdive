@@ -202,7 +202,7 @@ Success indicators:
 - VoiceWake log: `assistant reply: 安装自检通过。` and `assistant reply spoken`
   (or `assistant reply shown (no audio)` if TTS failed — report it).
 
-**Then ask the user** to say into the microphone: 「你好小艺，打开记事本」. Confirm the overlay
+**Then ask the user** to say into the microphone: 「你好小yi，打开记事本」. Confirm the overlay
 appears, the session runs, and the reply is spoken. Do not silently skip this human check; if the
 user cannot test right now, mark it as pending.
 

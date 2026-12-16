@@ -139,5 +139,5 @@ Write-Host ''
 Write-Host '=== Setup done ===' -ForegroundColor Green
 Write-Host 'Next steps:'
 Write-Host '  1. Install the DSH plugin dsh-voice-bridge into DeepSeek Harness (see docs\SETUP.md).'
-Write-Host '  2. Start dist\VoiceWake\VoiceWake.exe and say: 你好小艺'
-Write-Host '  3. Try: 你好小艺，打开记事本'
+Write-Host '  2. Start dist\VoiceWake\VoiceWake.exe and say: 你好小yi'
+Write-Host '  3. Try: 你好小yi，打开记事本'

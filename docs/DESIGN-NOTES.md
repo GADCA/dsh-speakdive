@@ -5,7 +5,7 @@
 ## 链路
 
 ```
-你说话 → 「你好小艺」(KWS) → SenseVoice 转写 → 悬浮窗显示
+你说话 → 「你好小yi」(KWS) → SenseVoice 转写 → 悬浮窗显示
        → VoiceWake 写 data\inbox\cmd-<时间>.json
        → DSH Host 插件 @local/voice-wake-bridge（每 0.25s 扫 inbox）
        → ctx.sessionController.prompt({ requestId, sessionId, mode:'queue', content:[{type:'text', text}] })

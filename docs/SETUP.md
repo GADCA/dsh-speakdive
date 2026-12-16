@@ -1,6 +1,6 @@
 # DeepSpeak 安装与配置
 
-目标：在 **Windows 11** 上跑通「说一句『你好小艺』→ 电脑自己操作 → 晓晓语音汇报」。
+目标：在 **Windows 11** 上跑通「说一句『你好小yi』→ 电脑自己操作 → 晓晓语音汇报」。
 
 > 想把安装交给 AI agent：直接把仓库交给它，并让它阅读 [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md)。
 
@@ -120,7 +120,7 @@ workspacePath: 'D:/DeepSpeak'
 1. 先开 **DeepSeek Harness 桌面版**（登录、能正常用 `cordis` 会话）。
 2. 启动 **`dist\VoiceWake\VoiceWake.exe`**（或 `dotnet run --project src\VoiceWake\VoiceWake.csproj -c Release`）。
    托盘出现蓝色图标 = 监听中。右键菜单可：开机自启、预览悬浮窗、打开数据/日志目录、暂停、退出。
-3. 对麦克风说：**「你好小艺」** → 底部胶囊弹出「正在聆听」→ 说指令（如「打开记事本」）→
+3. 对麦克风说：**「你好小yi」** → 底部胶囊弹出「正在聆听」→ 说指令（如「打开记事本」）→
    停顿 0.8s 自动结束 → 胶囊显示识别文字 → `data\inbox\cmd-*.json` → 插件投递 → DSH「语音助手」执行。
 4. 干完后胶囊**再次出现**并朗读回复（默认晓晓）。
 
@@ -139,7 +139,7 @@ workspacePath: 'D:/DeepSpeak'
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `wakeWord` | `你好小艺` | 显示用唤醒词（真正的匹配看 `keywordsFile` 拼音） |
+| `wakeWord` | `你好小yi` | 显示用唤醒词（真正的匹配看 `keywordsFile` 拼音） |
 | `keywordsFile` | `config/keywords.txt` | KWS 关键词表 |
 | `kws.threshold` / `kws.score` | `0.25` / `1.0` | 阈值越小越容易唤醒（误触也↑） |
 | `kws.numThreads` | `1` | KWS 线程 |
@@ -160,8 +160,8 @@ workspacePath: 'D:/DeepSpeak'
 | `ttsRate` | `+0%` | 语速，如 `+10%` |
 | `ttsPython` | `""` | 指定哪个 python（`python.exe` 绝对路径）；空=自动找 |
 
-**换唤醒词**：改 `config\keywords.txt` 的拼音 token 行 + `wakeWord`。例如 `你好小艺` 是
-`n ǐ h ǎo x iǎo y ì @你好小艺`；token 表来自 KWS 模型的 `tokens.txt`。改完重启 VoiceWake。
+**换唤醒词**：改 `config\keywords.txt` 的拼音 token 行 + `wakeWord`。例如 `你好小yi` 是
+`n ǐ h ǎo x iǎo y ì @你好小yi`；token 表来自 KWS 模型的 `tokens.txt`。改完重启 VoiceWake。
 阈值建议按自己的麦克风实测再调（默认 0.25 是模型默认值）。
 
 ### `dsh-voice-bridge/cordis.patch.yml`
@@ -189,7 +189,7 @@ workspacePath: 'D:/DeepSpeak'
 - 调低 `kws.threshold`（例如 0.15）再试；或换 `config\keywords.txt` 为一个你读得更顺的词。
 
 **闪电说 / 录屏 / 会议占用麦克风时，VoiceWake 怎么工作**
-- 默认完全共享：VoiceWake 用 WASAPI **共享模式**只监听唤醒词「你好小艺」，不抢麦、不打断对方，
+- 默认完全共享：VoiceWake 用 WASAPI **共享模式**只监听唤醒词「你好小yi」，不抢麦、不打断对方，
   也不因闪电说占麦而暂停 KWS（`yieldToOtherMicApps` 默认 `false`、`yieldOnlyProcesses` 默认 `[]`）。
   听到唤醒词后才开始正常录音/识别/执行。旧版 `yield: ...` 日志默认不再出现。
 - 若录屏软件把麦克风设为「独占模式」，共享采集会失败：在录屏软件里改回共享模式，或关闭它的麦克风。

@@ -62,7 +62,7 @@ public sealed class VadSettings
 
 public sealed class AppSettings
 {
-    public string WakeWord { get; set; } = "你好小艺";
+    public string WakeWord { get; set; } = "你好小yi";
     public string KeywordsFile { get; set; } = "config/keywords.txt";
     public KwsSettings Kws { get; set; } = new();
     public AsrSettings Asr { get; set; } = new();

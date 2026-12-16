@@ -10,7 +10,7 @@ DSH 里一个固定的会话 **「语音助手」**，由该会话的 agent 用 
 ## 数据流
 
 ```
-你说话 → 你好小艺 (本地 KWS) → SenseVoice 本地转写 → VoiceWake 写 data\inbox\cmd-*.json
+你说话 → 你好小yi (本地 KWS) → SenseVoice 本地转写 → VoiceWake 写 data\inbox\cmd-*.json
        → 本插件（每 250ms 扫 inbox）→ 一次轻量 LLM 判档（low/high/max）→ 召回长期记忆
        → ctx.sessionController.prompt() 到固定会话「语音助手」→ agent 用 CUA / pwsh 执行
        → turn/end → 取最后一段 assistant 文字 → data\voice-bridge\reply.json

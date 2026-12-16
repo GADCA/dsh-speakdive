@@ -30,20 +30,21 @@
 </p>
 
 > DeepSpeak 把本地语音唤醒、本地语音识别、DeepSeek Harness 的 computer use 与 Edge-TTS 语音回复串成一条无需鼠标键盘的 Windows 桌面工作流。
-> 说一句「你好小艺」，电脑自己看屏幕、点击、输入，完成后用语音汇报结果。
-> 当前为 Windows 11 实机验证的个人原型（2026-12-15），非 DeepSeek 官方项目。
+> 说一句「你好小yi」，电脑自己看屏幕、点击、输入，完成后用语音汇报结果。
+> 当前为 Windows 11 实机验证的独立社区开源原型（MIT，2026-12-16），非 DeepSeek 官方项目。
+> 唤醒词文本写作「你好小yi」（口语读音仍为 xiǎo yì）；本项目是独立的社区项目，与华为及其他厂商无关，也不暗示任何认可或授权。
 
 ## 功能
 
-- **常驻语音唤醒**：本地 KWS 持续监听「你好小艺」（sherpa-onnx，3M，离线，不消耗模型 token）。
+- **常驻语音唤醒**：本地 KWS 持续监听「你好小yi」（sherpa-onnx，3M，离线，不消耗模型 token）。
 - **本地语音识别**：唤醒后 SenseVoice 离线转写，自适应 VAD 自动判停，胶囊实时显示转写文本。
 - **操作任意软件**：通过 DeepSeek Harness 的 computer use 看屏、点击、输入、运行 PowerShell / 文件工具。
 - **语音回复**：任务结束后胶囊再次出现，用 Edge-TTS（默认晓晓 `zh-CN-XiaoxiaoNeural`）按句合成并朗读回复。
 - **自动续听（follow-up）**：只有助手判断「确实需要用户再回答 / 补充下一步」时，才会在回复末尾附一个隐藏标记 `[[FOLLOW_UP]]`（不会显示在回复胶囊里，也不会被朗读）。回复播完后自动再开一轮 5 秒聆听窗，**不用再叫唤醒词**；5 秒没说话，或说「不用了 / 算了 / 取消…」等停止词就结束，否则用户可以直接接着说下一条。**没带标记就正常结束、不续听**。
-- **成本控制**：只有唤醒后才调用模型；每条指令先判档（low / high / max），步数或错误达到阈值后自动升档。
+- **成本控制**：只有唤醒后才调用模型；每条指令先判档（low / high / max），步数或错误达到阈值后自动升档。后台待机 **¥0**（本地唤醒，0 token）；实测多步任务中位 **¥0.06**、均值 **¥0.10**、复杂任务 ¥0.28（对外口径约 **¥0.15/任务**）。
 - **长期记忆**：只记录用户明确要求记的事实；按指令召回相关条目注入当前消息，不常驻 system prompt。
 - **免手动权限**：只为「语音助手」会话开启 `danger-full-access` 与 CUA 应用授权自动同意。
-- **麦克风完全共享**：与「闪电说」、录屏、会议等任何应用共用麦克风（WASAPI 共享模式）——不抢麦、不打断对方，也不因别家占麦而暂停 KWS。始终只监听唤醒词「你好小艺」，听到后再正常运行；空闲 5 分钟自动卸载 ASR（约 400MB → 130MB）。
+- **麦克风完全共享**：与「闪电说」、录屏、会议等任何应用共用麦克风（WASAPI 共享模式）——不抢麦、不打断对方，也不因别家占麦而暂停 KWS。始终只监听唤醒词「你好小yi」，听到后再正常运行；空闲 5 分钟自动卸载 ASR（约 400MB → 130MB）。
 - **可配置**：唤醒词与阈值、TTS 音色与语速、思考档位与升档阈值、授权策略均可通过配置调整。
 
 ## 界面预览
@@ -60,7 +61,7 @@
     <td><img src="docs/images/overlay-final.png" alt="已识别" width="100%" /></td>
   </tr>
   <tr>
-    <td>说「你好小艺」后出现，开始收音与本地转写。</td>
+    <td>说「你好小yi」后出现，开始收音与本地转写。</td>
     <td>本地识别与模型思考时显示流光。</td>
     <td>识别出的指令；随后交给 DeepSeek Harness 执行。</td>
   </tr>
@@ -156,7 +157,7 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 
 1. 启动 DeepSeek Harness 桌面版（可最小化）。
 2. 启动 `dist\VoiceWake\VoiceWake.exe`；托盘出现图标即正在监听。
-3. 说「你好小艺」→ 胶囊出现 → 说指令（如「打开记事本」）→ 停顿约 0.8 秒自动结束。
+3. 说「你好小yi」→ 胶囊出现 → 说指令（如「打开记事本」）→ 停顿约 0.8 秒自动结束。
 4. 第一次发指令时，插件会自动创建会话「语音助手」，执行完成后胶囊再次出现并朗读回复。
 
 日志：`logs\voicewake.*.log`（VoiceWake）与 `data\voice-bridge\bridge.log`（插件）。
@@ -169,7 +170,7 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `wakeWord` / `keywordsFile` | `你好小艺` / `config/keywords.txt` | 唤醒词及拼音 token 表 |
+| `wakeWord` / `keywordsFile` | `你好小yi` / `config/keywords.txt` | 唤醒词及拼音 token 表 |
 | `kws.threshold` / `kws.score` | `0.25` / `1.0` | 越低越容易唤醒，误触也越多 |
 | `vad.silenceMs` | `800` | 静音判停时长 |
 | `followUpWaitMs` | `5000` | 模型带 `[[FOLLOW_UP]]` 时，自动续听窗的等待时长（毫秒）；超时自动结束 |
@@ -186,7 +187,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 
 ```
 麦克风 (WASAPI 共享模式 48kHz)
-  -> 本地 KWS：「你好小艺」（离线，0 token）
+  -> 本地 KWS：「你好小yi」（离线，0 token）
   -> VoiceWake：VAD 判停 + SenseVoice 本地转写 -> data/inbox/cmd-*.json
   -> DSH 插件：轻量 LLM 判档 + 记忆召回 -> 固定会话「语音助手」
   -> DeepSeek V4.1 Flash 1214 + CUA：截图、点击、输入、PowerShell
@@ -223,6 +224,26 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 
 更多数据与复现步骤见 [docs/TESTING.md](docs/TESTING.md)。Roadmap 和贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
+## 成本、速度与 OpenAI Skydive 对比
+
+2026-12-16 在本机真实语音会话实测（DeepSeek V4.1 Flash 1214，高峰价；48 个 completed turn，¥2.326 总成本）：
+
+| 指标 | 实测 |
+|---|---|
+| 后台待机 | **¥0 / 0 token**：本地唤醒，不调用模型；空闲 5 分钟自动卸载 ASR |
+| 单任务成本 | 对外保守口径 **约 ¥0.15**；19 个多步任务 **中位 ¥0.06、均值 ¥0.10**（区间 ¥0.06–0.28） |
+| 模型执行段 | 多步任务平均 **33.7 秒**；微信发送 14–28 秒；启动原神 39.1 秒 |
+| 语音端到端 | 说完 → 播报完：微信 **23–37 秒**、原神 **47–52 秒**（含 TTS） |
+
+对比 OpenAI 最新同赛道产品 **Skydive**（2026-12-14 发布，**仅 macOS 26+**）：
+
+- Pro 100 / Pro 200 / Pro 500（$100 / $200 / $500 每月）的周额度为 **5 / 10 / 25 小时**（全部额度用于 Skydive 的官方估算）；最快档仅 **2.7h/周**。
+- **后台监听照扣额度**（不说话也算）；超额后按秒计 credits（默认 50 credits/分钟）。
+- 官方 OSWorld 2.1 约 **2 分钟/任务**；我们的 14–39 秒是常见轻量桌面任务，**不同 benchmark，不能直接换算百分比**。
+- 另外，OpenAI 12/12 发布的 **GPT-6.3 Astra** 官方称“最快前沿模型”、API 提速 25%；这是模型 token 速度，不是整任务时延。
+
+完整公式、逐 turn 账本、来源与限制见 **[docs/BENCHMARK.md](docs/BENCHMARK.md)**。
+
 ## 文档
 
 - [docs/SETUP.md](docs/SETUP.md) — 手动安装、配置、排错
@@ -230,6 +251,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 - [docs/DESIGN-NOTES.md](docs/DESIGN-NOTES.md) — 架构决策与踩坑记录
 - [docs/TESTING.md](docs/TESTING.md) — 实机验证数据
 - [docs/FOLLOWUP_TEST.md](docs/FOLLOWUP_TEST.md) — 自动续听（`[[FOLLOW_UP]]`）的测试方案与实测记录
+- [docs/BENCHMARK.md](docs/BENCHMARK.md) — 成本 / 速度实测，OpenAI Skydive 对比与社区项目调研
 - [docs/PUBLISHING.md](docs/PUBLISHING.md) — DSH 插件索引与官方市场现状
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 参与贡献
 - [AGENTS.md](AGENTS.md) — 给 AI 的仓库入口说明

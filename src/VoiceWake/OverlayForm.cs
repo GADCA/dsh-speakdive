@@ -160,7 +160,7 @@ public sealed class OverlayForm : Form
     private float _orbRing = 1f; // 1 = listening (silk band inside the orb), 0 = thinking
     private Mode _mode = Mode.Listening;
     private string _title = "正在聆听";
-    private string _subtitle = "你好小艺";
+    private string _subtitle = "你好小yi";
 
     private Bitmap? _vec;        // GDI+ crisp layer (2x, premultiplied)
     public static string? DumpDir;   // when set (--dump), each shown state is saved as PNG here
@@ -323,7 +323,7 @@ public sealed class OverlayForm : Form
     {
         _mode = Mode.Listening;
         _title = "正在聆听";
-        _subtitle = string.IsNullOrEmpty(wakeWord) ? "你好小艺" : wakeWord;
+        _subtitle = string.IsNullOrEmpty(wakeWord) ? "你好小yi" : wakeWord;
         _phase = 0;
         ShowNow();
     }
@@ -342,7 +342,7 @@ public sealed class OverlayForm : Form
     {
         _mode = Mode.Thinking;
         _title = "识别中 · 思考中";
-        if (string.IsNullOrWhiteSpace(_subtitle) || _subtitle == "你好小艺") _subtitle = "正在理解你的指令…";
+        if (string.IsNullOrWhiteSpace(_subtitle) || _subtitle == "你好小yi") _subtitle = "正在理解你的指令…";
         ShowNow();
     }
 
@@ -365,7 +365,7 @@ public sealed class OverlayForm : Form
     {
         _mode = Mode.Notice;
         _title = message;
-        _subtitle = "你好小艺";
+        _subtitle = "你好小yi";
         ShowNow();
     }
 
