@@ -273,6 +273,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 - [docs/TESTING.md](docs/TESTING.md) — 实机验证数据
 - [docs/FOLLOWUP_TEST.md](docs/FOLLOWUP_TEST.md) — 自动续听（`[[FOLLOW_UP]]`）的测试方案与实测记录
 - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 成本 / 速度实测，OpenAI Skydive 对比与社区项目调研
+- [docs/ALTERNATIVES.md](docs/ALTERNATIVES.md) — Freefall / Opensky 开源电脑 Agent 调研（2026-12-16 快照）
 - [docs/RIGHTS_REVIEW.md](docs/RIGHTS_REVIEW.md) — 名称、画面、音乐、对比表述与国内平台发布自查
 - [docs/PUBLISHING.md](docs/PUBLISHING.md) — DSH 插件索引与官方市场现状
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 参与贡献

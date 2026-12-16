@@ -122,6 +122,10 @@ OpenAI 把“电脑操作”单独做成了产品；对标意义比模型跑分�
 - **ai-os-desktop**：本地 sherpa-onnx 唤醒 + DeepSeek ASR + 桌面操作 + 语音汇报。
 - **Dodaios**：本地 agent OS，语音/聊天驱动，支持自带模型。
 - **Omnipilot / AnovaX / Legato / Project JARVIS** 等：各有侧重（MCP、多 Agent、浏览器、跨平台）。
+- **Freefall**（Walid Boulanouar，MIT，2026-12-15）：Skydive 的开源平替，支持 DeepSeek (`deepseek:deepseek-flash`，关 thinking) / Ollama / 任意模型；有安全门、dry-run、private mode、MCP。**Windows/Linux 是终端 preview**（无菜单栏 App、无语音播报、无无障碍树），主产品是 macOS 14+ Apple silicon。
+- **Opensky**（Saad Kamal，MIT，2026-12-15）：**唯一提供三端签名安装包**的平替；本地命令短路（滚动 ~266ms）、按需截图、本地 Qwen3-VL 2B（7/7 按钮、1.14s）、`Ctrl+Space` bar、本地 Whisper。**DeepSeek 原生接入只在 main（v0.7.0 安装包没有）**，需源码构建或用 OpenAI-compatible 网关；0.7.0 的 Windows 还有若干 main 已修、未发版的 bug。
+
+> 2026-12-16 17:00 的详细对比、DeepSeek 兼容性、成本/速度口径、Windows issue 与 A/B 试跑方案：[docs/ALTERNATIVES.md](ALTERNATIVES.md)。
 
 dsh-speakdive 的差异点不是“又一个通用 Agent 框架”，而是把 **Windows 常驻语音链路** 串成一个完整原型：
 本地 KWS（离线、0 token）→ 本地 SenseVoice → DeepSeek Harness 的 CUA → Edge-TTS 晓晓语音汇报 → 插件 / 一条命令安装；并公开实测成本与速度。
