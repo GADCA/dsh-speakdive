@@ -1,6 +1,7 @@
 # 开源电脑操作 Agent 调研：Freefall / Opensky 与我们的选择
 
 > 快照时间：**2026-12-16 17:00（Asia/Shanghai）**。两个项目都在 12/15 才出现、迭代以小时计；星数、issue、合并状态会迅速变化，数字请以链接里的实时页面为准。
+> **12/16 晚已实机试跑 Opensky main + DeepSeek 1214**（安装、兼容性、速度、常驻/资源、token）：见 [OPENSKY_TRIAL_2026-12-16.md](OPENSKY_TRIAL_2026-12-16.md)。
 > 调研方式：读源码、README、release notes、issue、第三方独立分析和 DeepSeek 官方文档；**没有安装/运行它们**（沿用“先不实测”的要求，避免动桌面）。所有“速度/成本”都标明是谁测的、什么口径。
 
 ## 0. 一句话结论
