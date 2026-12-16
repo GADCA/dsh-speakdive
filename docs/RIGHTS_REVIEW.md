@@ -61,9 +61,9 @@
 
 ### 视频素材授权
 
-- **BGM 1**：Clacksberg — *Minimal animation e-music fragment* — **CC0** — https://freesound.org/people/Clacksberg/sounds/541493/
-- **BGM 2（片尾）**：frankum — *Ambient electronic music 001* — **CC BY** — https://freesound.org/people/frankum/sounds/328368/（已署名；CC BY 允许商用/改编，需署名）
-- **旁白**：Edge-TTS 晓晓 `zh-CN-XiaoxiaoNeural`（AI 合成）——平台发布时请按平台要求勾选“AI 生成”声明；片尾/文案已写“旁白为 AI 合成语音”。
+- **v3 BGM（16:9 浅色版）**：Clacksberg — *Minimal animation e-music fragment* — **CC0** — https://freesound.org/people/Clacksberg/sounds/541493/ ；frankum — *Ambient electronic music 001* — **CC BY 4.0** — https://freesound.org/people/frankum/sounds/328368/（已署名）。
+- **v4 BGM（小红书竖版）**：Mare Production — *Corporate Tower* — **CC BY 4.0** — https://freesound.org/people/mareproduction/sounds/612264/ （133.3s；片尾已署名：“BGM：Mare Production《Corporate Tower》(CC BY 4.0)”）
+- **旁白**：v3 用晓晓 `zh-CN-XiaoxiaoNeural`；**v4 用云健 `zh-CN-YunjianNeural`（AI 合成，+16%）**，demo 里助手仍是晓晓。平台发布时请按平台要求勾选“AI 生成”声明；片尾/文案已写“旁白为 AI 合成语音”。
 - **演示原声**：用户本人与助手语音；无第三方音乐（§3 已核）。
 - **画面**：自制动效 + 用户本人录屏 + 用户自有的 GitHub 仓库截图。未使用任何图库素材。
 - **字体**：Noto Sans SC（SIL OFL 1.1）、Archivo（OFL）、JetBrains Mono（OFL）。OFL 允许用于视频/商用设计且不要求署名；本说明仍作记录。
@@ -86,6 +86,7 @@
 - [x] 去掉“快，但贵”等主观贬损口吻，改为可核实事实；对比脚注写明来源/日期/benchmark caveat。
 - [x] 3:4 小红书版去掉二维码与完整外链；16:9 B 站版保留。
 - [x] 片尾与文案标注 AI 合成旁白、原速实机、非官方项目；Google Fonts 字体 OFL；BGM 署名。
+- [x] **v4 小红书竖版（2026-12-16）**：黑底/电光蓝/酸性荧光绿；Hook 改为「别碰鼠标。别碰键盘。」；新云健旁白 + Corporate Tower（CC BY 4.0）；大字遮罩、数字滚动、原声波形、搜索框打字；微信/原神仍是 1.0× 完整未剪；封面不用原神、无 QR/外链；片尾保持免责声明。16:9 保留 v3 浅色版，3:4 v3 归入旧版。
 
 ## 7. 仍建议你确认的事
 

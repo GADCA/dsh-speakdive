@@ -35,12 +35,14 @@
 > 唤醒词文本写作「你好小yi」（口语读音仍为 xiǎo yì）；本项目是独立的社区项目，与华为及其他厂商无关，也不暗示任何认可或授权。
 > 本项目与 DeepSeek、OpenAI、腾讯、米哈游、华为均无关联或授权关系；演示中的第三方名称/画面仅作兼容性演示。名称、素材与发布自查见 [docs/RIGHTS_REVIEW.md](docs/RIGHTS_REVIEW.md)。
 
-## 宣传片 · v3（135 秒，完整原速实机）
+## 宣传片 · 小红书 v4（133 秒 · 原速全过程 · 黑绿酷炫版）
 
-**微信 0–34s、原神 34–91.3s 以 1.0× 原速连续播放**：不加速、不跳剪、不裁切；画面常驻「原速 1.0× · 未加速」。旁白为 AI 合成（晓晓），演示为真实录屏。
+**当前主推**：黑底 + 电光蓝 + 酸性荧光绿；大字遮罩上推 / 逐词 / 数字滚动 / 原声波形 / 荧光跑马灯 / 搜索框打字 / 黑玻璃仓库卡。新 Hook「别碰鼠标。别碰键盘。说一句话，电脑自己干活。」+ 云健旁白 + Corporate Tower 配乐。
+**微信 0–34s、原神 34–91.3s 仍以 1.0× 原速连续播放**：不加速、不跳剪、不裁切；画面常驻「原速 1.0× · 未加速」。旁白为 AI 合成（Yunjian），演示为真实录屏；无 QR / 外链。
 
-- 视频：[16:9 · 1080p（B站 / 视频号）](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_16x9_1080p.mp4) · [3:4 · 1080×1440（小红书，无 QR / 外链）](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_3x4_1080x1440.mp4)
-- 物料：[封面 16:9](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_cover_v3_16x9.png) · [封面 3:4](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_cover_v3_3x4.png) · [字幕 SRT](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_zh.srt) · [发布文案](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_copy_zh.md) · [原速与数据核对](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_verify_zh.md)
+- 视频（3:4 · 小红书）：[dsh-speakdive_promo_v4_3x4_1080x1440.mp4](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v4_3x4_1080x1440.mp4)
+- 物料：[封面 3:4](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_cover_v4_3x4.png) · [字幕 SRT](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v4_zh.srt) · [发布文案](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v4_copy_zh.md) · [原速与数据核对](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v4_verify_zh.md) · [画面预览](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v4_preview.jpg)
+- 旧版：16:9 v3 浅色版（B站）[dsh-speakdive_promo_v3_16x9_1080p.mp4](https://github.com/GADCA/dsh-speakdive/releases/download/v1.2.0/dsh-speakdive_promo_v3_16x9_1080p.mp4)；3:4 v3 浅色版归入旧版（本轮只重做竖版）。
 - 数据与权利：`docs/BENCHMARK.md`、`docs/RIGHTS_REVIEW.md`。演示中的 Windows / 微信 / 原神 等名称与画面归各自权利人所有，仅作兼容性演示，无合作或背书关系；**商业投放前请先读权利自查 §3–§4**。
 
 ## 功能
