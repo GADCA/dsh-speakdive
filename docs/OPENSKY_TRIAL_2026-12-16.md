@@ -100,3 +100,12 @@
 - 代理日志：`logs/proxy_stock.jsonl`、`logs/proxy_nothink.jsonl`（`usage`、`cost`、`duration_s`、`tool_calls`，不含 key/base64）；请求/响应内容可复核。
 - 截图：`results/*_screen.png` 只留本机（含个人桌面）；报告不含图。
 - **限制**：单次运行；无官方 DeepSeek key；自定义网关 + 本地代理（nothink 复刻原生 DeepSeek 的 thinking disabled）；`reviewMode=never` 测速；没测 Whisper / auto-listen / 打包自启；网络/API 延迟波动；上游 main 可能每小时变化。
+
+## 8. 交接补丁（21:20 之后，用户点麦克风报错后的追加）
+
+用户实际点蓝色麦克风时出现 `Start whisper-server on http://127.0.0.1:8178 first` —— 上一轮只测了打字，没有安装本地语音服务，这是交接漏项。随后又遇到 `Invalid capture constraints`。两条都已处理：
+
+- **本地语音服务**：Opensky 的 DeepSeek 路线没有云端 STT，必须 `127.0.0.1:8178`。Whisper base 的 HF 下载实测只有 ~0.09 MB/s（145MB 要 25+ 分钟），放弃；改用本机已有的 **SenseVoiceSmall（`F:\AIWorkspace\workbuddy\音频分析` 的 FunASR + CUDA 环境，无新增下载）**。写了兼容服务 `opensky-tests/sensevoice_server.py`：`GET /health -> {"status":"ok"}`、`POST /inference`（multipart WAV + language）→ 清掉 `<|zh|>...` 标签的 `text`。实测模型加载 4.2s、单句 0.69s；TTS WAV「打开记事本，输入你好」→ 转写 `打开记事本，输入你好。`。
+- **麦克风约束**：装好 8178 后，点麦克风报 `Invalid capture constraints`——Win 默认录音设备不接受 Opensky 写死的 `channelCount:1 + echoCancellation + noiseSuppression`。给 `opensky/app/bar.js` 加 fallback（原约束失败则 `getUserMedia({audio:true})`）。重启后点麦克风 → **绿色「正在聆听」**，再点一次停；没有模型请求。
+- **启动脚本** `opensky-tests/start-opensky.ps1` 现在自动拉起：proxy 8787（nothink）→ SenseVoice 8178 → Opensky（`Ctrl+Space` 显示）；`-Stop` 一起停。`asr-work` 是指向「音频分析」的英文 junction（解决 Start-Process 中文路径启动失败）；`whisper-venv` 保留未用。
+- **没测的**：实际对着麦克风说中文的端到端时延/识别准确率（只验证了 `/inference` 的 TTS WAV 与麦克风进入聆听态）；auto-listen 常驻开麦负载；之前 §2–§6 的 API/动作/资源结论不变。使用方式与报错解释见 `opensky-tests/使用说明.md`。
