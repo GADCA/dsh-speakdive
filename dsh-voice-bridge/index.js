@@ -1076,6 +1076,24 @@ export async function apply(ctx, rawConfig) {
             if (d2.ok) d = d2
           } catch { /* keep first result */ }
         }
+        if (d.ok && Number(d.changedPct) < 2.0) {
+          // Still unchanged after the paint/recheck window: the click may only have focused a window.
+          // Try exactly one more click at the same validated target before falling back to DSH.
+          log(`fast-eye voice: VERIFY unchanged after recheck -> retry same click once target=${JSON.stringify(target)}`)
+          await new Promise((resolve, reject) => {
+            const cp = spawn(captureExe, ['--click', String(sx), String(sy)], { windowsHide: true })
+            const timer = setTimeout(() => { try { cp.kill() } catch { } reject(new Error('click retry timeout')) }, 3000)
+            cp.once('error', (e) => { clearTimeout(timer); reject(e) })
+            cp.once('exit', (code) => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error('click retry exit ' + code)) })
+          })
+          await waitMs(350)
+          try {
+            fs.writeFileSync(verifyAfterPath, fs.readFileSync(latestPath))
+            const d3 = await runFastImageDiff(captureExe, verifyBeforePath, verifyAfterPath)
+            log(`fast-eye voice: VERIFY after retry diff=${JSON.stringify(d3)}`)
+            if (d3.ok) d = d3
+          } catch { /* keep previous failed result -> DSH fallback */ }
+        }
         log(`fast-eye voice: VERIFY after click target=${JSON.stringify(target)} diff=${JSON.stringify(d)} afterMs=${Date.now() - tEnd}`)
         // Recalibrated after real-voice Notepad menu success measured 2.42% (was wrongly rejected at 2.5),
         // while the known false B站 click measured 1.13%. Threshold 2.0 separates those cases.

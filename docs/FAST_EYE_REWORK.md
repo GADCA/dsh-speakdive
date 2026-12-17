@@ -109,3 +109,10 @@
 - 随后真声「点开记事本」：fast-window activate 89ms/handle3279418，但 `minimizedBefore=false`（本轮机器上有两个无标题 Notepad handle，之前 minimize 的12845688不是这个）→ 只是前置了已可见的窗口，没验证从最小化恢复。较早前的 inbox 测试 `minimize "记事本" 89ms` + `activate "记事本" 109ms (minimizedBefore=true→false)` 已证明 appAlias 窗口查询正常。真声版 restore 待用新单窗口无重复状态再测。
 - 清场：删除 wav/Notepad/watcher/state，settings.mute 恢复 true；VoiceWake 21:45:00 重启 PID2092，watcher0 notepad0 state False。
 - 真实语音用例目前（不完全统计）：点击文件成功（fast click 633ms）；把记事本最小化成功（112ms fast-window）；另有多次失败回退 DSH（6.7/12.7/22.5s）。仍未定义并达成成功门槛，继续 active。
+
+## Round 11（2026-12-17 21:46）点击验收失败后的**一次重试**
+
+- 既有流程：验证如果 `<2.0%`，会先等220ms、再等500ms重算。仍不足时直接回退 DSH。
+- 本轮新增：**若等待后仍没变化，再用同样的已校验坐标点击恰好一次**（常见情形：第一次点击只是把窗口激活），再等350ms取新帧、用同一 `--image-diff` 验；若仍然不足才回退 DSH。不会无限重试，不会在未确认时喊“好，点好了。”。
+- node --check OK；bridge 已 reload。**本轮没有实际再一次跑通话测试**（避免长时间占用用户机器；用户上轮授权仍有效但此次只做代码改动）。重试分支真实触发尚待回归。
+- 仍 pending：更多真实语音样本/成功率门槛、轻量1214 CUA harness、多屏目标（目前 fast watcher 主屏1280）。Fast menu 仍启用为“快眼优先 · CUA兜底”。goal 保持 active。
