@@ -90,3 +90,12 @@
 - **最终成功链路**（21:37:47–21:37:55）：合成为「你好小易。」→ WAKE #4 → ASR/wake-only → 立刻播「点击文件。」→ `ASR raw="点击文件。" => command="点击文件。"` → FastEye live 帧（1280×720主屏）→ `fast-eye voice: first=390ms total=478ms usage={inputTokens:201,outputTokens:17,cacheReadTokens:640,...} text={action:click,x:55,y:73,label:文件}` → `VERIFY after click diff=changedPct 6.77, afterMs=437` → `CLICKED screen=(110,146) total=633ms` → `reply -> 好，点好了。` → VoiceWake `assistant reply spoken` 21:37:55.594。**没有 turn start/DSH**。这是真实音频到点击全链路成功 1 次。
 - 另发现：voice→“最小化记事本”窗口查询之前用中文 target 对英文进程/标题会失配；已把 `fastAppIdForTarget` 的 appId（如 notepad）也用于 minimize/maximize/activate 的窗口查询词（不仅 open）。未单独实测该中文句。
 - 清理：所有测试 wav/Notepad/watcher/state 删除；`muteOtherSpeakersWhileListening` 还原 true；VoiceWake 重启 PID36552 (21:38:11)，无 watcher。还有：FollowUp 普通5s窗在测试间隙偶尔录到一点环境/TTS尾音（ASR raw "。" or "你好小姨"）——无影响，后续可再处理。假成功风险仍靠阈值+DSH兜底；门槛/多句成功率还没正式定义与达成，goal 保持 active。
+
+### Round 9 续（21:43）真实语音「把记事本最小化」→ alias修复 reload 后成功
+
+- 用 Huihui 播「你好小易」→「把记事本最小化」。真实语音识别正确(ASR raw同文)，但当时 bridge 还在 appAlias window-query 修复之前的进程里，log `fast-eye window: minimize "记事本" no confident match ... query:"记事本"` → fallback DSH turn48 2 steps6.6s 成功“记事本已经最小化了”。**提醒：改完 JS 必须 reload 才会生效。**
+- reload bridge 后，把已最小化的 Notepad 用 `--window-action activate --query notepad` 激活；然后用 inbox（VoiceWake 仍停着，避免续听）依次发：
+  - 「把记事本最小化。」→ `fast-eye window: minimize "记事本" elapsed=89ms result={ok:true,query:"notepad",title:"无标题 - Notepad",score:1,minimizedBefore:false,minimizedAfter:true}`（0模型）。
+  - 「点开记事本。」→ `fast-eye window: activate "记事本" elapsed=109ms result={ok:true,query:"notepad",minimizedBefore:true,minimizedAfter:false}`（0模型）。
+  证明 appAlias 也用于窗口查询生效。
+- 清理并恢复：删除 watcher/live/state/Notepad/wav；`muteOtherSpeakersWhileListening=true`；VoiceWake 重启 PID12352 (21:43:42)，watcher=0,notepad=0,state=False。最新 commit `5fbc111` 含上述 alias fix；仍需等待网络恢复后 push（当时 GitHub TLS 失败）。
