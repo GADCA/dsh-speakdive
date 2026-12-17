@@ -299,6 +299,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 - [docs/DESIGN-NOTES.md](docs/DESIGN-NOTES.md) — 架构决策与踩坑记录
 - [docs/TESTING.md](docs/TESTING.md) — 实机验证数据
 - [docs/SKYDIVE_10HZ_BENCHMARK.md](docs/SKYDIVE_10HZ_BENCHMARK.md) — 10Hz 视觉循环最小基准：deepseek-flash 单帧→动作约 0.55–0.75s（2026-12-17）
+- [docs/FAST_EYE_PROTOTYPE.md](docs/FAST_EYE_PROTOTYPE.md) — Fast-eye 10Hz 只读 shadow 原型：4步真实屏幕实测均值618ms、只建议不点击
 - [docs/FOLLOWUP_TEST.md](docs/FOLLOWUP_TEST.md) — 自动续听（`[[FOLLOW_UP]]`）的测试方案与实测记录
 - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 成本 / 速度实测，OpenAI Skydive 对比与社区项目调研
 - [docs/SPEED_TEARDOWN.md](docs/SPEED_TEARDOWN.md) — Opensky 速度链路拆解 → 我们已落地的提速改造与前后实测（2026-12-16 晚）

@@ -1,4 +1,4 @@
-﻿# dsh-speakdive - build & publish VoiceWake from source (win-x64).
+# dsh-speakdive - build & publish VoiceWake from source (win-x64).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
@@ -67,6 +67,13 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $self = if ($SelfContained) { 'true' } else { 'false' }
 & $chosen publish $project -c Release -r win-x64 --self-contained $self -o $out --nologo
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
+
+# fast-eye 10Hz read-only shadow prototype: compiled capture helper (PowerShell screen-capture scripts are AMSI-blocked here)
+$eyeOut = Join-Path $Root 'dist\FastEyeCapture'
+$eyeProject = Join-Path $Root 'src\FastEyeCapture\FastEyeCapture.csproj'
+New-Item -ItemType Directory -Force -Path $eyeOut | Out-Null
+& $chosen publish $eyeProject -c Release -r win-x64 --self-contained $self -o $eyeOut --nologo
+if ($LASTEXITCODE -ne 0) { throw "FastEyeCapture publish failed ($LASTEXITCODE)" }
 
 # NOTE: do NOT copy config/ into dist: VoiceWake walks up from its own folder to the repo root
 # (the first ancestor that has both config\settings.json and models\).

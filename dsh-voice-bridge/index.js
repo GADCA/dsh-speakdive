@@ -1288,6 +1288,125 @@ export async function apply(ctx, rawConfig) {
     }
   }
 
+  // ---- fast-eye shadow prototype (read-only): 10Hz latest-frame + direct deepseek-flash action ----
+  let fastEyeRunning = false
+  const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  async function runFastEyeShadow(opts = {}) {
+    if (fastEyeRunning) { log('fast-eye: already running'); return }
+    fastEyeRunning = true
+    const started = new Date().toISOString()
+    const dir = path.join(stateDir, 'fast-eye')
+    fs.mkdirSync(dir, { recursive: true })
+    const latestPath = path.join(dir, `latest-${Date.now()}.jpg`)
+    const reportPath = path.join(stateDir, 'fast-eye-report.json')
+    const intervalMs = Math.max(50, Number(opts.intervalMs) || 100)
+    const maxSteps = Math.max(1, Math.min(12, Number(opts.maxSteps) || 4))
+    const captureMs = Math.max(2000, Number(opts.captureMs) || 15000)
+    const task = String(opts.task || '请指出当前屏幕上最明显、可安全点击的按钮或控件，只用于只读观察测试。')
+    const results = []
+    let child = null
+    let stdout = ''
+    let stderr = ''
+    try {
+      const captureExe = [
+        path.join(REPO_ROOT, 'dist', 'FastEyeCapture', 'FastEyeCapture.exe'),
+        path.join(REPO_ROOT, 'src', 'FastEyeCapture', 'bin', 'Release', 'net8.0-windows', 'FastEyeCapture.exe'),
+      ].find((p) => fs.existsSync(p))
+      if (!captureExe) throw new Error('FastEyeCapture.exe missing; run scripts\\publish.ps1')
+      child = spawn(captureExe, ['--out', latestPath, '--interval', String(intervalMs),
+        '--duration', String(captureMs), '--width', '1280', '--height', '720'], { windowsHide: true })
+      child.on('error', (e) => { stderr += String(e?.message || e) })
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (d) => { stdout += d })
+      child.stderr.on('data', (d) => { stderr += d })
+
+      let ready = false
+      for (let i = 0; i < 40; i++) {
+        if (fs.existsSync(latestPath)) { ready = true; break }
+        await waitMs(50)
+      }
+      if (!ready) throw new Error('capture produced no frame (stdout=' + stdout.slice(0, 300) + ' stderr=' + stderr.slice(0, 300) + ')')
+
+      const ag = state.sessionId ? ctx.agents.get(state.sessionId) : null
+      const sel = ag?.model?.current?.()
+      const llm = ctx.get('llm')
+      const attachments = ctx.get('attachments')
+      if (!sel || !llm || !attachments) throw new Error('model/llm/attachments unavailable')
+
+      let lastMtime = 0
+      for (let step = 0; step < maxSteps; step++) {
+        const waitStart = Date.now()
+        let st = null
+        while (Date.now() - waitStart < 2500) {
+          try {
+            const s = fs.statSync(latestPath)
+            if (s.mtimeMs > lastMtime && s.size > 1000) { st = s; break }
+          } catch { /* capturing mid-replace */ }
+          await waitMs(25)
+        }
+        if (!st) { log('fast-eye: no new frame for step ' + step); break }
+        lastMtime = st.mtimeMs
+        const frameMtime = st.mtimeMs
+        let bytes
+        try { bytes = fs.readFileSync(latestPath) } catch (e) { log('fast-eye: frame read failed: ' + e.message); continue }
+        let ref
+        try { ref = await attachments.saveImage({ data: bytes, mediaType: 'image/jpeg', name: 'fast-eye-frame.jpg' }) } catch (e) { log('fast-eye: image admission failed: ' + (e?.message || e)); continue }
+        const t0 = Date.now()
+        let first = 0
+        let text = ''
+        let usage = null
+        let finish = ''
+        try {
+          for await (const ch of llm.stream({
+            provider: sel.provider,
+            model: sel.model,
+            reasoningEffort: 'off',
+            maxTokens: 96,
+            temperature: 0,
+            system: '你是桌面快速反应原型中的视觉定位器。只做只读建议，绝对不要声称已执行操作。只返回一行 JSON，不要解释。',
+            messages: [{ role: 'user', content: [
+              { type: 'text', text: task + ' 返回形如 {"action":"click","x":整数,"y":整数,"label":"可点击文字"}；没有合适目标则 {"action":"wait"}。不要建议输入、删除或发送。' },
+              { type: 'image', attachment: ref },
+            ] }],
+            signal: new AbortController().signal,
+          })) {
+            if (ch?.type === 'text-delta') { if (!first) first = Date.now() - t0; text += ch.text }
+            else if (ch?.type === 'usage') usage = ch.usage
+            else if (ch?.type === 'finish') finish = ch.reason?.kind || ''
+          }
+        } catch (e) {
+          results.push({ step, error: String(e?.message || e) })
+          log('fast-eye: model error: ' + (e?.message || e))
+          break
+        }
+        const tEnd = Date.now()
+        let action = null
+        try {
+          const m = /\{[\s\S]*\}/.exec(text.trim())
+          action = m ? JSON.parse(m[0]) : null
+        } catch { /* non-JSON text is still recorded */ }
+        const row = {
+          step, frameAgeAtSendMs: Math.round(t0 - frameMtime), frameAgeAtResponseMs: Math.round(tEnd - frameMtime),
+          firstTokenMs: first, totalMs: tEnd - t0, text: text.trim().slice(0, 240), action, usage, finish,
+        }
+        results.push(row)
+        log('fast-eye: ' + JSON.stringify(row))
+      }
+    } catch (e) {
+      log('fast-eye failed: ' + (e?.stack || e))
+    } finally {
+      try { if (child && !child.killed) child.kill() } catch { /* ignore */ }
+      try { if (fs.existsSync(latestPath)) fs.unlinkSync(latestPath) } catch { /* ignore */ }
+      fs.writeFileSync(reportPath, JSON.stringify({
+        at: started, shadowReadOnly: true, captureIntervalMs: intervalMs, captureOutput: stdout.trim(),
+        captureStderr: stderr.trim().slice(0, 500), results,
+      }, null, 2))
+      fastEyeRunning = false
+      log('fast-eye done: ' + results.length + ' step(s), report=' + reportPath)
+    }
+  }
+
   // 手动控制通道（可选）：往 data\voice-bridge\control.json 写 {"action":"cancel"} 可取消
   // 语音会话当前卡住的那一轮；写 {"action":"new-session"} 则下次指令时新建一个「语音助手」会话。
   async function handleControl() {
@@ -1313,6 +1432,8 @@ export async function apply(ctx, rawConfig) {
           log('control: archived old voice session ' + oldId)
         } catch (e) { log('control: archive old session failed: ' + e.message) }
       }
+    } else if (rec?.action === 'fast-eye') {
+      await runFastEyeShadow(rec)
     }
   }
 

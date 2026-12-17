@@ -44,7 +44,7 @@ DSH 里一个固定的会话 **「语音助手」**，由该会话的 agent 用 
 - **投递可靠性**：`requestId = "voice-wake:<文件名>"`（session-controller 内去重）；成功移
   `delivered\`、失败移 `failed\`、首次启用把 inbox 遗留旧指令移到 `skipped\`（不重放）。
 - **可选控制**：`data\voice-bridge\control.json`，`{"action":"cancel"}` 取消当前 turn，
-  `{"action":"new-session"}` 下次指令换新会话。
+  `{"action":"new-session"}` 下次指令换新会话。`{"action":"fast-eye"}` 是 **只读 shadow 原型**：10Hz 抓当前屏、只取最新帧、`deepseek-flash` 返回一个建议 JSON（不执行输入，最多4步，约3s）；状态/报告见 `fast-eye-report.json`。详见 [docs/FAST_EYE_PROTOTYPE.md](../docs/FAST_EYE_PROTOTYPE.md)。
 
 ## 配置（`cordis.patch.yml` 的 `config`）
 
