@@ -90,6 +90,10 @@ internal sealed class ReplySpeaker
         }
     }
 
+    /// <summary>Play a pre-synthesized PCM/WAV reply (used when the bridge had DeepSeek TTS ready first).</summary>
+    public Task PlayAudioFileAsync(string path, CancellationToken ct = default)
+        => PlayAsync(path, ct);
+
     private async Task<string> SynthAsync(string sentence, CancellationToken ct)
     {
         var key = ShortHash(_voice + "|" + _rate + "|" + sentence);

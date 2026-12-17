@@ -65,6 +65,9 @@ public sealed class VoiceEngine : IDisposable
     private bool _speechSeen;
     private DateTime _wakeAt;
     private DateTime _lastSpeechAt;
+    private string _lastPartialText = "";
+    private DateTime _lastPartialTextAt = DateTime.MinValue;
+    private DateTime _lastPartialRequestedAt = DateTime.MinValue;
     private DateTime _showAt;
     private int _partialBusy;
     private DateTime _lastPartial = DateTime.MinValue;
@@ -73,6 +76,10 @@ public sealed class VoiceEngine : IDisposable
     private System.Threading.Timer? _tick;
     private System.Threading.Timer? _yieldTimer;
     private bool _disposed;
+
+    /// <summary>UTC ms of the last voice sample of the last finished utterance (for latency telemetry).</summary>
+    public long LastSpeechEndUtcMs { get; private set; }
+    public long LastUtteranceFinishedUtcMs { get; private set; }
 
     public EngineState State { get { lock (_gate) return _state; } }
     public bool UserPaused => _userPaused;
@@ -278,6 +285,9 @@ public sealed class VoiceEngine : IDisposable
         _speechSeen = false;
         _lastRms = 0;
         _utt.Clear();
+        _lastPartialText = "";
+        _lastPartialTextAt = DateTime.MinValue;
+        _lastPartialRequestedAt = DateTime.MinValue;
         if (bargeIn) _ring.Clear();                  // old pre-roll may hold TTS / previous turn audio
         else _utt.AddRange(_ring);                   // normal: include the wake phrase's pre-roll
         _lastPartial = DateTime.MinValue;
@@ -324,6 +334,9 @@ public sealed class VoiceEngine : IDisposable
             _lastRms = 0;
             _utt.Clear();
             _ring.Clear();
+            _lastPartialText = "";
+            _lastPartialTextAt = DateTime.MinValue;
+            _lastPartialRequestedAt = DateTime.MinValue;
             _lastPartial = DateTime.MinValue;
         }
 
@@ -354,6 +367,9 @@ public sealed class VoiceEngine : IDisposable
                 double dur, silence;
                 bool followUp;
                 int followUpWait;
+                string lastPartialText;
+                bool partialFresh;
+                DateTime lastSpeechAt;
                 lock (_gate)
                 {
                     if (_state != EngineState.Woken) return;
@@ -364,7 +380,13 @@ public sealed class VoiceEngine : IDisposable
                     silence = (now - _lastSpeechAt).TotalMilliseconds;
                     followUp = _followUp;
                     followUpWait = _followUpWaitMs > 0 ? _followUpWaitMs : 5000;
+                    lastPartialText = _lastPartialText;
+                    partialFresh = _lastPartialTextAt >= _lastSpeechAt && _lastPartialTextAt != DateTime.MinValue;
+                    lastSpeechAt = _lastSpeechAt;
                 }
+                int endpointSilence = _s.Vad.SilenceMs;
+                if (_s.Vad.EarlySilenceMs > 0 && partialFresh && LooksLikeCompleteSentence(lastPartialText))
+                    endpointSilence = Math.Min(endpointSilence, _s.Vad.EarlySilenceMs);
 
                 double thr = Math.Max(0.008, noise * 3.0);
                 if (rms > thr && rms > 0.006)
@@ -379,15 +401,36 @@ public sealed class VoiceEngine : IDisposable
                     silence = 0;
                 }
 
-                if (speech && (now - _lastPartial).TotalMilliseconds > 1000 && _asrReady && _utt.Count > sr20ms)
+                // The normal cadence is 1s. When voice just stopped, ask for one fresh partial
+                // immediately: if it ends a sentence, the early endpoint below can fire at ~350ms.
+                bool partialDue = (now - _lastPartial).TotalMilliseconds > 1000;
+                bool silenceProbe = silence > 130 && silence < _s.Vad.SilenceMs && _lastPartialRequestedAt < lastSpeechAt;
+                if (speech && (partialDue || silenceProbe) && _asrReady && _utt.Count > sr20ms)
                 {
                     _lastPartial = now;
                     TryPartial();
                 }
 
-                if (speech && silence > _s.Vad.SilenceMs)
+                if (speech && silence > endpointSilence)
                 {
-                    Log.Info($"end of utterance: silence={silence:0}ms dur={dur:0}ms");
+                    if (!followUp && partialFresh && LooksLikeWakeOnlyText(lastPartialText))
+                    {
+                        // The user said just the wake phrase and paused before the request.
+                        // Drop that audio and keep listening; do not send "你好小yi" to the model.
+                        Log.Info("wake-only partial -> keep listening for the actual command");
+                        lock (_gate)
+                        {
+                            _speechSeen = false;
+                            _lastSpeechAt = DateTime.UtcNow;
+                            _wakeAt = DateTime.UtcNow;
+                            _utt.Clear();
+                            _lastPartialText = "";
+                            _lastPartialTextAt = DateTime.MinValue;
+                        }
+                        _lastPartial = DateTime.MinValue;
+                        return;
+                    }
+                    Log.Info($"end of utterance: silence={silence:0}ms dur={dur:0}ms endpoint={endpointSilence}ms");
                     FinishUtterance();
                     return;
                 }
@@ -459,13 +502,16 @@ public sealed class VoiceEngine : IDisposable
     {
         int busy = Interlocked.CompareExchange(ref _partialBusy, 1, 0);
         if (busy != 0) return;
+        _lastPartialRequestedAt = DateTime.UtcNow;
         float[] snapshot;
         int sr;
+        DateTime snapshotCapturedAt;
         lock (_gate)
         {
             if (_utt.Count < _sampleRate / 2) { Interlocked.Exchange(ref _partialBusy, 0); return; }
             snapshot = _utt.ToArray();
             sr = _sampleRate;
+            snapshotCapturedAt = DateTime.UtcNow;
         }
         _ = Task.Run(async () =>
         {
@@ -479,8 +525,20 @@ public sealed class VoiceEngine : IDisposable
                     if (!string.IsNullOrEmpty(txt))
                     {
                         var clean = StripWakeWord(txt);
-                        if (!string.IsNullOrEmpty(clean) && State == EngineState.Woken)
-                            PartialText?.Invoke(clean);
+                    if (!string.IsNullOrEmpty(clean) && State == EngineState.Woken)
+                    {
+                        lock (_gate)
+                        {
+                            // Only a partial captured after the latest voice frame may shortcut the
+                            // endpoint. Otherwise it would be old text and could cut the user off.
+                            if (State == EngineState.Woken && snapshotCapturedAt >= _lastSpeechAt)
+                            {
+                                _lastPartialText = clean;
+                                _lastPartialTextAt = DateTime.UtcNow;
+                            }
+                        }
+                        PartialText?.Invoke(clean);
+                    }
                     }
                 }
                 finally { _asrLock.Release(); }
@@ -502,6 +560,8 @@ public sealed class VoiceEngine : IDisposable
             _state = EngineState.Recognizing;
             snapshot = _utt.ToArray();
             sr = _sampleRate;
+            LastSpeechEndUtcMs = new DateTimeOffset(_lastSpeechAt).ToUnixTimeMilliseconds();
+            LastUtteranceFinishedUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
         RaiseState(EngineState.Recognizing, "正在识别…");
         Log.Info($"recognizing {snapshot.Length / (double)sr:0.0}s of audio");
@@ -534,6 +594,33 @@ public sealed class VoiceEngine : IDisposable
                 clean = "";
             }
 
+            if (!wasFollowUp && (string.IsNullOrWhiteSpace(clean) || LooksLikeWakeOnlyText(full)))
+            {
+                // Most likely the KWS fired and the user paused after saying only the wake word
+                // (possibly ASR's homophone variant). Don't send that to the model and don't make
+                // the user wake again: keep this Woken turn alive for the real request.
+                Log.Info("wake phrase only -> keep listening for the actual command");
+                lock (_gate)
+                {
+                    _followUp = false;
+                    _followUpWaitMs = 0;
+                    _state = EngineState.Woken;
+                    _wakeAt = DateTime.UtcNow;
+                    _lastSpeechAt = DateTime.UtcNow;
+                    _speechSeen = false;
+                    _lastRms = 0;
+                    _utt.Clear();
+                    _ring.Clear();
+                    _lastPartialText = "";
+                    _lastPartialTextAt = DateTime.MinValue;
+                    _lastPartialRequestedAt = DateTime.MinValue;
+                }
+                _lastPartial = DateTime.MinValue;
+                ResetKws();
+                RaiseState(EngineState.Woken, "我在听…");
+                return;
+            }
+
             if (string.IsNullOrWhiteSpace(clean))
             {
                 CancelUtterance(wasFollowUp ? "没听清，先结束续听。" : "没听清，再说一次吧");
@@ -559,6 +646,29 @@ public sealed class VoiceEngine : IDisposable
         });
     }
 
+    /// <summary>True when a streaming ASR partial looks like the end of a full sentence.</summary>
+    private static bool LooksLikeCompleteSentence(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string t = text.TrimEnd();
+        if (t.Length == 0) return false;
+        char c = t[t.Length - 1];
+        if (!(c is '。' or '！' or '？' or '!' or '?' or '…')) return false;
+        // After the wake phrase, do not cut the user off during a short helping pause before
+        // the actual request. (A misheard/missed wake residue such as “你好，小米。” is common;
+        // only the real command, after StripWakeWord, may take the fast endpoint.)
+        if (LooksLikeWakeOnlyText(t)) return false;
+        return true;
+    }
+
+    private static bool LooksLikeWakeOnlyText(string text)
+    {
+        string s = Regex.Replace(text ?? "", @"[\s，,。.!！?？、…~～]", "");
+        if (s.StartsWith("你好") || s.StartsWith("您好")) s = s.Substring(2);
+        if (s.Length == 0) return true;
+        return s.Length <= 4 && (s.StartsWith("小") || s.StartsWith("晓"));
+    }
+
     private void CancelUtterance(string message)
     {
         lock (_gate)
@@ -576,7 +686,7 @@ public sealed class VoiceEngine : IDisposable
     // kept as a Unicode escape so it is not used as display/brand text) and a missing leading 你
     // (the very beginning of the wake phrase may be clipped by the streaming KWS latency).
     private static readonly Regex WakePrefix = new(
-        @"(?:[你您]?\s*好\s*[，,。.、\s]*)?\s*(?:小yi|小易|小意|小义|小忆|小奕|\u5c0f\u827a)(?:同学)?\s*[，,。.、!！?？\s]*",
+        @"(?:[你您]?\s*好\s*[，,。.、\s]*)?\s*(?:小yi|小易|小意|小义|小忆|小奕|\u5c0f\u827a|小毕|小碧|小币|小秘|小米|小蜜|小咪|小幂|小一|小依|小伊|小姨|小医)(?:同学)?\s*[，,。.、!！?？\s]*",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public static string StripWakeWord(string text)

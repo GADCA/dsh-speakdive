@@ -20,6 +20,7 @@
   },
   "vad": {
     "silenceMs": 800,
+    "earlySilenceMs": 350,
     "maxUtteranceMs": 20000,
     "noSpeechTimeoutMs": 5000,
     "minSpeechMs": 150

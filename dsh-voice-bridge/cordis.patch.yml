@@ -12,9 +12,10 @@
         sessionTitle: '语音助手'
         agentPreset: 'standard'
         permissionPreset: 'danger-full-access'
-        pollMs: 250
+        pollMs: 100
         clientTimeZone: 'Asia/Shanghai'
         autoApproveCuaAccess: true
+        deepseekTts: true
         reasoningEffort: 'off'
         effortRouter: false
         classifierTimeoutMs: 6000

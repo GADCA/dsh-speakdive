@@ -19,8 +19,8 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _autostartItem;
     private readonly ToolStripMenuItem _statusItem;
     private readonly System.Windows.Forms.Timer _resetStatus = new() { Interval = 1500 };
-    private readonly System.Windows.Forms.Timer _bridgePoll = new() { Interval = 400 };
-    private readonly System.Windows.Forms.Timer _replyPoll = new() { Interval = 400 };
+    private readonly System.Windows.Forms.Timer _bridgePoll = new() { Interval = 100 };
+    private readonly System.Windows.Forms.Timer _replyPoll = new() { Interval = 100 };
     private string? _lastInboxFile;
     private int _bridgePolls;
     private string _lastReplyId = "";
@@ -300,7 +300,14 @@ internal sealed class TrayContext : ApplicationContext
         try
         {
             var now = DateTime.Now;
-            var rec = new CommandRecord { ts = now.ToString("yyyy-MM-dd HH:mm:ss"), text = text };
+            var rec = new CommandRecord
+            {
+                ts = now.ToString("yyyy-MM-dd HH:mm:ss"),
+                text = text,
+                tFinal = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                speechEndAt = _engine.LastSpeechEndUtcMs,
+                utteranceDoneAt = _engine.LastUtteranceFinishedUtcMs,
+            };
             var jsonOpts = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
             var line = JsonSerializer.Serialize(rec, jsonOpts) + "\n";
             File.AppendAllText(Path.Combine(AppPaths.DataDir, "history.jsonl"), line, new UTF8Encoding(false));
@@ -461,14 +468,15 @@ internal sealed class TrayContext : ApplicationContext
             string text = root.TryGetProperty("text", out var txEl) ? (txEl.GetString() ?? "") : "";
             if (text.Trim().Length == 0) return;
             bool followUp = root.TryGetProperty("followUp", out var fuEl) && fuEl.ValueKind == JsonValueKind.True;
-            OnAssistantReply(text, followUp);
+            string audioPath = root.TryGetProperty("audioPath", out var apEl) ? (apEl.GetString() ?? "") : "";
+            OnAssistantReply(text, followUp, audioPath);
         }
         catch (JsonException) { /* file could be mid-write */ }
         catch (IOException) { /* transient */ }
         catch (Exception ex) { Log.Warn("reply poll: " + ex.Message); }
     }
 
-    private void OnAssistantReply(string rawText, bool followUpFlag = false)
+    private void OnAssistantReply(string rawText, bool followUpFlag = false, string audioPath = "")
     {
         var parsed = FollowUp.StripMarker(rawText);
         var text = CleanReply(parsed.Text);
@@ -495,14 +503,14 @@ internal sealed class TrayContext : ApplicationContext
         var cts = new CancellationTokenSource();
         _replyCts = cts;
         var previous = _replyTask ?? Task.CompletedTask;
-        _replyTask = SpeakReplyAfterAsync(previous, text, epoch, cts);
+        _replyTask = SpeakReplyAfterAsync(previous, text, epoch, cts, audioPath);
     }
 
     /// <summary>
     /// Serialize reply audio: wait for the canceled predecessor, then play the newest reply.
     /// CancelReplySpeech() stops WaveOut/Edge-TTS immediately, so two replies never overlap.
     /// </summary>
-    private async Task SpeakReplyAfterAsync(Task previous, string text, int epoch, CancellationTokenSource cts)
+    private async Task SpeakReplyAfterAsync(Task previous, string text, int epoch, CancellationTokenSource cts, string audioPath = "")
     {
         try { await previous.ConfigureAwait(false); } catch { /* superseded */ }
         bool ok = false;
@@ -510,7 +518,15 @@ internal sealed class TrayContext : ApplicationContext
         try
         {
             if (cts.IsCancellationRequested) { cts.Dispose(); return; }
-            await _speaker!.SpeakAsync(text, cts.Token).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(audioPath) && File.Exists(audioPath))
+            {
+                Log.Info("tts: playing pre-synthesized audio " + Path.GetFileName(audioPath));
+                await _speaker!.PlayAudioFileAsync(audioPath, cts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                await _speaker!.SpeakAsync(text, cts.Token).ConfigureAwait(false);
+            }
             ok = true;
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
@@ -685,6 +701,9 @@ internal sealed class TrayContext : ApplicationContext
     {
         public string ts { get; set; } = "";
         public string text { get; set; } = "";
+        public long tFinal { get; set; }
+        public long speechEndAt { get; set; }
+        public long utteranceDoneAt { get; set; }
     }
 }
 

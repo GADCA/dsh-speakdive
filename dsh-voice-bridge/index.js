@@ -33,11 +33,12 @@ const DEFAULTS = {
   sessionTitle: '语音助手',
   agentPreset: 'standard',
   permissionPreset: 'danger-full-access',
-  pollMs: 250,
+  pollMs: 100,
   clientTimeZone: 'Asia/Shanghai',
   maxAttempts: 3,
   webToolCallBudget: 4,          // per voice turn: one web_search + up to three follow-up web calls
   autoApproveCuaAccess: true,
+  deepseekTts: true,             // use DSH textToSpeech (DeepSeek cloud, PCM stream) before writing reply.json
   memoryDir: '',                // 默认 <stateDir>\memory（MEMORY.md）
   // —— 自适应思考档位（effort router）——
   // 每条语音指令先由一次轻量 LLM 判档（off/low/high/max），用 agent.model.select 写 session 级
@@ -66,6 +67,15 @@ const DEFAULTS = {
     notepad: { aliases: ['记事本', 'notepad'], path: 'notepad.exe', args: [], reply: '记事本打开了。' },
     calculator: { aliases: ['计算器', 'calculator'], path: 'calc.exe', args: [], reply: '计算器打开了。' },
     explorer: { aliases: ['资源管理器', '文件资源管理器', '此电脑', 'explorer'], path: 'explorer.exe', args: [], reply: '资源管理器打开了。' },
+    edge: {
+      aliases: ['edge', 'edge浏览器', '微软edge', '微软浏览器', '浏览器'],
+      path: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', args: [], reply: '浏览器打开了。',
+    },
+    settings: {
+      aliases: ['设置', '系统设置', 'windows设置'], path: 'explorer.exe', args: ['ms-settings:'], reply: '设置打开了。',
+    },
+    taskmgr: { aliases: ['任务管理器', '任务管理', 'task manager'], path: 'taskmgr.exe', args: [], reply: '任务管理器打开了。' },
+    terminal: { aliases: ['终端', 'windows终端', '命令提示符', 'cmd', 'powershell'], path: 'wt.exe', args: [], reply: '终端打开了。' },
   },
   // —— 自动续听 ——
   // 默认 VoiceWake 会在每轮回复播完后自动开 5 秒续听（无需唤醒词）。
@@ -406,6 +416,8 @@ export async function apply(ctx, rawConfig) {
   let activeTurn = null
   let lastCommandText = ''
   let lastCommandFile = ''
+  let lastCommandTimestamps = null
+  let replySeq = 0
   const escalation = {
     errors: Math.max(1, Number(config.escalateAfterErrors) || 2),
     steps: Math.max(1, Number(config.escalateAfterSteps) || 8),
@@ -581,6 +593,14 @@ export async function apply(ctx, rawConfig) {
         lastAction: '',
         steps: 0, errors: 0, stepsSince: 0, errorsSince: 0, escalations: 0, escalatePending: false, t0: Date.now(),
         webCalls: 0,
+        tEnd: 0,
+        finalAt: lastCommandTimestamps?.tFinal || 0,
+        speechEndAt: lastCommandTimestamps?.speechEndAt || 0,
+        firstTextAt: 0,
+        streamAttemptId: '',
+        streamText: '',
+        streamHasTool: false,
+        prefetches: [],
       }
       log(`turn ${activeTurn.turn} start (effort=${activeTurn.effort})`)
       writeWorkProgress({ state: 'working', stage: '正在思考…', detail: '已收到指令，正在理解…' })
@@ -599,6 +619,7 @@ export async function apply(ctx, rawConfig) {
           if (texts.length) activeTurn.lastText = texts.join('\n')
           const calls = blocks.filter((c) => c?.type === 'tool-call' && c.name)
           if (calls.length) {
+            activeTurn.streamHasTool = true
             const call = calls[calls.length - 1]
             const name = String(call.name)
             const action = summarizeToolArguments(name, call.arguments)
@@ -612,6 +633,9 @@ export async function apply(ctx, rawConfig) {
       }
     } else if (type === 'step/start') {
       if (!activeTurn) return
+      activeTurn.streamText = ''
+      activeTurn.streamHasTool = false
+      activeTurn.prefetches = []
       activeTurn.steps++
       activeTurn.stepsSince++
       if (activeTurn.stepsSince >= escalation.steps) escalateEffort(`steps>=${escalation.steps}`)
@@ -638,10 +662,16 @@ export async function apply(ctx, rawConfig) {
     } else if (type === 'turn/end') {
       const turnRef = activeTurn
       if (turnRef) {
+        turnRef.tEnd = Date.now()
         const kind = event.data?.reason?.kind || '?'
+        const firstTextMs = turnRef.firstTextAt ? turnRef.firstTextAt - turnRef.t0 : null
         log(`turn ${turnRef.turn} end: effort=${turnRef.effort} steps=${turnRef.steps} errors=${turnRef.errors} ` +
-            `escalations=${turnRef.escalations} dur=${Date.now() - turnRef.t0}ms reason=${kind}`)
-        if (kind === 'completed' && turnRef.lastText) writeReply(turnRef)
+            `escalations=${turnRef.escalations} dur=${turnRef.t0 ? Date.now() - turnRef.t0 : 0}ms firstText=${firstTextMs ?? '-'}ms reason=${kind}`)
+        if (turnRef.finalAt) {
+          log(`latency turn ${turnRef.turn}: final->turnStart=${turnRef.t0 - turnRef.finalAt}ms ` +
+              `turnStart->firstText=${firstTextMs ?? '-'}ms turnStart->end=${turnRef.tEnd - turnRef.t0}ms`)
+        }
+        if (kind === 'completed' && turnRef.lastText) void writeReply(turnRef)
         if (kind === 'completed' && turnRef.lastText) {
           writeWorkProgress({ state: 'done', stage: '已完成', detail: '' })
         } else if (kind === 'completed') {
@@ -680,6 +710,7 @@ export async function apply(ctx, rawConfig) {
 
   function localReply(text, durationMs) {
     try {
+      replySeq++
       const rec = {
         id: `local-${Date.now()}-${randomUUID().slice(0, 8)}`,
         sessionId: state.sessionId || null,
@@ -697,9 +728,127 @@ export async function apply(ctx, rawConfig) {
     } catch (e) { log('localReply failed: ' + e.message) }
   }
 
+  // —— Reply TTS via DSH textToSpeech (DeepSeek cloud, streaming PCM). Falls back to the old
+  // Edge-TTS path in VoiceWake when unavailable. A first complete sentence may be synthesized
+  // while the model is still streaming, removing most of the post-reply TTS wait.
+  function cleanSpokenText(raw) {
+    return String(raw ?? '').replace(/\r/g, ' ').replace(/\n/g, ' ').trim()
+      .replace(/\*\*|__|`/g, '')
+      .replace(/(^|\s)#{1,6}\s*/g, ' ')
+      .replace(/\s+/g, ' ').trim()
+  }
+
+  function wavBytes(pcm, sampleRate) {
+    const h = Buffer.alloc(44)
+    h.write('RIFF', 0, 'ascii')
+    h.writeUInt32LE(36 + pcm.length, 4)
+    h.write('WAVE', 8, 'ascii')
+    h.write('fmt ', 12, 'ascii')
+    h.writeUInt32LE(16, 16)
+    h.writeUInt16LE(1, 20)                    // PCM
+    h.writeUInt16LE(1, 22)                    // mono
+    h.writeUInt32LE(sampleRate, 24)
+    h.writeUInt32LE(sampleRate * 2, 28)
+    h.writeUInt16LE(2, 32)
+    h.writeUInt16LE(16, 34)
+    h.write('data', 36, 'ascii')
+    h.writeUInt32LE(pcm.length, 40)
+    return Buffer.concat([h, pcm])
+  }
+
+  async function synthesizeSpeechPcm(text) {
+    const tts = ctx.get('textToSpeech')
+    if (!tts) throw new Error('textToSpeech service not available')
+    const spec = tts.resolve({ text })
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), 20000)
+    const t0 = Date.now()
+    const chunks = []
+    let firstMs = 0
+    let bytes = 0
+    try {
+      for await (const b of tts.synthesize(spec, ac.signal)) {
+        if (!firstMs) firstMs = Date.now() - t0
+        const buf = Buffer.from(b)
+        chunks.push(buf)
+        bytes += buf.length
+      }
+    } finally { clearTimeout(timer) }
+    return {
+      pcm: Buffer.concat(chunks),
+      sampleRate: spec.provider?.info?.audio?.sampleRate || 24000,
+      firstMs,
+      totalMs: Date.now() - t0,
+      bytes,
+    }
+  }
+
+  function completeSentencePrefix(text) {
+    const parts = []
+    let start = 0
+    for (let i = 0; i < text.length; i++) {
+      if (!'。！？!?…'.includes(text[i])) continue
+      parts.push(text.slice(start, i + 1))
+      start = i + 1
+    }
+    return parts
+  }
+
+  async function synthesizeReplyAudio(turnRef, speechText) {
+    const t0 = Date.now()
+    const chunks = []
+    let consumed = 0
+    let prefetchedCount = 0
+    let sampleRate = 24000
+    const prefs = Array.isArray(turnRef.prefetches) ? turnRef.prefetches : []
+    for (const pre of prefs) {
+      if (!speechText.startsWith(pre.text, consumed)) break
+      try {
+        const audio = await pre.promise
+        if (!audio?.pcm?.length) break
+        chunks.push(audio.pcm)
+        consumed += pre.text.length
+        prefetchedCount++
+        sampleRate = audio.sampleRate || sampleRate
+      } catch (e) {
+        log('tts prefetch failed, synthesizing from this sentence: ' + (e?.message || e))
+        break
+      }
+    }
+    const rest = speechText.slice(consumed).trim()
+    if (rest) {
+      const one = await synthesizeSpeechPcm(rest)
+      chunks.push(one.pcm)
+      sampleRate = one.sampleRate || sampleRate
+    }
+    if (!chunks.length) throw new Error('TTS produced no audio')
+    return {
+      pcm: Buffer.concat(chunks),
+      sampleRate,
+      totalMs: Date.now() - t0,
+      prefetchedCount,
+      chars: speechText.length,
+    }
+  }
+
+  function maybePrefetchReply(turn) {
+    if (config.deepseekTts === false || turn.streamHasTool) return
+    const parts = completeSentencePrefix(cleanSpokenText(turn.streamText))
+    if (!turn.prefetches) turn.prefetches = []
+    for (let i = turn.prefetches.length; i < parts.length; i++) {
+      const sentence = parts[i].trim()
+      if (!sentence) continue
+      const promise = synthesizeSpeechPcm(sentence)
+      turn.prefetches.push({ text: parts[i], promise })
+      log(`tts prefetch: "${sentence.slice(0, 40)}" while model is streaming`)
+      promise.then((r) => log(`tts prefetch done: ${Math.round(r.totalMs)}ms first=${Math.round(r.firstMs)}ms`))
+        .catch((e) => log('tts prefetch error: ' + (e?.message || e)))
+    }
+  }
+
   // 把这一轮最后一个 assistant 文字回复写到 data\voice-bridge\reply.json，VoiceWake 轮询到后会
-  // 让胶囊再出来并朗读（TTS）。只写「completed」的轮次；只有工具调用没有文字的轮次不写。
-  function writeReply(turnRef) {
+  // 让胶囊再出来并朗读。先用 DeepSeek TTS 合成 PCM→WAV；合成失败则 VoiceWake 走原 Edge-TTS。
+  async function writeReply(turnRef) {
     try {
       const parsed = stripFollowUpMarker(turnRef.lastText)
       const text = parsed.text
@@ -708,20 +857,53 @@ export async function apply(ctx, rawConfig) {
         if (followUp) log(`reply had FOLLOW_UP marker but no visible text; ignored (turn ${turnRef.turn})`)
         return
       }
+      const seq = ++replySeq
+      const id = `turn-${turnRef.turn}-${Date.now()}`
+      let audioPath = ''
+      let ttsInfo = null
+      if (config.deepseekTts !== false) {
+        try {
+          const speechText = cleanSpokenText(text)
+          if (speechText) {
+            const ttsStart = Date.now()
+            const audio = await synthesizeReplyAudio(turnRef, speechText)
+            if (seq !== replySeq) { log(`reply turn ${turnRef.turn} superseded during TTS; dropped`); return }
+            const dir = path.join(stateDir, 'tts')
+            fs.mkdirSync(dir, { recursive: true })
+            const wavPath = path.join(dir, id + '.wav')
+            fs.writeFileSync(wavPath, wavBytes(audio.pcm, audio.sampleRate))
+            audioPath = wavPath
+            ttsInfo = {
+              provider: 'deepseek-tts', waitMs: Date.now() - ttsStart,
+              totalMs: Math.round(audio.totalMs), firstMs: Math.round(audio.firstMs),
+              prefetched: audio.prefetchedCount || 0, bytes: audio.pcm?.length || 0,
+            }
+            log(`reply tts: ${ttsInfo.provider} wait=${ttsInfo.waitMs}ms synth=${ttsInfo.totalMs}ms prefetched=${ttsInfo.prefetched} bytes=${ttsInfo.bytes}`)
+          }
+        } catch (e) {
+          log('deepseek TTS failed; VoiceWake will use Edge-TTS: ' + (e?.message || e))
+        }
+      }
+      if (seq !== replySeq) { log(`reply turn ${turnRef.turn} superseded; dropped`); return }
+      const now = Date.now()
       const rec = {
-        id: `turn-${turnRef.turn}-${Date.now()}`,
+        id,
         sessionId: state.sessionId,
         turn: turnRef.turn,
         text,
         followUp,
         at: new Date().toISOString(),
         effort: turnRef.effort || null,
-        durationMs: Date.now() - turnRef.t0,
+        durationMs: now - turnRef.t0,
+        modelMs: turnRef.tEnd ? turnRef.tEnd - turnRef.t0 : null,
+        endToEndMs: turnRef.finalAt ? now - turnRef.finalAt : null,
       }
+      if (audioPath) rec.audioPath = audioPath
+      if (ttsInfo) rec.tts = ttsInfo
       const target = path.join(stateDir, 'reply.json')
       fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
       fs.renameSync(target + '.tmp', target)
-      log(`reply -> ${JSON.stringify(text.slice(0, 120))} (turn ${turnRef.turn}, followUp=${followUp}, ${rec.durationMs}ms)`)
+      log(`reply -> ${JSON.stringify(text.slice(0, 120))} (turn ${turnRef.turn}, followUp=${followUp}, ${rec.durationMs}ms, e2e=${rec.endToEndMs}ms)`)
     } catch (e) { log('writeReply failed: ' + e.message) }
   }
 
@@ -729,6 +911,32 @@ export async function apply(ctx, rawConfig) {
     try {
       if (session && session.id === state.sessionId) onVoiceSessionEvent(event)
     } catch (e) { log('session/event handler error: ' + (e?.message || e)) }
+  })
+
+  // Process-local token stream: only used for first-token timing and early TTS prefetch.
+  // The durable assistant/message event still decides the final reply text.
+  ctx.on('agent/assistant-stream', (payload) => {
+    try {
+      if (!activeTurn || payload?.agent?.id !== state.sessionId) return
+      const f = payload.frame
+      if (!f) return
+      if (f.type === 'start') {
+        activeTurn.streamAttemptId = f.attemptId || ''
+        activeTurn.streamText = ''
+        activeTurn.streamHasTool = false
+        activeTurn.prefetches = []
+      } else if (f.type === 'chunk') {
+        const ch = f.chunk
+        if (!ch) return
+        if (ch.type === 'text-delta') {
+          if (!activeTurn.firstTextAt) activeTurn.firstTextAt = Date.now()
+          activeTurn.streamText += ch.text || ''
+          maybePrefetchReply(activeTurn)
+        } else if (ch.type === 'tool-call-delta' || (ch.type === 'block-start' && ch.blockType === 'tool-call')) {
+          activeTurn.streamHasTool = true
+        }
+      }
+    } catch (e) { log('assistant stream handler error: ' + (e?.message || e)) }
   })
 
   // —— 记忆写入硬闸 ——
@@ -938,6 +1146,13 @@ export async function apply(ctx, rawConfig) {
           }
           lastCommandText = text
           lastCommandFile = fileName
+          let cmdMtime = 0
+          try { cmdMtime = Math.round(fs.statSync(full).mtimeMs) } catch { /* ignore */ }
+          lastCommandTimestamps = {
+            tFinal: Number(rec?.tFinal) || cmdMtime,
+            speechEndAt: Number(rec?.speechEndAt) || 0,
+            utteranceDoneAt: Number(rec?.utteranceDoneAt) || 0,
+          }
           await promptOnce(sessionId, requestId, promptText)
           delivered = true
           log(`delivered ${fileName} -> ${sessionId}: "${text.slice(0, 80)}"`)

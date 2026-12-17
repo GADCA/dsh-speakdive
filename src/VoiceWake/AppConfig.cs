@@ -55,6 +55,8 @@ public sealed class AsrSettings
 public sealed class VadSettings
 {
     public int SilenceMs { get; set; } = 800;
+    /// <summary>When a streaming partial already ends in sentence punctuation, end sooner after this silence.</summary>
+    public int EarlySilenceMs { get; set; } = 350;
     public int MaxUtteranceMs { get; set; } = 20000;
     public int NoSpeechTimeoutMs { get; set; } = 5000;
     public int MinSpeechMs { get; set; } = 150;
