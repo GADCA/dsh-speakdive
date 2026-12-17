@@ -393,3 +393,11 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - **文字改深色**：主要标题 / 回复标题 `(26,34,58)`，副标题 `(70,85,120)`（alpha 随状态）；divider 为 alpha80 的 `(79,100,163)`；工作悬停小气泡改成近白 `(248,250,255)`、浅紫描边、深色两行文字。
 - **右侧控件**：波形改成更深的青→蓝→紫→品红（30,177,233 → 74,108,238 → 158,87,234 → 236,87,196）；星芒换成蓝紫描边+白心；菜单圆/三点的底、边、点均改成蓝紫深色半透明，避免白底上看不见。
 - **不变项**：`LogicalW/H 456×192`、`UiScale .85`、`CullDist 42`、20ms 以内渲染的 8ms Threading.Timer 驱动、滚动时间/动画阶段、`_replyRevealActive` 均未改。`v36-{listening,thinking,final,working,working-hover,reply-…}` 与 `data\_dump\*-white.png` 为浅色 preview 证据；docs/images 的六张 overlay 图已换成 `dump_view.py` 的纯白背景渲染（避开截图里偶发出现的「闪电说」Recording 悬浮条，与本项目无关）。
+
+### 11.7 v23：回复→续听淡入淡出、删除装饰星芒/三点菜单（2026-12-17 11:00 后）
+
+- 用户反馈：回复结束后变成「继续聆听」完全没有动画，太生硬；聆听胶囊右侧的四芒星和三点菜单只是装饰、要求删除。
+- **回复→续听过渡**：`ShowFollowUp()` 若来自 `Mode.Reply`：先把当前 `_vec`（回复文字/分隔线的矢量层）快照到 `_vecPrev`，`_listenFadeActive=true`、`_listenFade=0`；设 `Mode.Listening`（标题「继续聆听」、副标题「直接说 · 不用唤醒」），**不再重置 `_phase`**（否则背景会跳）。Tick 以 `ListenFadeSec=0.55s` 线性推进 `_listenFade`。
+- `RenderVectorLayer()` 正常画完新 listening 矢量层并 `g.Dispose()` 后，`ApplyListenFade()`：0–42% 旧回复层 `1−Smooth(t/.42)` 淡出（新层 alpha0）；42–100% 新聆听标题+波形 `Smooth((t−.42)/.58)` 淡入。用 `MultiplyVectorAlpha`（LockBits 把所有 BGRA 乘 alpha）缩放新层，再用 `ColorMatrix`（四个对角 = oldA）把 `_vecPrev` 叠回去。**不是两个标题重叠鬼影**；整个胶囊和光场一直可见，`_neon`/`_orbRing` 按原平滑自然从 reply 过渡到 listening。`EndListenFade()` 在结束后释放快照。simulate 实测 `v38-followup-fade-*`、sheet：旧回复淡出→新「继续聆听」+波形出现。
+- **删除右侧装饰**：`DrawRightWidgets()` 里的 sparkle（`DrawSparkle` 两枚四芒星 + 径向光斑）和 menu（圆形底色、描边、三个点）整段删除，`DrawSparkle()` 方法一并删。保留 waveform（随语音跳动，唯一有动态信息的右侧元素），中心从 `PillX+249` 移到 `PillX+263`，让 12 条波形在剩余右栏里左右对称居中（文字仍在 `PillX+206` 前结束）。
+- 验证：`dotnet build` 成功；`v37/v38-listening.png` 确认只剩波形、星芒和三点已消失；真实 `--simulate` 11:04:03→11:04:10（`assistant reply` → spoken → `overlay: follow-up listening`）触发过渡，截图看到旧回复→淡出→续听（后续「没听清…」是模拟未口述 5s 超时的正常 notice，不是 bug）。

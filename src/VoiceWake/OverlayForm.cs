@@ -190,6 +190,10 @@ public sealed class OverlayForm : Form
     private long _lastTickTicks;
     private double _replyScrollTime;
     private bool _replyRevealActive;
+    private Bitmap? _vecPrev;             // previous frame's vector layer for reply → listening crossfade
+    private float _listenFade;
+    private bool _listenFadeActive;
+    private const float ListenFadeSec = 0.55f;
 
     private Bitmap? _vec;        // GDI+ crisp layer (2x, premultiplied)
     public static string? DumpDir;   // when set (--dump), each shown state is saved as PNG here
@@ -330,6 +334,7 @@ public sealed class OverlayForm : Form
         if (disposing)
         {
             try { _animDriver?.Dispose(); } catch { }
+            _vecPrev?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -374,6 +379,7 @@ public sealed class OverlayForm : Form
 
     public void ShowListening(string wakeWord)
     {
+        EndListenFade();
         _mode = Mode.Listening;
         _title = "正在聆听";
         _subtitle = string.IsNullOrEmpty(wakeWord) ? "你好小yi" : wakeWord;
@@ -384,10 +390,39 @@ public sealed class OverlayForm : Form
     /// <summary>自动续听：同一套聆听窗（不响铃、不用唤醒词），提示用户直接接着说。</summary>
     public void ShowFollowUp()
     {
+        bool fromReply = _mode == Mode.Reply && Visible && _vec != null;
+        if (fromReply)
+        {
+            var vec = _vec!;
+            // Snapshot the last reply vector layer, then cross-fade its text / divider into the
+            // follow-up listening content while the light field itself glides from reply colours
+            // to listening colours via the existing smoothed _neon / _orbRing values.
+            if (_vecPrev == null || _vecPrev.Width != vec.Width || _vecPrev.Height != vec.Height)
+            {
+                _vecPrev?.Dispose();
+                _vecPrev = new Bitmap(vec.Width, vec.Height, PixelFormat.Format32bppPArgb);
+            }
+            using (var gg = Graphics.FromImage(_vecPrev))
+            {
+                gg.CompositingMode = CompositingMode.SourceCopy;
+                gg.DrawImageUnscaled(vec, 0, 0);
+            }
+            _listenFade = 0f;
+            _listenFadeActive = true;
+        }
+        else
+        {
+            _listenFadeActive = false;
+            _listenFade = 1f;
+            _vecPrev?.Dispose();
+            _vecPrev = null;
+        }
+
         _mode = Mode.Listening;
         _title = "继续聆听";
         _subtitle = "直接说 · 不用唤醒";
-        _phase = 0;
+        // Do NOT reset _phase here: the aurora field should keep moving while the content
+        // cross-fades; resetting it would make the background jump at the hand-off.
         ShowNow();
     }
 
@@ -476,10 +511,19 @@ public sealed class OverlayForm : Form
 
     private void ShowNow()
     {
+        if (_listenFadeActive && _mode != Mode.Listening) EndListenFade();
         ApplySize();
         if (!Visible) Show();
         _target = 1f;
         Render();
+    }
+
+    private void EndListenFade()
+    {
+        _listenFadeActive = false;
+        _listenFade = 1f;
+        _vecPrev?.Dispose();
+        _vecPrev = null;
     }
 
     private void Tick()
@@ -491,6 +535,11 @@ public sealed class OverlayForm : Form
         _lastTickTicks = tickTicks;
         float k = (float)Math.Clamp(dtMs / 33.3333, 0.0, 4.0);
         if (_mode == Mode.Reply && !_replyRevealActive) _replyScrollTime += dtMs / 1000.0;
+        if (_listenFadeActive)
+        {
+            _listenFade += (float)(dtMs / 1000.0) / ListenFadeSec;
+            if (_listenFade >= 1f) EndListenFade();
+        }
 
         bool flowing = _mode == Mode.Thinking || _mode == Mode.Final || _mode == Mode.Reply || _mode == Mode.Working;
         bool listening = _mode == Mode.Listening;
@@ -608,6 +657,10 @@ public sealed class OverlayForm : Form
         _w2 = w2;
         _h2 = h2;
         _vec?.Dispose();
+        _vecPrev?.Dispose();
+        _vecPrev = null;
+        _listenFadeActive = false;
+        _listenFade = 1f;
         _vec = new Bitmap(w2, h2, PixelFormat.Format32bppPArgb);
         _vecPx = new byte[w2 * h2 * 4];
         _fldPx = new byte[w2 * h2 * 4];
@@ -1373,6 +1426,53 @@ public sealed class OverlayForm : Form
         DrawDivider(g, s);
         DrawTexts(g, s);
         if (_mode == Mode.Listening || _mode == Mode.Thinking) DrawRightWidgets(g, s);
+        g.Dispose();                  // release GDI+ before the LockBits alpha scale
+        ApplyListenFade();
+    }
+
+    /// <summary>
+    /// Reply → follow-up listening hand-off: the snapshot of the reply layer dissolves out, then
+    /// the new listening title / waveform emerges. The capsule and field never disappear — the
+    /// field's own _neon/_orbRing smoothing does the glow change.
+    /// </summary>
+    private void ApplyListenFade()
+    {
+        if (!_listenFadeActive || _vec == null || _vecPrev == null) return;
+        // Two restrained phases instead of an overlapping ghost of both titles: reply text
+        // gently dissolves (first 42%), then the listening title + waveform emerge (rest).
+        float u = Math.Clamp(_listenFade, 0f, 1f);
+        float oldA, newA;
+        if (u < 0.42f) { oldA = 1f - Smooth(u / 0.42f); newA = 0f; }
+        else { oldA = 0f; newA = Smooth((u - 0.42f) / 0.58f); }
+        if (newA < 0.999f) MultiplyVectorAlpha(newA);
+        if (oldA > 0.001f)
+        {
+            using var gg = Graphics.FromImage(_vec);
+            gg.CompositingMode = CompositingMode.SourceOver;
+            using var ia = new ImageAttributes();
+            var cm = new ColorMatrix
+            {
+                Matrix00 = oldA, Matrix11 = oldA, Matrix22 = oldA, Matrix33 = oldA
+            };
+            ia.SetColorMatrix(cm);
+            gg.DrawImage(_vecPrev, new Rectangle(0, 0, _vec.Width, _vec.Height),
+                0, 0, _vec.Width, _vec.Height, GraphicsUnit.Pixel, ia);
+        }
+    }
+
+    private void MultiplyVectorAlpha(float a)
+    {
+        if (_vec == null || _vecPx == null) return;
+        var data = _vec.LockBits(new Rectangle(0, 0, _vec.Width, _vec.Height),
+            ImageLockMode.ReadWrite, PixelFormat.Format32bppPArgb);
+        try
+        {
+            int n = data.Stride * _vec.Height;
+            Marshal.Copy(data.Scan0, _vecPx, 0, n);
+            for (int i = 0; i < n; i++) _vecPx[i] = (byte)(_vecPx[i] * a + 0.5f);
+            Marshal.Copy(_vecPx, 0, data.Scan0, n);
+        }
+        finally { _vec.UnlockBits(data); }
     }
 
     private void DrawDivider(Graphics g, float s, float alpha = 1f)
@@ -1565,7 +1665,9 @@ public sealed class OverlayForm : Form
         const int bars = 12;
         float bw = 2.9f * s, gap = 2.9f * s;
         float total = bars * bw + (bars - 1) * gap;
-        float x0 = (PillX + 249f) * s - total / 2f;
+        // Centred in the remaining right-hand area. The old sparkle + three-dot ornaments were
+        // decorative only (no click handlers); removed.
+        float x0 = (PillX + 263f) * s - total / 2f;
 
         float[] env = { 0.10f, 0.34f, 0.62f, 0.90f, 1.00f, 0.86f, 0.94f, 0.62f, 0.40f, 0.24f, 0.12f, 0.06f };
 
@@ -1590,38 +1692,6 @@ public sealed class OverlayForm : Form
                 g.FillPath(b, rp);
         }
 
-        // ---------------- sparkle ----------------
-        float spx = (PillX + 275f) * s;
-        using (var gp = new GraphicsPath())
-        {
-            float hr = 11.5f * s;
-            gp.AddEllipse(spx - hr, cy - hr, hr * 2, hr * 2);
-            using var pb = new PathGradientBrush(gp)
-            {
-                CenterColor = Color.FromArgb(95, 128, 144, 255),
-                SurroundColors = new[] { Color.FromArgb(0, 128, 144, 255) }
-            };
-            g.FillPath(pb, gp);
-        }
-        DrawSparkle(g, spx, cy, 9.5f * s, Color.FromArgb(190, 85, 100, 235));
-        DrawSparkle(g, spx, cy, 7.0f * s, Color.FromArgb(255, 251, 253, 255));
-
-        // ---------------- menu button ----------------
-        float bx2 = (PillX + 308f) * s;
-        float br = 9.8f * s;
-        using (var bg = new LinearGradientBrush(
-            new RectangleF(bx2 - br, cy - br, br * 2, br * 2),
-            Color.FromArgb(70, 88, 113, 221), Color.FromArgb(38, 103, 128, 228), 90f))
-        {
-            g.FillEllipse(bg, bx2 - br, cy - br, br * 2, br * 2);
-        }
-        using (var bp = new Pen(Color.FromArgb(130, 89, 109, 195), 1f * s))
-            g.DrawEllipse(bp, bx2 - br, cy - br, br * 2, br * 2);
-        using (var db = new SolidBrush(Color.FromArgb(250, 42, 54, 98)))
-        {
-            for (int i = -1; i <= 1; i++)
-                g.FillEllipse(db, bx2 + i * 4.6f * s - 1.35f * s, cy - 1.35f * s, 2.7f * s, 2.7f * s);
-        }
     }
 
     private static Color Mix(Color a, Color b, float t)
@@ -1645,19 +1715,6 @@ public sealed class OverlayForm : Form
         p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
         p.CloseFigure();
         return p;
-    }
-
-    private static void DrawSparkle(Graphics g, float cx, float cy, float r, Color c)
-    {
-        var pts = new PointF[8];
-        for (int i = 0; i < 8; i++)
-        {
-            double a = Math.PI / 4 * i - Math.PI / 2;
-            float rr = (i % 2 == 0) ? r : r * 0.30f;
-            pts[i] = new PointF(cx + (float)Math.Cos(a) * rr, cy + (float)Math.Sin(a) * rr);
-        }
-        using var b = new SolidBrush(c);
-        g.FillPolygon(b, pts);
     }
 
     // ------------------------------------------------------------------ composite + present
