@@ -17,6 +17,7 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _pauseItem;
     private readonly ToolStripMenuItem _coexistItem;
     private readonly ToolStripMenuItem _autostartItem;
+    private readonly ToolStripMenuItem _fastEyeItem;
     private readonly ToolStripMenuItem _statusItem;
     private readonly System.Windows.Forms.Timer _resetStatus = new() { Interval = 1500 };
     private readonly System.Windows.Forms.Timer _bridgePoll = new() { Interval = 100 };
@@ -40,6 +41,11 @@ internal sealed class TrayContext : ApplicationContext
     private string _workProgressSig = "";
     private bool _followUpPending;
     private int _listenMuteEpoch;
+    private bool _fastEyeModeArmed;
+    private bool _fastEyeActive;
+    private System.Diagnostics.Process? _fastEyeCapture;
+    private string _fastEyeLivePath = "";
+    private string _fastEyeMetaPath = "";
 
     public TrayContext()
     {
@@ -65,6 +71,9 @@ internal sealed class TrayContext : ApplicationContext
             UpdateStatusText();
         };
         _coexistItem.ToolTipText = "默认开启：WASAPI 共享模式，不抢麦、不暂停；闪电说/录屏/会议占用麦克风时 KWS 照常只听唤醒词。取消勾选 = 旧版让路（不推荐）。";
+        _fastEyeItem = new ToolStripMenuItem("Fast eye 模式（持续看屏 · 连续指令）") { CheckOnClick = true };
+        _fastEyeItem.ToolTipText = "勾选后，第一次唤醒起持续以10Hz看主屏幕，回复后保持续听（不说唤醒词），直到说「好的，停止吧」自动取消。";
+        _fastEyeItem.Click += (_, _) => OnFastEyeMenuClick();
         _autostartItem = new ToolStripMenuItem("开机自启") { CheckOnClick = true };
         _autostartItem.Checked = Autostart.IsEnabled();
         _autostartItem.Click += (_, _) => SetAutostart(_autostartItem.Checked);
@@ -86,6 +95,7 @@ internal sealed class TrayContext : ApplicationContext
         _menu.Items.Add(_statusItem);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(_pauseItem);
+        _menu.Items.Add(_fastEyeItem);
         _menu.Items.Add(_coexistItem);
         _menu.Items.Add(testItem);
         _menu.Items.Add(_autostartItem);
@@ -135,6 +145,7 @@ internal sealed class TrayContext : ApplicationContext
         _engine.PartialText += text => Ui(() => { if (_state == EngineState.Woken) _overlay.ShowPartial(text); });
         _engine.FinalText += text => Ui(() => OnFinalText(text));
         _engine.Notice += text => Ui(() => { _overlay.ShowNotice(text); _resetStatus.Stop(); _resetStatus.Start(); });
+        _engine.FastEyeStopped += () => Ui(() => StopFastEyeMode("stop phrase"));
         _engine.Start();
 
         if (Program.Preview)
@@ -195,6 +206,7 @@ internal sealed class TrayContext : ApplicationContext
     {
         if (Program.Preview) return;
         _state = st;
+        if (st == EngineState.Woken) EnsureFastEyeActiveFromWake();
         bool delayListeningMute = false;
         switch (st)
         {
@@ -609,7 +621,8 @@ internal sealed class TrayContext : ApplicationContext
         UpdateStatusText();
         bool followUp = _replyFollowUp;
         _replyFollowUp = false;
-        bool shouldFollowUp = _settings.FollowUpAlways || followUp;
+        // Fast eye mode keeps the mic armed after every reply until the stop phrase (or menu off).
+        bool shouldFollowUp = _settings.FollowUpAlways || followUp || _fastEyeActive;
         _followUpPending = shouldFollowUp;
         Task.Delay(spoke ? 700 : 3500).ContinueWith(_ => Ui(() =>
         {
@@ -618,6 +631,7 @@ internal sealed class TrayContext : ApplicationContext
             _followUpPending = false;
             if (shouldFollowUp && _engine.BeginFollowUp(_settings.FollowUpWaitMs))
             {
+                if (_fastEyeActive) Log.Info("fast-eye: persistent follow-up -> listening (no timeout)");
                 Log.Info(shouldFollowUp && _settings.FollowUpAlways
                     ? "auto follow-up -> listening (no wake word)"
                     : "follow-up requested by model -> auto listening");
@@ -644,11 +658,20 @@ internal sealed class TrayContext : ApplicationContext
         string s;
         switch (_state)
         {
-            case EngineState.Listening: s = $"● 监听中 — 说「{_settings.WakeWord}」" + (_settings.YieldToOtherMicApps ? "" : "（共享麦克风）"); break;
+            case EngineState.Listening:
+                s = _fastEyeModeArmed
+                    ? $"● Fast eye 待唤醒 — 说「{_settings.WakeWord}」开始连续看屏"
+                    : $"● 监听中 — 说「{_settings.WakeWord}」" + (_settings.YieldToOtherMicApps ? "" : "（共享麦克风）");
+                break;
             case EngineState.Woken:
-                s = _engine.FollowUpActive
-                    ? $"续听中 — 直接说，不用唤醒（{Math.Max(1, _settings.FollowUpWaitMs) / 1000.0:0.#} 秒）"
-                    : "正在聆听…";
+                if (_fastEyeActive)
+                    s = _engine.FollowUpActive
+                        ? "Fast eye 续听中 — 直接说，说「好的，停止吧」结束"
+                        : "Fast eye 正在聆听…";
+                else
+                    s = _engine.FollowUpActive
+                        ? $"续听中 — 直接说，不用唤醒（{Math.Max(1, _settings.FollowUpWaitMs) / 1000.0:0.#} 秒）"
+                        : "正在聆听…";
                 break;
             case EngineState.Recognizing: s = "正在识别…"; break;
             case EngineState.Showing:
@@ -687,7 +710,105 @@ internal sealed class TrayContext : ApplicationContext
     private void TogglePause()
     {
         _engine.SetUserPaused(!_engine.UserPaused);
+        if (_engine.UserPaused) StopFastEyeMode("paused");
         _pauseItem.Text = _engine.UserPaused ? "继续监听" : "暂停监听";
+    }
+
+    // ---- Fast eye mode: armed in tray, starts on first wake, stays until stop phrase ----
+    private void OnFastEyeMenuClick()
+    {
+        if (_fastEyeItem.Checked)
+        {
+            _fastEyeModeArmed = true;
+            Log.Info("fast-eye mode: ARMED — next wake starts continuous 10Hz screen + continuous voice");
+            _overlay.ShowNotice("Fast eye 模式已开：唤醒后持续看屏；说「好的，停止吧」结束。");
+            UpdateStatusText();
+        }
+        else
+        {
+            StopFastEyeMode("menu unchecked");
+        }
+    }
+
+    private void EnsureFastEyeActiveFromWake()
+    {
+        if (!_fastEyeModeArmed || _fastEyeActive) return;
+        _fastEyeActive = true;
+        _engine.SetFastEyeMode(true);
+        StartFastEyeWatcher();
+        Log.Info("fast-eye mode: ACTIVE after wake — 10Hz primary-screen watcher + continuous voice until stop phrase");
+    }
+
+    private void StartFastEyeWatcher()
+    {
+        StopFastEyeWatcher();
+        string exe = Path.Combine(AppPaths.Root, "dist", "FastEyeCapture", "FastEyeCapture.exe");
+        if (!File.Exists(exe))
+            exe = Path.Combine(AppPaths.Root, "src", "FastEyeCapture", "bin", "Release", "net8.0-windows", "FastEyeCapture.exe");
+        if (!File.Exists(exe))
+        {
+            Log.Warn("fast-eye: FastEyeCapture.exe missing; bridge will use one-shot capture fallback");
+            return;
+        }
+        try
+        {
+            var dir = Path.Combine(AppPaths.DataDir, "voice-bridge", "fast-eye");
+            Directory.CreateDirectory(dir);
+            _fastEyeLivePath = Path.Combine(dir, "live.jpg");
+            _fastEyeMetaPath = _fastEyeLivePath + ".meta";
+            try { File.Delete(_fastEyeLivePath); File.Delete(_fastEyeMetaPath); } catch { }
+            var psi = new System.Diagnostics.ProcessStartInfo(exe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
+            };
+            psi.ArgumentList.Add("--out"); psi.ArgumentList.Add(_fastEyeLivePath);
+            psi.ArgumentList.Add("--interval"); psi.ArgumentList.Add("100");
+            psi.ArgumentList.Add("--duration"); psi.ArgumentList.Add("3600000");
+            psi.ArgumentList.Add("--width"); psi.ArgumentList.Add("1280");
+            psi.ArgumentList.Add("--height"); psi.ArgumentList.Add("720");
+            _fastEyeCapture = System.Diagnostics.Process.Start(psi);
+            Log.Info("fast-eye: 10Hz watcher started pid=" + (_fastEyeCapture?.Id.ToString() ?? "?") + " out=" + _fastEyeLivePath);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("fast-eye watcher start failed: " + ex.Message);
+        }
+    }
+
+    private void StopFastEyeWatcher()
+    {
+        var p = _fastEyeCapture;
+        _fastEyeCapture = null;
+        if (p != null)
+        {
+            try
+            {
+                if (!p.HasExited) { p.Kill(true); p.WaitForExit(1200); Log.Info("fast-eye: watcher stopped pid=" + p.Id); }
+            }
+            catch { }
+            try { p.Dispose(); } catch { }
+        }
+        var live = _fastEyeLivePath;
+        var meta = _fastEyeMetaPath;
+        _fastEyeLivePath = "";
+        _fastEyeMetaPath = "";
+        if (!string.IsNullOrEmpty(live)) { try { File.Delete(live); } catch { } }
+        if (!string.IsNullOrEmpty(meta)) { try { File.Delete(meta); } catch { } }
+    }
+
+    private void StopFastEyeMode(string reason)
+    {
+        bool was = _fastEyeActive || _fastEyeModeArmed;
+        if (!was) return;
+        _fastEyeModeArmed = false;
+        _fastEyeActive = false;
+        try { _engine.SetFastEyeMode(false); } catch { }
+        StopFastEyeWatcher();
+        try { if (_fastEyeItem.Checked) _fastEyeItem.Checked = false; } catch { }
+        Log.Info("fast-eye mode: OFF (" + reason + ")");
+        UpdateStatusText();
     }
 
     private void SetAutostart(bool on)
@@ -705,6 +826,7 @@ internal sealed class TrayContext : ApplicationContext
     private void ExitApp()
     {
         Log.Info("exit requested");
+        try { StopFastEyeMode("exit"); } catch { }
         try { SpeakerMute.RestoreAfterListening(); } catch { }
         try { _tray.Visible = false; _tray.Dispose(); } catch { }
         try { _engine.Dispose(); } catch { }

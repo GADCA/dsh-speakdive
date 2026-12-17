@@ -1,6 +1,8 @@
 # Fast-eye 10Hz 只读旁路原型（2026-12-17 20:13）
 
 > **2026-12-17 20:20 已启用语音快车道**：见文末“20:20 启用”一节；正文前大半是之前只读 shadow 的完整记录。启用前已打 git tag `pre-fast-eye-live-20261217`（commit `2131446`）可整版本回退。
+>
+> **2026-12-17 20:36 又增加了托盘 Fast eye 模式**（持续看屏 + 无超时连续指令 + 停止语退出）；见 [FAST_EYE_MODE.md](FAST_EYE_MODE.md)。回滚 tag `pre-fast-eye-mode-20261217`（`97e6609`）。
 
 按 [SKYDIVE_10HZ_BENCHMARK.md](SKYDIVE_10HZ_BENCHMARK.md) 的下一步建议做的**最小 shadow 原型**：10Hz 抓屏、只保留最新帧、模型只看当前一帧并提议一个动作。**这一步只读，不点击、不输入、不移动鼠标**；没有接入语音会话（不产生 session 消息，不影响 DSH 主循环）。
 

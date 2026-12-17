@@ -790,8 +790,9 @@ export async function apply(ctx, rawConfig) {
     fastEyeRunning = true
     const dir = path.join(stateDir, 'fast-eye')
     fs.mkdirSync(dir, { recursive: true })
-    const latestPath = path.join(dir, `voice-${Date.now()}.jpg`)
-    const metaPath = latestPath + '.meta'
+    let latestPath = path.join(dir, `voice-${Date.now()}.jpg`)
+    let metaPath = latestPath + '.meta'
+    let usingLiveFrame = false
     let child = null
     try {
       const captureExe = [
@@ -799,23 +800,44 @@ export async function apply(ctx, rawConfig) {
         path.join(REPO_ROOT, 'src', 'FastEyeCapture', 'bin', 'Release', 'net8.0-windows', 'FastEyeCapture.exe'),
       ].find((p) => fs.existsSync(p))
       if (!captureExe) throw new Error('FastEyeCapture.exe missing')
-      child = spawn(captureExe, ['--out', latestPath, '--interval', '100', '--duration', '5000',
-        '--width', '1280', '--height', '720'], { windowsHide: true })
-      child.on('error', () => { /* wait loop below will fail and fall back */ })
-      let ready = false
-      for (let i = 0; i < 50; i++) {
-        if (fs.existsSync(latestPath) && fs.existsSync(metaPath)) { ready = true; break }
-        await waitMs(50)
+      // Fast eye mode keeps a 10Hz watcher writing live.jpg while armed/active.
+      // Reuse its newest frame (zero capture start-up); otherwise take one frame ourselves.
+      const livePath = path.join(dir, 'live.jpg')
+      const liveMetaPath = livePath + '.meta'
+      try {
+        const fsLive = fs.statSync(livePath)
+        const fsMeta = fs.statSync(liveMetaPath)
+        if (Date.now() - fsLive.mtimeMs < 1500 && Date.now() - fsMeta.mtimeMs < 3600000) {
+          latestPath = livePath
+          metaPath = liveMetaPath
+          usingLiveFrame = true
+        }
+      } catch { /* no watcher (normal fast click): take one frame below */ }
+      if (!usingLiveFrame) {
+        child = spawn(captureExe, ['--out', latestPath, '--interval', '100', '--duration', '5000',
+          '--width', '1280', '--height', '720'], { windowsHide: true })
+        child.on('error', () => { /* wait loop below will fail and fall back */ })
+        let ready = false
+        for (let i = 0; i < 50; i++) {
+          if (fs.existsSync(latestPath) && fs.existsSync(metaPath)) { ready = true; break }
+          await waitMs(50)
+        }
+        if (!ready) throw new Error('no frame from FastEyeCapture')
       }
-      if (!ready) throw new Error('no frame from FastEyeCapture')
       let meta
       let bytes
-      try {
-        meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
-        bytes = fs.readFileSync(latestPath)
-      } catch (e) { throw new Error('frame read failed: ' + e.message) }
-      try { if (!child.killed) child.kill() } catch { /* ignore */ }
-      child = null
+      let readErr = null
+      for (let i = 0; i < 4 && !bytes; i++) {
+        try {
+          meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+          bytes = fs.readFileSync(latestPath)
+        } catch (e) { readErr = e; await waitMs(25) }
+      }
+      if (!bytes) throw new Error('frame read failed: ' + (readErr?.message || 'unknown'))
+      if (!usingLiveFrame) {
+        try { if (child && !child.killed) child.kill() } catch { /* ignore */ }
+        child = null
+      }
 
       const attachments = ctx.get('attachments')
       const llm = ctx.get('llm')
@@ -855,7 +877,7 @@ export async function apply(ctx, rawConfig) {
       const validClick = action?.action === 'click' && Number.isFinite(Number(action.x)) && Number.isFinite(Number(action.y)) &&
         Number(action.x) >= 0 && Number(action.x) < Number(meta.frameWidth) && Number(action.y) >= 0 && Number(action.y) < Number(meta.frameHeight) &&
         a && b && (a.includes(b) || b.includes(a) || common >= Math.min(2, b.length))
-      log(`fast-eye voice: target=${JSON.stringify(target)} first=${first}ms total=${Date.now() - t0}ms text=${JSON.stringify(textOut.trim().slice(0, 220))}`)
+      log(`fast-eye voice: target=${JSON.stringify(target)} first=${first}ms total=${Date.now() - t0}ms ${usingLiveFrame ? 'frame=live' : 'frame=oneshot'} usage=${JSON.stringify(usage)} text=${JSON.stringify(textOut.trim().slice(0, 220))}`)
       if (!validClick) { log('fast-eye voice: no confident location, fallback to DSH'); return false }
       const sx = Math.round(Number(action.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
       const sy = Math.round(Number(action.y) * Number(meta.screenHeight) / Number(meta.frameHeight))
@@ -877,8 +899,10 @@ export async function apply(ctx, rawConfig) {
       return false
     } finally {
       try { if (child && !child.killed) child.kill() } catch { /* ignore */ }
-      try { if (fs.existsSync(latestPath)) fs.unlinkSync(latestPath) } catch { /* ignore */ }
-      try { if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath) } catch { /* ignore */ }
+      if (!usingLiveFrame) {
+        try { if (fs.existsSync(latestPath)) fs.unlinkSync(latestPath) } catch { /* ignore */ }
+        try { if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath) } catch { /* ignore */ }
+      }
       fastEyeRunning = false
     }
   }

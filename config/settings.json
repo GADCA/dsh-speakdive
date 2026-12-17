@@ -23,7 +23,11 @@
     "earlySilenceMs": 700,
     "maxUtteranceMs": 20000,
     "noSpeechTimeoutMs": 5000,
-    "minSpeechMs": 150
+    "minSpeechMs": 150,
+    "fastEyeSilenceMs": 1800,
+    "fastEyeEarlySilenceMs": 1300,
+    "fastEyeMaxUtteranceMs": 45000,
+    "fastEyeNoSpeechTimeoutMs": 15000
   },
   "yieldToOtherMicApps": false,
   "yieldOnlyProcesses": [],

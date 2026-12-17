@@ -32,6 +32,8 @@ public sealed class VoiceEngine : IDisposable
     public event Action<string>? PartialText;
     public event Action<string>? FinalText;
     public event Action<string>? Notice;
+    /// <summary>Fast eye mode ended by a stop phrase (TrayContext must stop the watcher/menu).</summary>
+    public event Action? FastEyeStopped;
 
     private readonly AppSettings _s;
     private readonly string _root;
@@ -60,6 +62,7 @@ public sealed class VoiceEngine : IDisposable
     private volatile bool _ttsSpeaking;
     private bool _assistantWorking;
     private bool _followUp;
+    private bool _fastEyeMode;
     private int _followUpWaitMs;
     private int _followUpCount;
     private bool _speechSeen;
@@ -84,6 +87,12 @@ public sealed class VoiceEngine : IDisposable
     public EngineState State { get { lock (_gate) return _state; } }
     public bool UserPaused => _userPaused;
     public bool FollowUpActive { get { lock (_gate) return _followUp; } }
+    public bool FastEyeMode { get { lock (_gate) return _fastEyeMode; } }
+    public void SetFastEyeMode(bool on)
+    {
+        lock (_gate) _fastEyeMode = on;
+        Log.Info("voice engine: fast-eye mode -> " + (on ? "ON (longer VAD, persistent follow-up)" : "OFF"));
+    }
 
     public VoiceEngine(AppSettings settings)
     {
@@ -366,6 +375,7 @@ public sealed class VoiceEngine : IDisposable
                 bool speech;
                 double dur, silence;
                 bool followUp;
+                bool fastEye;
                 int followUpWait;
                 string lastPartialText;
                 bool partialFresh;
@@ -379,14 +389,17 @@ public sealed class VoiceEngine : IDisposable
                     dur = (now - _wakeAt).TotalMilliseconds;
                     silence = (now - _lastSpeechAt).TotalMilliseconds;
                     followUp = _followUp;
+                    fastEye = _fastEyeMode;
                     followUpWait = _followUpWaitMs > 0 ? _followUpWaitMs : 5000;
                     lastPartialText = _lastPartialText;
                     partialFresh = _lastPartialTextAt >= _lastSpeechAt && _lastPartialTextAt != DateTime.MinValue;
                     lastSpeechAt = _lastSpeechAt;
                 }
-                int endpointSilence = _s.Vad.SilenceMs;
-                if (_s.Vad.EarlySilenceMs > 0 && partialFresh && LooksLikeCompleteSentence(lastPartialText))
-                    endpointSilence = Math.Min(endpointSilence, _s.Vad.EarlySilenceMs);
+                int normalSilence = fastEye ? _s.Vad.FastEyeSilenceMs : _s.Vad.SilenceMs;
+                int earlySilence = fastEye ? _s.Vad.FastEyeEarlySilenceMs : _s.Vad.EarlySilenceMs;
+                int endpointSilence = normalSilence;
+                if (earlySilence > 0 && partialFresh && LooksLikeCompleteSentence(lastPartialText))
+                    endpointSilence = Math.Min(endpointSilence, earlySilence);
 
                 double thr = Math.Max(0.008, noise * 3.0);
                 if (rms > thr && rms > 0.006)
@@ -404,7 +417,7 @@ public sealed class VoiceEngine : IDisposable
                 // The normal cadence is 1s. When voice just stopped, ask for one fresh partial
                 // immediately: if it ends a sentence, the early endpoint below uses EarlySilenceMs.
                 bool partialDue = (now - _lastPartial).TotalMilliseconds > 1000;
-                bool silenceProbe = silence > 130 && silence < _s.Vad.SilenceMs && _lastPartialRequestedAt < lastSpeechAt;
+                bool silenceProbe = silence > 130 && silence < normalSilence && _lastPartialRequestedAt < lastSpeechAt;
                 if (speech && (partialDue || silenceProbe) && _asrReady && _utt.Count > sr20ms)
                 {
                     _lastPartial = now;
@@ -434,7 +447,8 @@ public sealed class VoiceEngine : IDisposable
                     FinishUtterance();
                     return;
                 }
-                if (!speech && dur > (followUp ? followUpWait : _s.Vad.NoSpeechTimeoutMs))
+                int noSpeechTimeout = fastEye ? _s.Vad.FastEyeNoSpeechTimeoutMs : _s.Vad.NoSpeechTimeoutMs;
+                if (!speech && dur > noSpeechTimeout && !(followUp && fastEye))
                 {
                     if (followUp)
                     {
@@ -456,7 +470,7 @@ public sealed class VoiceEngine : IDisposable
                     }
                     return;
                 }
-                if (dur > _s.Vad.MaxUtteranceMs)
+                if (dur > (fastEye ? _s.Vad.FastEyeMaxUtteranceMs : _s.Vad.MaxUtteranceMs))
                 {
                     Log.Info("max utterance reached - finish");
                     FinishUtterance();
@@ -623,12 +637,48 @@ public sealed class VoiceEngine : IDisposable
 
             if (string.IsNullOrWhiteSpace(clean))
             {
+                bool fastEyeKeep;
+                lock (_gate) fastEyeKeep = _fastEyeMode;
+                if (fastEyeKeep)
+                {
+                    // Noise / a stray echo must not end the continuous Fast eye session.
+                    Log.Info("FAST-EYE empty ASR -> keep listening");
+                    lock (_gate)
+                    {
+                        _followUp = true;
+                        _followUpWaitMs = _s.FollowUpWaitMs > 0 ? _s.FollowUpWaitMs : 5000;
+                        _state = EngineState.Woken;
+                        _wakeAt = DateTime.UtcNow;
+                        _lastSpeechAt = DateTime.UtcNow;
+                        _speechSeen = false;
+                        _lastRms = 0;
+                        _utt.Clear();
+                        _ring.Clear();
+                        _lastPartialText = "";
+                        _lastPartialTextAt = DateTime.MinValue;
+                        _lastPartialRequestedAt = DateTime.MinValue;
+                    }
+                    _lastPartial = DateTime.MinValue;
+                    ResetKws();
+                    RaiseState(EngineState.Woken, "我在听…");
+                    return;
+                }
                 CancelUtterance(wasFollowUp ? "没听清，先结束续听。" : "没听清，再说一次吧");
                 return;
             }
 
-            if (wasFollowUp && FollowUp.LooksLikeStopWord(clean, _s.FollowUpStopWords))
+            bool fastEyeAtStop;
+            lock (_gate) fastEyeAtStop = _fastEyeMode;
+            if ((wasFollowUp || fastEyeAtStop) && FollowUp.LooksLikeStopWord(clean, _s.FollowUpStopWords))
             {
+                if (fastEyeAtStop)
+                {
+                    lock (_gate) _fastEyeMode = false;
+                    Log.Info($"FAST-EYE stop phrase: \"{clean}\" -> end watching/listening");
+                    CancelUtterance("好，Fast eye 模式停止了。");
+                    FastEyeStopped?.Invoke();
+                    return;
+                }
                 Log.Info($"FOLLOW-UP stop word: \"{clean}\" -> end without delivering");
                 CancelUtterance("好，那先不继续了。");
                 return;

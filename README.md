@@ -60,6 +60,7 @@
 - **麦克风完全共享**：与「闪电说」、录屏、会议等任何应用共用麦克风（WASAPI 共享模式）——不抢麦、不打断对方，也不因别家占麦而暂停 KWS。始终只监听唤醒词「你好小yi」，听到后再正常运行；空闲 5 分钟自动卸载 ASR（约 400MB → 130MB）。
 - **监听时静音其他声音**：唤醒后等待/识别你这句话期间（Woken / Recognizing，含自动续听窗），自动把 Windows 所有活动**播放端点**静音（音乐/视频/通知都停），转去处理或播报前恢复原静音状态；原本就静音的端点保持静音。唤醒提示音播完约 900ms 后才静音，不吞提示音。配置 `muteOtherSpeakersWhileListening`（默认 `true`）。日志写 `speaker mute: ...`。
 - **FastEye 语音点击快车道（2026-12-17 晚启用）**：说「点击阅读 / 点一下某某按钮…」时，bridge 在 DSH 之前用最新一屏 + `deepseek-flash` 直接定位坐标并本地点击，不跑 DSH agent/tool 循环，回复「好，点好了。」。实测「点击阅读」：从 `tFinal` 到点击 **911ms**，到播完 4.04s（含 TTS）；同一类点击若走 DSH 需要十几秒/多步。`fastEyeVoice:false` 可关；解析不匹配、模型 `wait` 或没把握时自动回退 DSH。
+- **Fast eye 模式（2026-12-17 20:36）**：托盘右键菜单勾选「Fast eye 模式（持续看屏 · 连续指令）」→ 第一次唤醒开始，到说「好的，停止吧」为止：后台 10Hz 只读看主屏 `live.jpg`，FastEye 点击直接复用最新帧；回复后自动续听不超时；VAD 静音判定从1100/700ms 放宽到1800/1300ms。没说话时只是本地抓屏，不调用模型、不按秒花钱；只有每次明确「点击X」才发一帧给 `deepseek-flash`（约0.09–0.18分/次）。详见 [docs/FAST_EYE_MODE.md](docs/FAST_EYE_MODE.md)。
 - **可配置**：唤醒词与阈值、TTS 音色与语速、思考档位与升档阈值、授权策略均可通过配置调整。
 
 ## 界面预览
@@ -301,6 +302,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 - [docs/TESTING.md](docs/TESTING.md) — 实机验证数据
 - [docs/SKYDIVE_10HZ_BENCHMARK.md](docs/SKYDIVE_10HZ_BENCHMARK.md) — 10Hz 视觉循环最小基准：deepseek-flash 单帧→动作约 0.55–0.75s（2026-12-17）
 - [docs/FAST_EYE_PROTOTYPE.md](docs/FAST_EYE_PROTOTYPE.md) — Fast-eye 10Hz 只读 shadow 原型：4步真实屏幕实测均值618ms、只建议不点击
+- [docs/FAST_EYE_MODE.md](docs/FAST_EYE_MODE.md) — Fast eye 模式（托盘开关）：持续10Hz看主屏、无超时连续续听、说「好的，停止吧」结束、费用模型
 - [docs/FOLLOWUP_TEST.md](docs/FOLLOWUP_TEST.md) — 自动续听（`[[FOLLOW_UP]]`）的测试方案与实测记录
 - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 成本 / 速度实测，OpenAI Skydive 对比与社区项目调研
 - [docs/SPEED_TEARDOWN.md](docs/SPEED_TEARDOWN.md) — Opensky 速度链路拆解 → 我们已落地的提速改造与前后实测（2026-12-16 晚）

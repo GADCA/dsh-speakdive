@@ -60,6 +60,11 @@ public sealed class VadSettings
     public int MaxUtteranceMs { get; set; } = 20000;
     public int NoSpeechTimeoutMs { get; set; } = 5000;
     public int MinSpeechMs { get; set; } = 150;
+    // Fast eye mode: allow natural pauses during a continuous command session.
+    public int FastEyeSilenceMs { get; set; } = 1800;
+    public int FastEyeEarlySilenceMs { get; set; } = 1300;
+    public int FastEyeMaxUtteranceMs { get; set; } = 45000;
+    public int FastEyeNoSpeechTimeoutMs { get; set; } = 15000;
 }
 
 public sealed class AppSettings
