@@ -362,3 +362,14 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - 10:06:42–10:07:31 的一次 23 步记事本模拟：progress 一路更新到 `step=23`（`cua_run_code · 定位已打开的记事本窗口`、`pwsh · Start-Process notepad.exe; …` 等）并且 `assistant working` 一直保持；实际把鼠标移到已收束的球上后，展开显示 `第 1 步 · 正在执行命令… / pwsh · Start-Process notepad.exe; …`（`data\v23-live-hover.png`；球在中央时为 `v23-live-ball.png`）。TTS 后 `FOLLOW-UP #1` 5 秒超时正常关闭。
 - **顺手修的噪声 bug**：10:05:37 的测试里，自动续听窗把环境噪声识别成 `ASR raw="。" => command="。"`，曾错误投给模型。已在 `VoiceEngine.FinishUtterance` 里加「必须含至少一个字母/数字（`\p{L}\p{N}`）」过滤，纯标点/噪声不会成为指令。
 - 边界同前：真人口述 KWS/ASR 链路的连续对话仍待实测。
+
+### 11.4 v20：极光球重绘、缩小、悬停气泡、回复态修正、60fps+（2026-12-17 10:12 后）
+
+- **所有胶囊状态的左侧都换成极光思考球**：`RenderField()` 的旧麦克风玻璃球整块由 `AddAuroraBall()` 代替；`DrawMic()` 不再调用。回复态 `ShowReply` 的 `_subtitle` 清空并在 `DrawTexts` 里垂直居中，不再显示「语音助手」。
+- **整体缩小 15%**：`UiScale=0.85`，窗口 @150% 从 624×213 变成 530×181；球（OrbR/working BallR）与胶囊同步缩小。
+- **新球内部去掉极坐标原点**：`AddAuroraBall` 的流动带全部改用 Cartesian 域扭曲的正弦场 `wx/wy→q1/q2`（`E(sin(q)*k)` 的细亮丝 + 柔和带）；没有任何 `atan2` 半径向心汇聚的图案。球体底色改成亮色液体极光渐变（青→蓝紫→品红），不再是深 navy。旧的极坐标球代码留在 git `5f127f2`。
+- **光晕**：`HotSig 0.45`、`SkinOutAmp 0.05`；外晕加宽为 σ=2.6/6.5/13/26（原来的 2.2/4.5/9/14），`CullDist 36/FadeBand 13`；bloom 宽度沿周长用 `wmod = 0.78+0.32 sin(2θ+…) +0.12 sin(5θ+…)` 调制（0.48–1.35），并稍微缩窄亮线——大光晕里只有细线是高亮，宽度随位置缓慢变化。
+- **悬停不再展开**：`UpdateWorkHover` 只检测“鼠标是否在（移动后的）球上”，`_workMorph` 只沿固定的 0→1 自动收束（约 0.8s，时间基准 `1.25/s`），和 hover 无关。hover 只把 `_workHover` 置真 → `DrawWorkTip()` 在球上方画一块深色圆角小气泡：标题「第 N 步 · 正在做什么…」+ 副标题（最新指令摘要），不改球/胶囊几何。
+- **帧率**：`Stopwatch` 实测旧 `System.Windows.Forms.Timer`（33ms）只有 21fps，Interval=16 也只有 ~40fps（render 仅 4–5ms）；改成 `System.Threading.Timer(period 8ms)` 把 `QueueTick` 投到 UI 线程，并 `timeBeginPeriod(1)`，实测 **~125fps、avg render 1.4–5ms**（`data\v27-*`、`v28-*` 预览；perf 日志在 `logs\voicewake.2026-12-17.log` 10:19–10:20）。`_phase`/`_neon`/`_orbRing`/`_workMorph`/opacity 都改成了按 `dt` 缩放，与帧率解耦。
+- **预览/截图**：v28 产出 `v28-{listening,thinking,final,working,working-hover}.png`（已更新 docs/images 的五张 overlay-*.png）；v28-working-hover 的球在中央且上方是进度气泡。`--simulate` 实机 10:21:02–10:21:07：working → step1/2 → reply；真实鼠标移到球心后 `v29-live-hover.png` 出气泡（球未变形），`v29-live-reply.png` 显示极光球左侧 + 仅回复正文，无「语音助手」。
+- 边界同前：以上是 preview + `--simulate`（FinalText 入口）验证；真实麦克风口述链路仍待用户确认。
