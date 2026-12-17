@@ -725,8 +725,10 @@ public sealed class OverlayForm : Form
 
         BuildClouds(cloudK);
 
-        float btr = Srgb2LinB(60), btg = Srgb2LinB(63), btb = Srgb2LinB(87);
-        float bbr = Srgb2LinB(52), bbg = Srgb2LinB(56), bbb = Srgb2LinB(80);
+        // Light "frosted aurora glass": a pale ice-blue → pale lilac body instead of the old
+        // dark navy slab. All the light/shadow layering below stays additive on this base.
+        float btr = Srgb2LinB(229), btg = Srgb2LinB(238), btb = Srgb2LinB(255);
+        float bbr = Srgb2LinB(244), bbg = Srgb2LinB(235), bbb = Srgb2LinB(255);
 
         float oTR = Srgb2LinB(120), oTG = Srgb2LinB(228), oTB = Srgb2LinB(252);
         float oMR = Srgb2LinB( 48), oMG = Srgb2LinB(108), oMB = Srgb2LinB(242);
@@ -1108,9 +1110,9 @@ public sealed class OverlayForm : Form
                     if (dc < 0f)
                     {
                         float ty = Smooth((ly - PillY) / PillH);
-                        float baseR = Lerp(Srgb2LinB(60), Srgb2LinB(52), ty);
-                        float baseG = Lerp(Srgb2LinB(63), Srgb2LinB(56), ty);
-                        float baseB = Lerp(Srgb2LinB(87), Srgb2LinB(80), ty);
+                        float baseR = Lerp(Srgb2LinB(229), Srgb2LinB(244), ty);
+                        float baseG = Lerp(Srgb2LinB(238), Srgb2LinB(235), ty);
+                        float baseB = Srgb2LinB(255);
                         float bdk = 0.82f + 0.18f * Smooth(Math.Clamp(-dc * (1f / 9f), 0f, 1f));
                         lr += baseR * bdk; lg += baseG * bdk; lb += baseB * bdk;
                     }
@@ -1291,7 +1293,10 @@ public sealed class OverlayForm : Form
             br *= fd; bg *= fd; bb *= fd;
         }
 
-        lr += br; lg += bg; lb += bb;
+        // The orb is an opaque, complete little world of its own. On the light capsule base an
+        // additive blend would wash it out to white, so replace the capsule under its disc.
+        if (d < 0f) { lr = br; lg = bg; lb = bb; }
+        else { lr += br; lg += bg; lb += bb; }
     }
 
     private void BuildClouds(float k)
@@ -1373,7 +1378,7 @@ public sealed class OverlayForm : Form
     private void DrawDivider(Graphics g, float s, float alpha = 1f)
     {
         float x = (PillX + 77f) * s;
-        using var pen = new Pen(Color.FromArgb((int)(96 * alpha), 214, 224, 250), 1.15f * s);
+        using var pen = new Pen(Color.FromArgb((int)(80 * alpha), 79, 100, 163), 1.15f * s);
         g.DrawLine(pen, x, (PillY + 20f) * s, x, (PillY + 49f) * s);
     }
 
@@ -1399,7 +1404,7 @@ public sealed class OverlayForm : Form
         float titlePx = ((_mode == Mode.Final || _mode == Mode.Reply) ? 15.5f : (working ? 16f : 17.5f)) * s;
         float titleTop = hasSub ? (PillY + 9f) * s : (PillY + (PillH - 23f) * 0.5f) * s;
         using (var titleFont = FitFont(g, _title, "Microsoft YaHei UI", FontStyle.Bold, titlePx, avail, 10.5f * s))
-        using (var tb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 252, 253, 255)))
+        using (var tb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 26, 34, 58)))
         using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {
             Trimming = StringTrimming.EllipsisCharacter,
@@ -1414,7 +1419,7 @@ public sealed class OverlayForm : Form
             using (var subFont = working
                        ? FitFont(g, _subtitle, "Microsoft YaHei UI", FontStyle.Regular, 10f * s, avail, 8.2f * s)
                        : new Font("Microsoft YaHei UI", 10f * s, FontStyle.Regular, GraphicsUnit.Pixel))
-            using (var sb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 206, 215, 238)))
+            using (var sb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 70, 85, 120)))
             using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
             {
                 Trimming = StringTrimming.EllipsisCharacter,
@@ -1436,7 +1441,7 @@ public sealed class OverlayForm : Form
         float avail = (PillW - 88f - 16f) * s;
         float px = 19.5f * s;
         using var font = new Font("Microsoft YaHei UI", px, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var tb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 252, 253, 255));
+        using var tb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 26, 34, 58));
         using var fmt = (StringFormat)StringFormat.GenericTypographic.Clone();
         fmt.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces;
         fmt.Trimming = StringTrimming.None;
@@ -1488,8 +1493,8 @@ public sealed class OverlayForm : Form
         const float boxW = 312f, boxH = 37f;
         float boxX = CCX - boxW * 0.5f, boxY = PillY - boxH - 10f;
         using (var path = RoundedRect(new RectangleF(boxX * s, boxY * s, boxW * s, boxH * s), 12f * s))
-        using (var bg = new SolidBrush(Color.FromArgb(238, 12, 15, 33)))
-        using (var pen = new Pen(Color.FromArgb(120, 150, 195, 255), 1.0f * s))
+        using (var bg = new SolidBrush(Color.FromArgb(245, 248, 250, 255)))
+        using (var pen = new Pen(Color.FromArgb(150, 144, 167, 225), 1.0f * s))
         {
             g.FillPath(bg, path);
             g.DrawPath(pen, path);
@@ -1497,7 +1502,7 @@ public sealed class OverlayForm : Form
 
         float tx = boxX + 14f, tw = boxW - 28f;
         using (var titleFont = FitFont(g, _title, "Microsoft YaHei UI", FontStyle.Bold, 11.5f * s, tw * s, 8.5f * s))
-        using (var tb = new SolidBrush(Color.FromArgb(250, 252, 255)))
+        using (var tb = new SolidBrush(Color.FromArgb(255, 24, 34, 58)))
         using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {
             Trimming = StringTrimming.EllipsisCharacter,
@@ -1508,7 +1513,7 @@ public sealed class OverlayForm : Form
         }
 
         using (var subFont = FitFont(g, _subtitle, "Microsoft YaHei UI", FontStyle.Regular, 8.8f * s, tw * s, 7.4f * s))
-        using (var sb = new SolidBrush(Color.FromArgb(203, 214, 238)))
+        using (var sb = new SolidBrush(Color.FromArgb(255, 70, 84, 120)))
         using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {
             Trimming = StringTrimming.EllipsisCharacter,
@@ -1572,9 +1577,9 @@ public sealed class OverlayForm : Form
 
             float h = (2.6f + 25f * amp) * s;
             Color col;
-            if (t < 0.34f) col = Mix(Color.FromArgb(74, 226, 255), Color.FromArgb(96, 128, 255), t / 0.34f);
-            else if (t < 0.62f) col = Mix(Color.FromArgb(96, 128, 255), Color.FromArgb(178, 104, 255), (t - 0.34f) / 0.28f);
-            else col = Mix(Color.FromArgb(178, 104, 255), Color.FromArgb(255, 120, 214), (t - 0.62f) / 0.38f);
+            if (t < 0.34f) col = Mix(Color.FromArgb(30, 177, 233), Color.FromArgb(74, 108, 238), t / 0.34f);
+            else if (t < 0.62f) col = Mix(Color.FromArgb(74, 108, 238), Color.FromArgb(158, 87, 234), (t - 0.34f) / 0.28f);
+            else col = Mix(Color.FromArgb(158, 87, 234), Color.FromArgb(236, 87, 196), (t - 0.62f) / 0.38f);
 
             float bx = x0 + i * (bw + gap);
             using (var gb = new SolidBrush(Color.FromArgb(64, col)))
@@ -1593,26 +1598,26 @@ public sealed class OverlayForm : Form
             gp.AddEllipse(spx - hr, cy - hr, hr * 2, hr * 2);
             using var pb = new PathGradientBrush(gp)
             {
-                CenterColor = Color.FromArgb(96, 210, 235, 255),
-                SurroundColors = new[] { Color.FromArgb(0, 210, 235, 255) }
+                CenterColor = Color.FromArgb(95, 128, 144, 255),
+                SurroundColors = new[] { Color.FromArgb(0, 128, 144, 255) }
             };
             g.FillPath(pb, gp);
         }
-        DrawSparkle(g, spx, cy, 9.5f * s, Color.FromArgb(126, 200, 230, 255));
-        DrawSparkle(g, spx, cy, 7.0f * s, Color.FromArgb(246, 250, 255));
+        DrawSparkle(g, spx, cy, 9.5f * s, Color.FromArgb(190, 85, 100, 235));
+        DrawSparkle(g, spx, cy, 7.0f * s, Color.FromArgb(255, 251, 253, 255));
 
         // ---------------- menu button ----------------
         float bx2 = (PillX + 308f) * s;
         float br = 9.8f * s;
         using (var bg = new LinearGradientBrush(
             new RectangleF(bx2 - br, cy - br, br * 2, br * 2),
-            Color.FromArgb(74, 255, 255, 255), Color.FromArgb(42, 255, 255, 255), 90f))
+            Color.FromArgb(70, 88, 113, 221), Color.FromArgb(38, 103, 128, 228), 90f))
         {
             g.FillEllipse(bg, bx2 - br, cy - br, br * 2, br * 2);
         }
-        using (var bp = new Pen(Color.FromArgb(100, 255, 255, 255), 1f * s))
+        using (var bp = new Pen(Color.FromArgb(130, 89, 109, 195), 1f * s))
             g.DrawEllipse(bp, bx2 - br, cy - br, br * 2, br * 2);
-        using (var db = new SolidBrush(Color.FromArgb(252, 255, 255, 255)))
+        using (var db = new SolidBrush(Color.FromArgb(250, 42, 54, 98)))
         {
             for (int i = -1; i <= 1; i++)
                 g.FillEllipse(db, bx2 + i * 4.6f * s - 1.35f * s, cy - 1.35f * s, 2.7f * s, 2.7f * s);

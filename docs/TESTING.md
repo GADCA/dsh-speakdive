@@ -384,3 +384,12 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - **预览**：preview 在 18.0s 直接 ShowReply（去掉了之前先 FadeOut 的假过渡），`shoot.py` 增加 reply-reveal 三帧与 reply-early/mid/late；不再只在 16.5 结束。
 - **帧率复测**：临时 perf 打点在 v33（大画布 581×244）：Working avg 124.6fps / render 3.5ms，Reply avg 123.9 / 4.2ms，Listening 124.9 / 4.4ms；min 118.1fps。打点已删除。计时仍是 8ms Threading.Timer 驱动 + 时间基 dt。
 - 边界同前：本轮验证均为 preview + `--simulate`，真人口述 KWS/ASR 运行链路仍待实测；并未在真实 TTS 播放时做逐字对齐测量，滚动时长按字数估算（约 5 字/秒）。
+
+### 11.6 v22：浅色 / 偏白的毛玻璃主题（2026-12-17 11:00 左右）
+
+- 用户反馈：「不喜欢现在这一种黑色的背景……整体保留科技感，前面什么都不要改。但是背景什么的改成浅色或者偏白色的底」。布局、缩小后的尺寸、极光球、悬停气泡、回复大字滚动、收束 / 倒放动画全部保持原样，只换表面与前景配色。
+- **胶囊底色**：`RenderField` 的上下 body 从 `(60,63,87)/(52,56,80)` 换成 `(229,238,255)/(244,235,255)`（冰蓝→淡紫、经 `Srgb2LinB`）；`RenderWorkField` 的简单工作胶囊从 `(60)/(52)` 换为 `(229,238,255)/(244,235,255)` 的同款浅底。`bdk` 内部明暗、云团、内层极光条、外圈 bloom 的代码都未改，但在浅底上会成为柔和的淡色层。
+- **避免球被浅底洗白**：之前 `AddAuroraBall` 始终把自身颜色 add 到 `lr/lg/lb`，深色底时正常；换浅底后实拍球变成白盘。`AddAuroraBall` 末尾改为 `if (d<0) { lr=br; lg=bg; lb=bb; } else { lr+=… }`——球盘内用球自己的完整颜色替换胶囊底，盘外光晕仍追加。`v35-listening` 白盘 → `v36-listening` 恢复青紫极光球的对比截图。
+- **文字改深色**：主要标题 / 回复标题 `(26,34,58)`，副标题 `(70,85,120)`（alpha 随状态）；divider 为 alpha80 的 `(79,100,163)`；工作悬停小气泡改成近白 `(248,250,255)`、浅紫描边、深色两行文字。
+- **右侧控件**：波形改成更深的青→蓝→紫→品红（30,177,233 → 74,108,238 → 158,87,234 → 236,87,196）；星芒换成蓝紫描边+白心；菜单圆/三点的底、边、点均改成蓝紫深色半透明，避免白底上看不见。
+- **不变项**：`LogicalW/H 456×192`、`UiScale .85`、`CullDist 42`、20ms 以内渲染的 8ms Threading.Timer 驱动、滚动时间/动画阶段、`_replyRevealActive` 均未改。`v36-{listening,thinking,final,working,working-hover,reply-…}` 与 `data\_dump\*-white.png` 为浅色 preview 证据；docs/images 的六张 overlay 图已换成 `dump_view.py` 的纯白背景渲染（避开截图里偶发出现的「闪电说」Recording 悬浮条，与本项目无关）。
