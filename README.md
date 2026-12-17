@@ -202,7 +202,7 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 | `wakeWord` / `keywordsFile` | `你好小yi` / `config/keywords.txt` | 唤醒词及拼音 token 表 |
 | `kws.threshold` / `kws.score` | `0.25` / `1.0` | 越低越容易唤醒，误触也越多 |
 | `vad.silenceMs` | `800` | 静音判停时长 |
-| `vad.earlySilenceMs` | `350` | 流式识别结果已以句末标点结束时，提前判停的静音阈值 |
+| `vad.earlySilenceMs` | `700` | 流式识别结果已以句末标点结束时，提前判停的静音阈值（用户反馈350太急，已放宽；和 `silenceMs` 一样可调） |
 | `muteOtherSpeakersWhileListening` | `true` | 等待/识别命令期间把全部活动播放端点静音，离开 Woken/Recognizing 时恢复（提示音后 900ms 才生效） |
 | `followUpWaitMs` | `5000` | 每轮回复后自动续听窗的等待时长（毫秒）；超时自动关闭 |
 | `followUpAlways` | `true` | 每轮回复后都自动续听 5 秒；`false` = 只有模型输出 `[[FOLLOW_UP]]` 标记才续听（旧行为） |
@@ -263,7 +263,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 
 > **2026-12-17 语音工具升级**：语音会话语义级先切 `voice-fast`（minimal + web_search / web_fetch + time-context，6 工具）做「只查资料、不开电脑」的限速实验；随后按用户「能用的都开放」改为 `standard` preset，**35 个工具全部可用**（cua_run_code / pwsh / read_image / web_search / web_fetch / 文件读写搜索 / jobs / skills / subagent / workflow / plugin_manager 等），验证过 request header 共 35 个 tool。提示词仍然先分派「直接答 / 联网查 / 才操作电脑」，每轮联网工具硬上限 4 次：纯问答 0.72–0.79s，天气 1 次 web_search 4.1s，期刊摘要规则从 118.7s / 21 步电脑操作降到 17.6s / 4 步 web_search。旧 minimal 数字保留为历史基线。
 
-> **2026-12-17 16:45 时延优化（Skydive 调研后能抄的部分）**：① 语音回复改用 DSH `textToSpeech` 的 **DeepSeek 流式 PCM TTS**（读回 WAV，失败回退 Edge-TTS）；模型还在流式输出时，已经结束的**每一句**就并行预取 TTS；② 完整句早收尾（静音 350ms，旧 800ms；partial 早切 + 唤醒词残留保护）；③ bridge/VoiceWake 轮询 250/400ms→100ms；④ 本地快路径扩到 Edge/设置/任务管理器/终端；⑤ `CommandRecord` 与 bridge/reply 加 `tFinal/firstText/tts/endToEndMs` 分段计时。实测同一句口算从说话结束到播完 ~7.60s→5.24s（−31%），其中播报阶段 5.86s→2.89s（−51%）。详见 [docs/TESTING.md §11.13](docs/TESTING.md)。仍未做/做不到：实时音视频输入（当前模型 API 不支持）。35 个工具 schema 没裁（用户要求全开）。
+> **2026-12-17 16:45 时延优化（Skydive 调研后能抄的部分）**：① 语音回复改用 DSH `textToSpeech` 的 **DeepSeek 流式 PCM TTS**（读回 WAV，失败回退 Edge-TTS）；模型还在流式输出时，已经结束的**每一句**就并行预取 TTS；② 完整句早收尾（当时 350ms，后因用户反馈"有时话未说完就被截断"在 §11.16 放宽到 **700ms**；普通静音 1100ms）；③ bridge/VoiceWake 轮询 250/400ms→100ms；④ 本地快路径扩到 Edge/设置/任务管理器/终端；⑤ `CommandRecord` 与 bridge/reply 加 `tFinal/firstText/tts/endToEndMs` 分段计时。实测同一句口算从说话结束到播完 ~7.60s→5.24s（−31%），其中播报阶段 5.86s→2.89s（−51%）。详见 [docs/TESTING.md §11.13](docs/TESTING.md)。仍未做/做不到：实时音视频输入（当前模型 API 不支持）。35 个工具 schema 没裁（用户要求全开）。
 >
 > 2026-12-16 在本机真实语音会话实测（DeepSeek V4.1 Flash 1214，高峰价；48 个 completed turn，¥2.326 总成本）：
 

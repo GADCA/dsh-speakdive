@@ -145,7 +145,8 @@ workspacePath: 'D:/dsh-speakdive'
 | `kws.numThreads` | `1` | KWS 线程 |
 | `asr.model` / `asr.tokens` | 见 settings | SenseVoice 模型 + tokens |
 | `asr.numThreads` | `2` | ASR 线程 |
-| `vad.silenceMs` | `800` | 停顿多久算说完 |
+| `vad.silenceMs` | `1100` | 停顿多久算说完（用户反馈截断太快，从800放宽到1100） |
+| `vad.earlySilenceMs` | `700` | partial 以句末标点结尾时提前判停的静音阈值（从350放宽到700） |
 | `vad.maxUtteranceMs` | `20000` | 最长一句 |
 | `vad.noSpeechTimeoutMs` | `5000` | 唤醒后多久没说话就取消 |
 | `followUpWaitMs` | `5000` | 每轮回复后自动续听窗的等待时长（毫秒）；超时自动关闭 |

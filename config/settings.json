@@ -19,8 +19,8 @@
     "numThreads": 2
   },
   "vad": {
-    "silenceMs": 800,
-    "earlySilenceMs": 350,
+    "silenceMs": 1100,
+    "earlySilenceMs": 700,
     "maxUtteranceMs": 20000,
     "noSpeechTimeoutMs": 5000,
     "minSpeechMs": 150

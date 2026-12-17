@@ -8,7 +8,7 @@
 >
 > **2026-12-17 晚最终：** 用户又说「能用的都开放」：`agentPreset` 改为 shipped **`standard`**（35 个工具全开，含 web_search/web_fetch、文件读写搜索、jobs、skills、subagent、workflow 等），保留完整 agent 能力；`voice-fast` 实验 preset 已从 `cordis.patch.yml` 删除。先用提示词分派「直接答 / 联网查 / 才操作电脑」再执行；35 工具下的纯问答仍为 719ms。另：TTS 新旧回复改为串行取消（不会同时念两段）、说「你好小yi…」可打断 TTS 或取消工作中的 DSH turn 并立刻改口下新指令。
 >
-> **2026-12-17 16:45 时延优化（v29）：** 按 Skydive 调研把可抄的落地：Edge-TTS→**DeepSeek 流式 PCM TTS**（24k mono，WAV 给 VoiceWake 播，失败回退 Edge）、模型流式时按完整句**并行预取 TTS**、partial 完整句 350ms 早收尾（普通 800ms）、bridge/VoiceWake poll 100ms、本地快路径加 Edge/设置/任务管理器/终端、分段计时（`firstText`、`tts`、`endToEndMs`）。同题口算语音路径 ~7.60→5.24s（−31%），播报阶段 5.86→2.89s（−51%）；详细日志与边界见 [TESTING.md §11.13](TESTING.md)。实时音视频 token 输入依然做不到（DeepSeek 当前 API 不支持）；35 个工具 schema 没有裁。
+> **2026-12-17 16:45 时延优化（v29）：** 按 Skydive 调研把可抄的落地：Edge-TTS→**DeepSeek 流式 PCM TTS**（24k mono，WAV 给 VoiceWake 播，失败回退 Edge）、模型流式时按完整句**并行预取 TTS**、partial 完整句早收尾、bridge/VoiceWake poll 100ms、本地快路径加 Edge/设置/任务管理器/终端、分段计时（`firstText`、`tts`、`endToEndMs`）。同题口算语音路径 ~7.60→5.24s（−31%），播报阶段 5.86→2.89s（−51%）；详细日志与边界见 [TESTING.md §11.13](TESTING.md)。**19:55 用户反馈停顿被截断，早收尾从 350→700ms，普通静音 800→1100ms（§11.16）。** 实时音视频 token 输入依然做不到（DeepSeek 当前 API 不支持）；35 个工具 schema 没有裁。
 
 ## 1. Opensky 到底快在哪（按影响排序）
 

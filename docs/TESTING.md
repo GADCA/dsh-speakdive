@@ -452,7 +452,7 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - **边界（重要）**：只用了唤醒词 KWS（“你好小yi / 小易…”）作为「是用户在说话、要打断」的判据；**没有做声纹识别 / 说话人分离**，普通说话（不喊唤醒词）不会直接打断，其他声音也不会被当成指令。唤醒词以外的环境语音仍只按原来的 ASR 流程。播报时能判「是我说的」靠的是唤醒词热词命中，不是生物特征；如要无唤醒词随时打断，需要声纹/回声消除模型，留给后续。
 - 另：15:50 发布时发现之前名为 `dsh-speakdive.lnk` 的桌面快捷方式在桌面上消失了（`C:\Users\17288\OneDrive\桌面` 只剩 desktop.ini）。已按原 Target/Arguments/WorkingDirectory 和 GitHub logo 图标重建 `dsh-speakdive.lnk` 并用它重新启动；桌面目前仍只有这一个 `.lnk`。
 
-### 11.13 v29：把可抄的时延优化落地（2026-12-17 16:35–16:45）
+### 11.13 v29：把可抄的时延优化落地（2026-12-17 16:35–16:45；早收尾数值已被 §11.16 调宽）
 
 依据上一轮对 OpenAI Skydive 的调研，只做**当前 DeepSeek API 能支持的部分**（没有音视频连续 token 的实时接口，所以不做“全双工视觉”）。本轮没有换模型、没有减工具（仍是 `standard` 的 35 个工具）。
 
@@ -482,3 +482,9 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - **状态接线（`TrayContext.OnStateChanged` → `ApplyListeningMute`）**：进入 Woken/Recognizing 就静音；转 Showing / Listening / Paused / Yielding / Error / Starting 就恢复。`_listenMuteEpoch` 使延迟任务在状态已变时失效。**正常唤醒有 0.85s 提示音**，`WakeChime.Play` 是异步 winmm；因此带提示音的唤醒在 900ms 后才执行静音（不吞提示音），若这期间已转 Recognizing 则由该次 OnStateChanged 立刻静音。自动续听和 barge-in 的 Woken 无提示音，立即静音。`ExitApp` 前强制 `RestoreAfterListening()`（若进程被强杀/崩溃仍可能留着静音，可音量图标解，或关配置）。**配置**：`config/settings.json` 新增 `muteOtherSpeakersWhileListening:true`；`false` 立即恢复并禁用。
 - **验证**：① 隔离自检 `VoiceWake.exe --selftest-speaker-mute`（19:22:36）→ `speaker mute: listening -> 5 of 5 active render endpoint(s) newly muted`，`IsActive=True`，500ms 后 `restored 5/5` / `IsActive=False`；说明本机 5 个活动播放端点都被静音并能恢复。② 语音路径（SAPI 经扬声器→麦克风，19:23 的一次测试）：`WAKE #1` → 提示音 → `speaker mute: listening -> 5 of 5 ... newly muted`（19:23:24.112）→ 识别结束转 Showing 时 `speaker mute: restored 5/5`（19:23:26.515）→ 回复 TTS 有声音。后续 FOLLOW-UP #1 进 Woken 时再次 mute（19:23:38.833）→ 识别结束/取消时 restored（19:23:44.415）。**该次测试意外把「是。」当成命令导致一句无关回复（模型查了 Greeting）；已在此说明，之后不再用合成音打 inbox/语音避免污染当前会话。**
 - **边界**：静音的是 Windows 活动**播放设备**（扬声器/耳机）整机，不是“只静音别的 app、保留自己的声音”；任何正在播放内容都会被静音直到 VoiceWake 离开监听态。它可能也静音系统通知。提示音后的 900ms 窗口内（正常唤醒）其他声音还会响一小段。不做 device 选择/按 session 排除；`muteOtherSpeakersWhileListening:false` 可彻底关闭。
+
+### 11.16 v32：把判停放宽，避免话说一半被截断（2026-12-17 19:55）
+
+- **用户反馈**：「我说话的时候，他有时候判断得太快了……我话还没说完，可能我中间稍微停了一下，他就立马截断了。」真实对话日志里也能看到：多数句子的 `endpoint=350ms`，包括一些末尾像是还没说完的转写（如19:16「不是你只能看到这么点屏幕吗？因为我的屏幕。」）。**这是 v29 的 350ms 早收尾太激进导致的，承认并修正。**
+- **原因**：`VadSettings.EarlySilenceMs=350` 时，只要 fresh partial 以 `。！？!?…` 结尾、静音≥350ms 就 FinishUtterance。自然中文长句里 300–500ms 的换气/思考停顿很常见；ASR partial 又常提前补句号，于是被误判“说完了”。旧的普通阈值 800ms 也不是很宽裕。
+- **修改**：`config/settings.json` 的 `vad.silenceMs` **800→1100ms**、`vad.earlySilenceMs` **350→700ms**；`AppConfig.cs` 类默认值同步为 1100 / 700（没设置这两个字段的旧配置也会按新默认走）。判断逻辑不变（fresh partial capturedAt≥lastSpeechAt；`LooksLikeCompleteSentence` 仍要求句末标点、排除唤醒词残留；静音>130ms 仍会补发一次 partial）；**只把等待时间放宽**。用户可继续按这两个值微调（例如想更快可降回 500–600，想更稳可再加 200）。改动只编译/发布，不再用合成音打当前会话做验证；需要用户在真实长句中确认（看 `end of utterance: ... endpoint=700ms` 或 `1100ms`、回复是否完整）。预期端到端会比 v29 慢约 0.3–0.35s，这是自然的“留给你停顿”的成本。

@@ -402,7 +402,7 @@ public sealed class VoiceEngine : IDisposable
                 }
 
                 // The normal cadence is 1s. When voice just stopped, ask for one fresh partial
-                // immediately: if it ends a sentence, the early endpoint below can fire at ~350ms.
+                // immediately: if it ends a sentence, the early endpoint below uses EarlySilenceMs.
                 bool partialDue = (now - _lastPartial).TotalMilliseconds > 1000;
                 bool silenceProbe = silence > 130 && silence < _s.Vad.SilenceMs && _lastPartialRequestedAt < lastSpeechAt;
                 if (speech && (partialDue || silenceProbe) && _asrReady && _utt.Count > sr20ms)
