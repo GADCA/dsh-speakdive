@@ -373,3 +373,14 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - **帧率**：`Stopwatch` 实测旧 `System.Windows.Forms.Timer`（33ms）只有 21fps，Interval=16 也只有 ~40fps（render 仅 4–5ms）；改成 `System.Threading.Timer(period 8ms)` 把 `QueueTick` 投到 UI 线程，并 `timeBeginPeriod(1)`，实测 **~125fps、avg render 1.4–5ms**（`data\v27-*`、`v28-*` 预览；perf 日志在 `logs\voicewake.2026-12-17.log` 10:19–10:20）。`_phase`/`_neon`/`_orbRing`/`_workMorph`/opacity 都改成了按 `dt` 缩放，与帧率解耦。
 - **预览/截图**：v28 产出 `v28-{listening,thinking,final,working,working-hover}.png`（已更新 docs/images 的五张 overlay-*.png）；v28-working-hover 的球在中央且上方是进度气泡。`--simulate` 实机 10:21:02–10:21:07：working → step1/2 → reply；真实鼠标移到球心后 `v29-live-hover.png` 出气泡（球未变形），`v29-live-reply.png` 显示极光球左侧 + 仅回复正文，无「语音助手」。
 - 边界同前：以上是 preview + `--simulate`（FinalText 入口）验证；真实麦克风口述链路仍待用户确认。
+
+### 11.5 v21：厚光幕极光球、扩大画布、回复大字滚动、思考→回复倒放（2026-12-17 10:35 后）
+
+- **球内部重画成「厚光幕」**：去掉 v20 的细亮丝 `E(sin²·k)`。新球体是亮色液态渐变底 + 两条域扭曲的宽 `sin` 光/暗幕 (`band1/band2`, `0.38+0.62·(0.6band1+0.4band2)` 做厚薄明暗层) + 两块缓慢漂移的柔光色池 (`pool1/pool2`，网格渐变感) + 两条宽高斯高光 (`h1/h2`)。完全不用极角/圆心；半径缩放用 `rn`。颜色为青→蓝紫→品红、过曝用 tone map。看起来像体积光而不是几根白线。
+- **收束球的边界**：球的热边从 `HotAmp=0.90` 乘 `0.52` 且改用 `_palR/_palG/_palB` 调色（不再白线），外晕整体 `×1.45`，`Bl4S 26→30`；`CullDist 36→42`、`FadeBand 13→14`。暗底 zoom 看是"发光球+大柔光"而不是"白圈套球"。
+- **画布范围加大**：`LogicalW/H 416×142 → 456×192`；`PillX/Y 40/40 → 60/64`，`CCX/CCY 208/72 → 228/96`（胶囊中心不变）；@150% 窗口 530×181 → **581×244**。胶囊四周 margin 60/60/64/64 logical，远大于 `CullDist=42`，光晕不再被窗口边裁出直线。`DrawWorkTip` 也改为贴胶囊上方 10 logical（`boxY=PillY-boxH-10`）。
+- **回复文字**：`ShowReply` 后 `DrawTexts` 走 `DrawReplyText`：19.5 logical px 粗体（旧 15.5）、垂直居中；放不下时不再缩字号而是裁切慢滚。`_replyScrollTime` 按 dt 累计：0.7s 停顿，之后 `dur=clamp(len*0.20s, 2, 18)` 线性 `offset=maxOff*u`，到尾部后停住。`v31-reply-early/mid/late` 三张可看到文字内容依次向右后方移动。
+- **思考→回复倒放动画**：`ShowReply` 若来自 Working 球（`_workMorph>0.02`）则 `_replyRevealActive=true`；Tick 里以 `1.25/s` 把 `_workMorph` 1→0（约 0.8s），`Render()` 在 `_replyRevealActive` 时继续用 `RenderWorkField()`：球滑回左槽→胶囊展开；`RenderVectorLayer` 给展开的回复文字用 `1-Smooth(p/.5)` alpha 淡入，divider 也按 alpha 出现。另把工作胶囊的左端点改成 `capLeft=Lerp(PX0,OrbX,a)`（a=0 时与正式胶囊完全同宽，避免展开末尾 9px 跳动）。`v34-reply-reveal-1/2/3` (+ `v32-realreveal-*` 真实 simulate 捕获) 是中心球→左移→展开→回复大字的三帧证据；`--simulate` 10:42:25.298→10:42:30.758→reply 日志也走这里。
+- **预览**：preview 在 18.0s 直接 ShowReply（去掉了之前先 FadeOut 的假过渡），`shoot.py` 增加 reply-reveal 三帧与 reply-early/mid/late；不再只在 16.5 结束。
+- **帧率复测**：临时 perf 打点在 v33（大画布 581×244）：Working avg 124.6fps / render 3.5ms，Reply avg 123.9 / 4.2ms，Listening 124.9 / 4.4ms；min 118.1fps。打点已删除。计时仍是 8ms Threading.Timer 驱动 + 时间基 dt。
+- 边界同前：本轮验证均为 preview + `--simulate`，真人口述 KWS/ASR 运行链路仍待实测；并未在真实 TTS 播放时做逐字对齐测量，滚动时长按字数估算（约 5 字/秒）。

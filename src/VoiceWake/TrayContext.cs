@@ -148,7 +148,16 @@ internal sealed class TrayContext : ApplicationContext
             Task.Delay(12900).ContinueWith(_ => Ui(() => _overlay.Dump("working")));
             Task.Delay(14300).ContinueWith(_ => Ui(() => { _overlay.SetWorkingHoverPreview(true); Log.Info("[preview] working hover"); }));
             Task.Delay(15900).ContinueWith(_ => Ui(() => _overlay.Dump("working-hover")));
-            Task.Delay(18000).ContinueWith(_ => Ui(() => { _overlay.FadeOut(); Log.Info("[preview] fadeout"); }));
+            Task.Delay(18000).ContinueWith(_ => Ui(() =>
+            {
+                // straight from the collapsed working ball: shows the reverse reveal animation
+                _overlay.ShowReply("你好，我已经帮你把记事本打开，并且输入了「极光球测试成功」这几个字。现在你有没有其他需要我帮忙的事情？直接说就行。");
+                Log.Info("[preview] reply long");
+            }));
+            Task.Delay(20500).ContinueWith(_ => Ui(() => _overlay.Dump("reply-early")));
+            Task.Delay(24000).ContinueWith(_ => Ui(() => _overlay.Dump("reply-mid")));
+            Task.Delay(29000).ContinueWith(_ => Ui(() => _overlay.Dump("reply-late")));
+            Task.Delay(31000).ContinueWith(_ => Ui(() => { _overlay.FadeOut(); Log.Info("[preview] reply fadeout"); }));
         }
 
         Log.Info($"TrayContext started. root={AppPaths.Root} wake={_settings.WakeWord}");
