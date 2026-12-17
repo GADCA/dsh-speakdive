@@ -55,3 +55,11 @@
   - 还有 `ctx.computerUse` provider registry（不是注册表声明工具；不能直接调用业务方法）。
 - 因此下一步的“轻量 CUA harness”不必再自己造鼠标/截图：可直接用 DSH 的 **cua_run_code**，由 deepseek-flash-1214 产出 tool-call，然后 `ctx.tools.execute` 回传结果。待实现，需要先写一个仅给 `cua_run_code` 的小 loop（无 35 工具）并验证与 DSH 的权限/审批/session 日志兼容。
 - 本轮仅完成 API 验证与设计；**没有新增启用功能**，Fast 菜单仍禁用。下一步：实现最小 `runFastCuaLoop`（最多1-2步），先在安全目标（Notepad/阅读）上测，达标后再开放。
+
+## Round 6（2026-12-17 21:27）重新开放 Fast：快眼优先 + 1214 CUA 兜底
+
+- 重做决定：放弃“Fast 绝不走 DSH”的纯单帧路线（真实成功率不合格，已复盘）。**Fast 现在是“快眼优先、必须验收、失败自动回退 DSH 1214 CUA”**；这是正式可用的 1214 回路（之前 DSH 多步 CUA 跑通过）。
+- 菜单重新可用，文字 **「Fast 模式（快眼优先 · 1214 CUA 兜底）」**；ToolTip 说明验收+回退。`TrayContext` 重启为 **PID31568 (21:27:12)**，bridge reload。
+- `handleFile` 路由：`if (fastEyeMode === 'fast' || (fastEyeMode !== 'daily' && config.fastEyeVoice !== false))` 尝试快眼；**daily 模式不再尝试单帧快路，直接 DSH**。Fast 模式先 `handleFastEyeVoiceClick`（自然点击/窗口快操作；live watcher 帧点击后有2.5%图差验收）；若返回 false（没把握/验收失败/窗口没匹配）日志 `fast path did not verify; fallback to DSH 1214 CUA`，随后继续原 DSH session-controller 正式回路。`handleFastModeVoice` 单帧 planner 不再调用（保留死代码但无路由——后续清理）。成功快路返回 true（有验收才会写“好，点好了。”）；DSH 回退不会假报成功。
+- 结合前面：多屏高清 capture/meta offset、ASR别名、窗口/app快操作、parser15/15回归、image-diff离线验收都仍在。**真正“1214 CUA harness轻量 loop”尚未写；现在只是恢复了 DSH 原生的完整 CUA 回路作为 Fast 的兜底**，所以速度不会始终0.6s，但可完成率不再靠单帧吹。
+- **尚未进行**：重新开放后的真实语音端到端回归（成功数/速度）、点击验收阈值实测调参（2.5%）、Fast窗口/第二屏真实点击。**本轮不把 objective 标为 complete**。下一次应先无干扰地测一轮（测试时停 VoiceWake，防续听误收现场话）。

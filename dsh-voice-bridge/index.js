@@ -1578,7 +1578,7 @@ export async function apply(ctx, rawConfig) {
 
     // —— FastEye 快车道：明说“点击 X”时用一帧视觉定位 + Win32 点击，直接回话 ——
     const fastEyeMode = readFastEyeModeState()
-    if (config.fastEyeVoice !== false || fastEyeMode === 'fast') {
+    if (fastEyeMode === 'fast' || (fastEyeMode !== 'daily' && config.fastEyeVoice !== false)) {
       const fastHandled = await handleFastEyeVoiceClick(text, rec)
       if (fastHandled) {
         state.processed.push(fileName)
