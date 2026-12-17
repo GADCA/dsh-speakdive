@@ -99,3 +99,13 @@
   - 「点开记事本。」→ `fast-eye window: activate "记事本" elapsed=109ms result={ok:true,query:"notepad",minimizedBefore:true,minimizedAfter:false}`（0模型）。
   证明 appAlias 也用于窗口查询生效。
 - 清理并恢复：删除 watcher/live/state/Notepad/wav；`muteOtherSpeakersWhileListening=true`；VoiceWake 重启 PID12352 (21:43:42)，watcher=0,notepad=0,state=False。最新 commit `5fbc111` 含上述 alias fix；仍需等待网络恢复后 push（当时 GitHub TLS 失败）。
+
+## Round 10（2026-12-17 21:44）真实语音窗口快操作
+
+- 再把 Windows Huihui 语音从扬声器播给麦克风（临时 mute false 后还原）：
+  - 真声两步「你好小易。」→ waitFor `wake phrase only` →「把记事本最小化。」→ ASR 正确 → FINAL。
+  - 日志：`fast-eye window: minimize "记事本" elapsed=112ms result={ok:true,query:"notepad",title:"无标题 - Notepad",score:1,minimizedBefore:false,minimizedAfter:true}`；
+  - reply「好，最小化了。」`reply tts wait=1034ms`，e2e=1269ms；**没有 DSH turn**。
+- 随后真声「点开记事本」：fast-window activate 89ms/handle3279418，但 `minimizedBefore=false`（本轮机器上有两个无标题 Notepad handle，之前 minimize 的12845688不是这个）→ 只是前置了已可见的窗口，没验证从最小化恢复。较早前的 inbox 测试 `minimize "记事本" 89ms` + `activate "记事本" 109ms (minimizedBefore=true→false)` 已证明 appAlias 窗口查询正常。真声版 restore 待用新单窗口无重复状态再测。
+- 清场：删除 wav/Notepad/watcher/state，settings.mute 恢复 true；VoiceWake 21:45:00 重启 PID2092，watcher0 notepad0 state False。
+- 真实语音用例目前（不完全统计）：点击文件成功（fast click 633ms）；把记事本最小化成功（112ms fast-window）；另有多次失败回退 DSH（6.7/12.7/22.5s）。仍未定义并达成成功门槛，继续 active。
