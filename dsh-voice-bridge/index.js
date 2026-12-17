@@ -163,8 +163,7 @@ const CLASSIFIER_SYSTEM_PROMPT = [
   '',
   '原则：日常任务速度优先，默认 low；拿不准选 low；只有确实难才 high/max。',
   '',
-  '如果用户消息里还带了一份编号的「长期记忆条目」，再判断这次指令可能用到哪几条，把编号放进 memory 数组（0~3 个；用不上就 []）。',
-  '只输出一行 JSON，不要解释：{"effort":"low","memory":[]}',
+  '只输出一行 JSON，不要解释：{"effort":"low"}',
 ].join('\n')
 
 // 注意：DeepSeek Messages API 不允许同一会话从 off（无 thinking）切回 thinking（400:
@@ -197,7 +196,8 @@ function memoryPromptSuffix(memoryFile) {
     '- 记的时候先用可用工具（如 pwsh / 文件工具）读文件，再追加或修改到合适的位置（没有 edit 工具时用 pwsh，注意 UTF-8）。每行一条事实，干净利落，不写聊天过程与废话；',
     '  人名、昵称、数字、日期要照用户原话，绝不能脑补或改写。不确定就先用一句话确认。',
     '- 已经记过的不重复记；说法有冲突就改成最新的。',
-    '- 用户消息开头如果出现「[长期记忆 · 按需召回]」，那是按本次指令挑出来的相关记忆条目，直接用；不够可以自己读记忆文件。',
+    '- 长期记忆不会自动塞进上下文。只有当前请求确实可能用到用户的个人事实（称呼、关系、生日、偏好、常用信息等）时，才调用 `voice_memory` 工具，用 query 传 1~3 个关键词按需查；闲聊、通用知识、普通操作电脑不要调用。',
+    '- 用户问「你记得我什么 / 你的记忆里有什么」时，才用 voice_memory 的 query="*" 列出来。查不到就照实说，不要编造。',
   ].join('\n')
 }
 
@@ -316,6 +316,69 @@ export async function apply(ctx, rawConfig) {
     } catch { return [] }
   }
 
+  function searchVoiceMemory(query) {
+    const entries = readMemoryEntries()
+    if (!entries.length) return '长期记忆目前是空的。'
+    const q = String(query ?? '').trim().toLowerCase()
+    if (!q) return '请给一个关键词。query="*" 只在用户明确问“你记得我什么 / 记忆里有什么”时列全部。'
+    if (q === '*' || q === 'all' || q === '全部') {
+      return entries.slice(0, 30)
+        .map((e, i) => `${i + 1}. ${e.section ? `[${e.section}] ` : ''}${e.body}`)
+        .join('\n')
+    }
+    const clean = q.replace(/(?:请问|你知道|还记得|记得|告诉我|查一下|查查|关于|有关|什么|哪些|有没有|我的|你的|我|你|的|吗|呢|啊|呀|吧|嘛)/g, ' ')
+    const parts = clean.split(/[^\p{L}\p{N}]+/u).map((s) => s.trim()).filter(Boolean)
+    const grams = new Set()
+    for (const p of parts) {
+      if (p.length === 1) grams.add(p)
+      for (let i = 0; i + 1 < p.length; i++) grams.add(p.slice(i, i + 2))
+    }
+    if (!grams.size) return '没有找到相关记忆。不要猜；如果确有必要可以问用户。'
+    const hits = []
+    entries.forEach((e, i) => {
+      const hay = (e.section + ' ' + e.body).toLowerCase()
+      let score = 0
+      for (const g of grams) if (hay.includes(g)) score++
+      if (score > 0) hits.push({ i, score, e })
+    })
+    if (!hits.length) return '没有找到相关记忆。不要猜；如果确有必要可以问用户。'
+    hits.sort((a, b) => b.score - a.score || a.i - b.i)
+    const top = hits[0].score
+    return hits.filter((h) => h.score === top).slice(0, 6)
+      .map((h) => `${h.e.section ? `[${h.e.section}] ` : ''}${h.e.body}`).join('\n')
+  }
+
+  // 只给语音会话注册的按需记忆检索工具。不是默认把记忆塞进每轮 user message。
+  const MEMORY_TOOL_DISPOSER = Symbol.for('dsh.voiceBridge.memoryToolDisposer')
+  function installVoiceMemoryTool(agent) {
+    try {
+      const tools = agent?.ctx?.get?.('tools') ?? ctx.get('tools')
+      if (!tools || typeof tools.register !== 'function') { log('voice_memory: tools service unavailable'); return }
+      const previous = agent?.[MEMORY_TOOL_DISPOSER]
+      if (typeof previous === 'function') { try { previous() } catch { /* old reload */ } }
+      const dispose = tools.register({
+        name: 'voice_memory',
+        description: '按关键词检索语音助手的长期记忆。里面只有用户明确让记下的个人事实（称呼、关系、生日、偏好等）。只有当前请求确实可能用到这类个人信息时才调用；闲聊、通用知识、查资料、操作电脑不要调用。query 用 1~3 个关键词；只有用户明确问“你记得我什么 / 记忆里有什么”时才用 "*" 列全部。找不到就照实说。',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: '关键词（1~3 个词；或 "*" 列出全部，仅在用户明确要看记得什么时）' },
+          },
+          required: ['query'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'string' },
+          render: (_args, value) => [{ type: 'text', text: String(value ?? '') }],
+        },
+        isConcurrencySafe: () => true,
+        async execute(args) { return searchVoiceMemory(args?.query) },
+      })
+      try { agent[MEMORY_TOOL_DISPOSER] = dispose } catch { /* still live for this agent */ }
+      log('voice_memory tool registered for ' + (agent?.id || 'voice assistant'))
+    } catch (e) { log('installVoiceMemoryTool failed: ' + (e?.message || e)) }
+  }
+
   // 首次启用：把 inbox 里遗留的旧指令归档，不重放历史（避免一装好就把旧测试指令发出去）。
   if (fresh) {
     const old = listCmdFiles()
@@ -351,6 +414,7 @@ export async function apply(ctx, rawConfig) {
       promptInstalled.add(agent)
       voicePromptDisposer = dispose
       log('voice assistant prompt section installed for ' + agent.id)
+      installVoiceMemoryTool(agent)
     } catch (e) { log('installVoicePrompt failed: ' + e.message) }
   }
 
@@ -435,17 +499,14 @@ export async function apply(ctx, rawConfig) {
     } catch (e) { log('selectEffort failed: ' + e.message); return false }
   }
 
-  async function classifyEffort(text, sel, memoryEntries = []) {
+  async function classifyEffort(text, sel) {
     const llm = ctx.get('llm')
     if (!llm || typeof llm.stream !== 'function') return null
     const ac = new AbortController()
     const timer = setTimeout(() => { try { ac.abort() } catch { /* ignore */ } }, Math.max(1000, Number(config.classifierTimeoutMs) || 6000))
     const t0 = Date.now()
     try {
-      const memBlock = memoryEntries.length
-        ? '【长期记忆条目（编号）】\n' + memoryEntries.map((e, i) => `${i}. ${e.section ? `[${e.section}] ` : ''}${e.body}`).join('\n') + '\n\n'
-        : ''
-      const userContent = memBlock + '【用户语音指令】\n' + text
+      const userContent = '【用户语音指令】\n' + text
       let out = ''
       let failed = null
       for await (const ch of llm.stream({
@@ -478,12 +539,8 @@ export async function apply(ctx, rawConfig) {
         log(`classifier returned unsupported tier "${effort}" (off would break a thinking history); using fallback`)
         effort = null
       }
-      let memory = []
-      if (parsed && Array.isArray(parsed.memory)) {
-        memory = [...new Set(parsed.memory.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n < memoryEntries.length))].slice(0, 5)
-      }
-      log(`classifier ${ms}ms -> ${effort || '(unparsed)'}${memory.length ? ' +memory ' + memory.join(',') : ''} :: ${JSON.stringify(out.slice(0, 160))}`)
-      return { effort, memory }
+      log(`classifier ${ms}ms -> ${effort || '(unparsed)'} :: ${JSON.stringify(out.slice(0, 160))}`)
+      return { effort }
     } catch (e) {
       log(`classifier error after ${Date.now() - t0}ms: ${e?.message || e}`)
       return null
@@ -1111,7 +1168,6 @@ export async function apply(ctx, rawConfig) {
     let delivered = false
     let lastErr = null
     let routedEffort = null
-    let recalledBodies = []
 
     for (let attempt = 0; attempt < 2 && !delivered; attempt++) {
       try {
@@ -1121,29 +1177,20 @@ export async function apply(ctx, rawConfig) {
           const ag = ctx.agents.get(sessionId)
           if (ag) {
             let chosen = null
-            let memIdx = []
             if (config.effortRouter !== false) {
               const sel = ag.model?.current?.()
               if (sel) {
-                const cls = await classifyEffort(text, sel, readMemoryEntries())
-                if (cls) { chosen = cls.effort; memIdx = cls.memory || [] }
+                const cls = await classifyEffort(text, sel)
+                if (cls) chosen = cls.effort
               }
-            } else {
-              // speed: no classifier round-trip; recall the (small) memory file locally.
-              memIdx = readMemoryEntries().slice(0, 8).map((_, i) => i)
-              if (memIdx.length) log(`local memory recall (${memIdx.length})`)
             }
             if (!chosen || !EFFORT_LADDER.includes(chosen)) chosen = ['off', ...EFFORT_LADDER].includes(config.reasoningEffort) ? config.reasoningEffort : 'low'
             selectEffort(ag, chosen, 'router')
             routedEffort = chosen
-            const memEntries = readMemoryEntries()
-            recalledBodies = memIdx.map((i) => memEntries[i]?.body).filter(Boolean)
           }
-          let promptText = text
-          if (recalledBodies.length) {
-            promptText = '[长期记忆 · 按需召回]\n' + recalledBodies.map((b) => '- ' + b).join('\n') + '\n\n' + text
-            log(`recalled ${recalledBodies.length} memory entr${recalledBodies.length === 1 ? 'y' : 'ies'}: ` + recalledBodies.map((b) => b.slice(0, 60)).join(' | '))
-          }
+          // 长期记忆不再自动按每轮注入。只有模型认为需要时，才通过 agent 作用域的
+          // voice_memory 工具按关键词检索（见 installVoicePrompt）。
+          const promptText = text
           lastCommandText = text
           lastCommandFile = fileName
           let cmdMtime = 0
@@ -1189,7 +1236,7 @@ export async function apply(ctx, rawConfig) {
         requestId,
         ts: rec?.ts ?? null,
         effort: routedEffort,
-        recalled: recalledBodies,
+        recalled: [],
       }
       state.lastDelivery = out
       saveState()

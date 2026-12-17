@@ -875,11 +875,30 @@ public sealed class VoiceEngine : IDisposable
 
     // ---------------- pause / resume ----------------
 
-    /// <summary>While the assistant's TTS reply is playing, freeze the KWS pipeline so we don't wake on ourselves.</summary>
+    /// <summary>
+    /// Flag TTS playback (KWS stays alive for explicit barge-in). If a fresh assistant reply
+    /// arrives while an auto-follow-up is Woken (e.g. an externally delivered prompt), abandon
+    /// that follow-up so the microphone does not transcribe our own TTS as a new command.
+    /// </summary>
     public void SetTtsSpeaking(bool speaking)
     {
         _ttsSpeaking = speaking;
-        lock (_gate) { _ring.Clear(); ResetKws(); }
+        lock (_gate)
+        {
+            if (speaking && _state == EngineState.Woken)
+            {
+                _state = EngineState.Showing;
+                _showAt = DateTime.UtcNow;
+                _followUp = false;
+                _followUpWaitMs = 0;
+                _speechSeen = false;
+                _lastPartialText = "";
+                _lastPartialTextAt = DateTime.MinValue;
+                _lastPartialRequestedAt = DateTime.MinValue;
+            }
+            _ring.Clear();
+            ResetKws();
+        }
     }
 
     /// <summary>
