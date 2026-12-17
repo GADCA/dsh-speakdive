@@ -1,5 +1,7 @@
 # Fast-eye 10Hz 只读旁路原型（2026-12-17 20:13）
 
+> **2026-12-17 20:20 已启用语音快车道**：见文末“20:20 启用”一节；正文前大半是之前只读 shadow 的完整记录。启用前已打 git tag `pre-fast-eye-live-20261217`（commit `2131446`）可整版本回退。
+
 按 [SKYDIVE_10HZ_BENCHMARK.md](SKYDIVE_10HZ_BENCHMARK.md) 的下一步建议做的**最小 shadow 原型**：10Hz 抓屏、只保留最新帧、模型只看当前一帧并提议一个动作。**这一步只读，不点击、不输入、不移动鼠标**；没有接入语音会话（不产生 session 消息，不影响 DSH 主循环）。
 
 ## 实现
@@ -40,3 +42,13 @@
 ## 结论
 
 **半复刻可行**：0.6s 左右的一步、约 1.6 步/秒，比现在几秒的语音→agent→工具链快很多；但离 Skydive 的 278ms/177ms 仍有约 2–3.5 倍。要更接近，需要 DeepSeek 提供可持续追加输入的实时接口，或自建特制推理服务（另见自建评估）。
+
+## 20:20 启用：语音「点击 X」快车道（实际执行）
+
+- 归档点：**tag `pre-fast-eye-live-20261217` = commit `2131446`**（已 push；该版本是只读 prototype，可 `git checkout` 回去）。启用代码在后续 commit。
+- `DEFAULTS.fastEyeVoice=true`（cordis.patch.yml 也显式开启）。语音 ASR 到 bridge 后，`handleFile` 在送 DSH 前调用 `parseFastClickVoice` + `handleFastEyeVoiceClick`：匹配明确命令「点击/点一下/点开/按一下/按下/选中/选择/click + 目标」。
+- 处理链：`FastEyeCapture.exe` 启动约 10Hz 抓屏 → 取最新 **1280×720 一帧** → `deepseek-flash`（reasoning off、无 tools、无历史、极短提示；system 要只返回一行 JSON）→ 验证 `action=click`、坐标在画面内、返回 label 与目标有文字重叠 → 用 `.meta` 里的 `2560×1440` 屏幕尺寸换算并调用 `FastEyeCapture.exe --click x y`（Win32 `SetCursorPos` + `mouse_event`）→ `writeReply`（DeepSeek TTS「好，点好了。」）→ VoiceWake 播放。**只有明确说“点击…”才走这条**；其他指令完全不变。
+- 安全回退：没有模型选择/无抓屏/模型返回 wait/坐标越界/label 对不上/任何异常 → `return false`，`handleFile` 原样继续投给 DSH；日志 `fast-eye voice: ... fallback to DSH`。该路径不写 DSH session history（省去 agent turn 与工具 schema）；`state.lastDelivery.effort='fast-eye'`。关闭：`fastEyeVoice:false`。
+- **实际验证**：当前屏幕可见「阅读」标签。发 inbox 指令「点击阅读」→ `fast-eye voice: target="阅读" first=364ms total=423ms text={action:click,x:392,y:38,label:"阅读"}` → `fast-eye voice: CLICKED ... screen=(784,76) total=555ms` → reply「好，点好了。」。`tFinal→click = 911ms`（含轮询/抓屏排队），`tFinal→assistant reply spoken=4036ms`（其中 TTS 合成 + 播放约3.1s）；VoiceWake 日志 `tts: playing pre-synthesized audio turn-fast-click-...wav`、`assistant reply spoken`。同一轮回退 DSH 的对照：「点击目标按钮」模型 wait → DSH 自己7步/12.75s 才完成（甚至多步核验）；快车道把同类明确点击从 >12s 降到 click<1s。
+- 说明：该快车道**只做一次点击**，不验证点击后画面是否达到用户目标；只接受明确“点击”语句；为全权限（与现有语音会话同样的 danger-full-access），没有新增确认。用户口述目标是否安全仍需自己负责。当前没有多人/多会话并存保护（单 `fastEyeRunning` 互斥）。
+- 20:20 这次测试后 TTS 在20:20:17说完，随后自动续听。没有后续后台抓屏/点击循环；fast-eye shadow control 仍是单独手动触发。

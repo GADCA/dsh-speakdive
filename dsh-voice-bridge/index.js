@@ -51,6 +51,8 @@ const DEFAULTS = {
   escalateAfterSteps: 8,         // 升档以来走了这么多步还没完就升一档
   // —— 本地快路径（0 token；只处理“打开/启动某 app”这种单动作指令）——
   localFastOpen: true,
+  // FastEye：把明说的“点击 X”直接交给一帧视觉定位 + 本地点击（约0.6s vs DSH 多步循环）
+  fastEyeVoice: true,
   localApps: {
     wechat: {
       aliases: ['微信', '微信电脑版', 'wechat'],
@@ -765,6 +767,122 @@ export async function apply(ctx, rawConfig) {
     return null
   }
 
+  // —— FastEye 快车道：把明说的“点击 X”交给一帧视觉定位 + 本地点击，绕过 DSH agent 循环 ——
+  function parseFastClickVoice(text) {
+    let t = String(text || '').trim()
+    t = t.replace(/^[\s“”"'「」]+|[\s。.!！?？~～]+$/g, '')
+    t = t.replace(/^(?:请|麻烦你?|帮我|帮忙|给我|能不能|可以)?\s*/, '')
+    t = t.replace(/^快速(?:模式)?\s*[，,：:\s]*/, '')
+    t = t.replace(/^[\s,，]+/, '')
+    const m = /^(?:点击|点开|点一下|点|按一下|按下|选中|选择|click)(?:一下)?\s*(?:屏幕上的|屏幕里|画面上的|页面上的)?\s*(.+)$/i.exec(t)
+    if (!m) return null
+    let target = m[1].trim().replace(/^[「『“"']+|[」』”"']+$/g, '').trim()
+    target = target.replace(/[。.!！?？]+$/g, '').trim()
+    if (!target || target.length > 80) return null
+    return target
+  }
+
+  async function handleFastEyeVoiceClick(text, rec) {
+    if (config.fastEyeVoice === false || !state.sessionId) return false
+    const target = parseFastClickVoice(text)
+    if (!target) return false
+    if (fastEyeRunning) { log('fast-eye voice: busy, fallback to DSH'); return false }
+    fastEyeRunning = true
+    const dir = path.join(stateDir, 'fast-eye')
+    fs.mkdirSync(dir, { recursive: true })
+    const latestPath = path.join(dir, `voice-${Date.now()}.jpg`)
+    const metaPath = latestPath + '.meta'
+    let child = null
+    try {
+      const captureExe = [
+        path.join(REPO_ROOT, 'dist', 'FastEyeCapture', 'FastEyeCapture.exe'),
+        path.join(REPO_ROOT, 'src', 'FastEyeCapture', 'bin', 'Release', 'net8.0-windows', 'FastEyeCapture.exe'),
+      ].find((p) => fs.existsSync(p))
+      if (!captureExe) throw new Error('FastEyeCapture.exe missing')
+      child = spawn(captureExe, ['--out', latestPath, '--interval', '100', '--duration', '5000',
+        '--width', '1280', '--height', '720'], { windowsHide: true })
+      child.on('error', () => { /* wait loop below will fail and fall back */ })
+      let ready = false
+      for (let i = 0; i < 50; i++) {
+        if (fs.existsSync(latestPath) && fs.existsSync(metaPath)) { ready = true; break }
+        await waitMs(50)
+      }
+      if (!ready) throw new Error('no frame from FastEyeCapture')
+      let meta
+      let bytes
+      try {
+        meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+        bytes = fs.readFileSync(latestPath)
+      } catch (e) { throw new Error('frame read failed: ' + e.message) }
+      try { if (!child.killed) child.kill() } catch { /* ignore */ }
+      child = null
+
+      const attachments = ctx.get('attachments')
+      const llm = ctx.get('llm')
+      const ag = ctx.agents.get(state.sessionId)
+      const sel = ag?.model?.current?.()
+      if (!attachments || !llm || !sel) throw new Error('model/attachments unavailable')
+      const ref = await attachments.saveImage({ data: bytes, mediaType: 'image/jpeg', name: 'fast-eye-voice.jpg' })
+      const t0 = Date.now()
+      let textOut = ''
+      let first = 0
+      let usage = null
+      for await (const ch of llm.stream({
+        provider: sel.provider,
+        model: sel.model,
+        reasoningEffort: 'off',
+        maxTokens: 96,
+        temperature: 0,
+        system: '你是桌面快速反应原型中的视觉定位器。只返回一行 JSON，不要解释。绝对不要声称已经执行操作。',
+        messages: [{ role: 'user', content: [
+          { type: 'text', text: `用户要求点击屏幕上的「${target}」。只看这张截图：只有目标明确可见且你确定中心坐标时才返回 {"action":"click","x":整数,"y":整数,"label":"目标原文"}；找不到、目标多个或不确定，返回 {"action":"wait"}。坐标相对于提供的截图，不要建议输入、删除或发送。` },
+          { type: 'image', attachment: ref },
+        ] }],
+        signal: new AbortController().signal,
+      })) {
+        if (ch?.type === 'text-delta') { if (!first) first = Date.now() - t0; textOut += ch.text }
+        else if (ch?.type === 'usage') usage = ch.usage
+      }
+      let action = null
+      try {
+        const m = /\{[\s\S]*\}/.exec(textOut.trim())
+        action = m ? JSON.parse(m[0]) : null
+      } catch { /* ignore */ }
+      const norm = (s) => String(s || '').replace(/[\s「」『』“”"'()（）]/g, '').toLowerCase()
+      const a = norm(action?.label)
+      const b = norm(target)
+      const common = [...new Set(b)].filter((ch) => a.includes(ch)).length
+      const validClick = action?.action === 'click' && Number.isFinite(Number(action.x)) && Number.isFinite(Number(action.y)) &&
+        Number(action.x) >= 0 && Number(action.x) < Number(meta.frameWidth) && Number(action.y) >= 0 && Number(action.y) < Number(meta.frameHeight) &&
+        a && b && (a.includes(b) || b.includes(a) || common >= Math.min(2, b.length))
+      log(`fast-eye voice: target=${JSON.stringify(target)} first=${first}ms total=${Date.now() - t0}ms text=${JSON.stringify(textOut.trim().slice(0, 220))}`)
+      if (!validClick) { log('fast-eye voice: no confident location, fallback to DSH'); return false }
+      const sx = Math.round(Number(action.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
+      const sy = Math.round(Number(action.y) * Number(meta.screenHeight) / Number(meta.frameHeight))
+      await new Promise((resolve, reject) => {
+        const cp = spawn(captureExe, ['--click', String(sx), String(sy)], { windowsHide: true })
+        const timer = setTimeout(() => { try { cp.kill() } catch { } reject(new Error('click helper timeout')) }, 3000)
+        cp.once('error', (e) => { clearTimeout(timer); reject(e) })
+        cp.once('exit', (code) => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error('click helper exit ' + code)) })
+      })
+      const tEnd = Date.now()
+      log(`fast-eye voice: CLICKED target=${JSON.stringify(target)} label=${JSON.stringify(action.label)} screen=(${sx},${sy}) total=${tEnd - t0}ms (shadow pre-check: ${first}ms first token)`)
+      await writeReply({
+        turn: 'fast-click', effort: 'fast-eye', lastText: '好，点好了。',
+        t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [],
+      })
+      return true
+    } catch (e) {
+      log('fast-eye voice failed, fallback to DSH: ' + (e?.message || e))
+      return false
+    } finally {
+      try { if (child && !child.killed) child.kill() } catch { /* ignore */ }
+      try { if (fs.existsSync(latestPath)) fs.unlinkSync(latestPath) } catch { /* ignore */ }
+      try { if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath) } catch { /* ignore */ }
+      fastEyeRunning = false
+    }
+  }
+
   function localReply(text, durationMs) {
     try {
       replySeq++
@@ -1159,6 +1277,33 @@ export async function apply(ctx, rawConfig) {
         } catch (e) {
           log(`local fast open failed: ${e.message}`)
         }
+      }
+    }
+
+    // —— FastEye 快车道：明说“点击 X”时用一帧视觉定位 + Win32 点击，直接回话 ——
+    if (config.fastEyeVoice !== false) {
+      const fastHandled = await handleFastEyeVoiceClick(text, rec)
+      if (fastHandled) {
+        state.processed.push(fileName)
+        if (state.processed.length > 1000) state.processed = state.processed.slice(-500)
+        const out = {
+          at: new Date().toISOString(),
+          file: fileName,
+          text,
+          status: 'delivered',
+          error: null,
+          sessionId: state.sessionId || null,
+          requestId: 'voice-wake:' + fileName,
+          ts: rec?.ts ?? null,
+          effort: 'fast-eye',
+          recalled: [],
+          fastEye: true,
+        }
+        state.lastDelivery = out
+        saveState()
+        deliveryOut(out)
+        try { fs.renameSync(full, path.join(deliveredDir, fileName)) } catch (e) { log('archive delivered file failed: ' + e.message) }
+        return
       }
     }
 

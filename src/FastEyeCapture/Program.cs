@@ -2,12 +2,24 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace FastEyeCapture;
 
 internal static class Program
 {
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+    private static void ClickAt(int x, int y)
+    {
+        SetCursorPos(x, y);
+        Thread.Sleep(30);
+        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); // left down
+        Thread.Sleep(20);
+        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero); // left up
+    }
+
     private static string Arg(string[] args, string name, string fallback)
     {
         int i = Array.IndexOf(args, name);
@@ -21,6 +33,14 @@ internal static class Program
 
     private static int Main(string[] args)
     {
+        int ci = Array.IndexOf(args, "--click");
+        if (ci >= 0 && ci + 2 < args.Length && int.TryParse(args[ci + 1], out int clickX) && int.TryParse(args[ci + 2], out int clickY))
+        {
+            ClickAt(clickX, clickY);
+            Console.WriteLine($"fast-eye click sent x={clickX} y={clickY}");
+            return 0;
+        }
+
         string outFile = Arg(args, "--out", Path.Combine(AppContext.BaseDirectory, "fast-eye-latest.jpg"));
         int interval = Math.Max(20, ArgInt(args, "--interval", 100));
         int duration = Math.Max(500, ArgInt(args, "--duration", 12000));
@@ -28,6 +48,13 @@ internal static class Program
         int height = Math.Max(90, ArgInt(args, "--height", 720));
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outFile))!);
         var bounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+        try
+        {
+            File.WriteAllText(outFile + ".meta",
+                "{\"screenWidth\":" + bounds.Width + ",\"screenHeight\":" + bounds.Height +
+                ",\"frameWidth\":" + width + ",\"frameHeight\":" + height + "}");
+        }
+        catch { }
         using var full = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
         using var g = Graphics.FromImage(full);
         using var small = new Bitmap(width, height, PixelFormat.Format32bppArgb);

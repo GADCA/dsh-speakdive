@@ -483,6 +483,17 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - **验证**：① 隔离自检 `VoiceWake.exe --selftest-speaker-mute`（19:22:36）→ `speaker mute: listening -> 5 of 5 active render endpoint(s) newly muted`，`IsActive=True`，500ms 后 `restored 5/5` / `IsActive=False`；说明本机 5 个活动播放端点都被静音并能恢复。② 语音路径（SAPI 经扬声器→麦克风，19:23 的一次测试）：`WAKE #1` → 提示音 → `speaker mute: listening -> 5 of 5 ... newly muted`（19:23:24.112）→ 识别结束转 Showing 时 `speaker mute: restored 5/5`（19:23:26.515）→ 回复 TTS 有声音。后续 FOLLOW-UP #1 进 Woken 时再次 mute（19:23:38.833）→ 识别结束/取消时 restored（19:23:44.415）。**该次测试意外把「是。」当成命令导致一句无关回复（模型查了 Greeting）；已在此说明，之后不再用合成音打 inbox/语音避免污染当前会话。**
 - **边界**：静音的是 Windows 活动**播放设备**（扬声器/耳机）整机，不是“只静音别的 app、保留自己的声音”；任何正在播放内容都会被静音直到 VoiceWake 离开监听态。它可能也静音系统通知。提示音后的 900ms 窗口内（正常唤醒）其他声音还会响一小段。不做 device 选择/按 session 排除；`muteOtherSpeakersWhileListening:false` 可彻底关闭。
 
+### 11.17 v33：FastEye「点击 X」语音快车道正式启用（2026-12-17 20:20）
+
+- **先打回滚点**：在 `2131446`（FastEye 10Hz 只读 shadow 原型）打 tag **`pre-fast-eye-live-20261217`** 并 push；之后所有启用改动都可整版回退。
+- **开关**：`DEFAULTS.fastEyeVoice=true`，`cordis.patch.yml` 显式 `fastEyeVoice:true`。不是手动 control 了——正常语音 inbox 文件会走它。
+- **入口**：`handleFile` 在本地开 app 快路径之后、DSH 投递之前调用 `handleFastEyeVoiceClick(text, rec)`；`parseFastClickVoice` 只接明确点击命令：`点击/点一下/点开/点/按一下/按下/选中/选择/click + 目标`（可选“屏幕上的”），剥离“帮我/快速模式”等前缀；目标1–80字。
+- **动作**：`FastEyeCapture.exe`（已直接支持 `--click x y` 与 `.meta` 的 screenWidth/Height）取最新 1280×720 一帧 → `ctx.llm.stream(deepseek-account/deepseek-flash, reasoning off, maxTokens96, temperature0, 无tools, 无历史)` 以目标为 prompt 要求一行 `{"action":"click","x","y","label"}` 或 wait → 验证坐标范围+label 与目标至少文字重叠 → 用 `.meta` 屏幕 2560×1440 换算真实坐标 → 新进程 `FastEyeCapture.exe --click sx sy`（SetCursorPos + mouse_event）→ `writeReply`（DeepSeek TTS「好，点好了。」）→ VoiceWake 播。只做**一次**点击，不验证点击后的目标状态，不包含删除/输入。
+- **回退**：wait/无把握/坐标越界/label不符/无模型/无图/任何异常→return false，原 `handleFile` 继续走 DSH（不会点）。日志 `fast-eye voice: ... fallback to DSH`。
+- **实测 1（回退也是好设计）**：设了个目标按钮窗口，但它在截图里其实没显示（进程窗口不可见，另查明）；发「点击目标按钮」→ 模型返回 wait → 日志 `no confident location, fallback to DSH` → DSH 原流程约 **12.75s / 7步**、错误1，通过 cua 自己找到并点到了按钮。证明失败时安全回到旧路。
+- **实测 2（启用快车道）**：当前 DSH 窗口中可见「阅读」。inbox 文本「点击阅读」→ **364ms首token / 423ms模型合计** 返回 `{"action":"click","x":392,"y":38,"label":"阅读"}` → 换算 `(784,76)` → `fast-eye voice: CLICKED ... total=555ms` → reply「好，点好了。」→ VoiceWake 20:20:15.718 收到、20:20:17.418 spoken。按 `tFinal`（1797510013382 = 20:20:13.382）算：**从 FINAL 到实际点击 911ms；到播完 4.04s**（其中模型首token364ms、点击合计555ms、之后TTS合成/播放约3.1s）。此前 DSH 同类点击要 >12s/多步；现在点击动作 <1s（不含等用户语音尾静音）。后续没有常驻抓屏/点击循环。
+- **注意**：正常使用需要说「点击阅读」「点一下某某按钮」等明确表达；其他任务（打开app等已有本地快路径；复杂任务）仍走 DSH。它不提供视觉连续反馈/多步闭环；只是**单次点击快车道**。用户若要求额外安全（例如禁止点击删除/发送）可再加词表；目前沿用语音会话 danger-full-access。两个点击源共用 `fastEyeRunning` 互斥，正常运行不会并行抓屏。
+
 ### 11.16 v32：把判停放宽，避免话说一半被截断（2026-12-17 19:55）
 
 - **用户反馈**：「我说话的时候，他有时候判断得太快了……我话还没说完，可能我中间稍微停了一下，他就立马截断了。」真实对话日志里也能看到：多数句子的 `endpoint=350ms`，包括一些末尾像是还没说完的转写（如19:16「不是你只能看到这么点屏幕吗？因为我的屏幕。」）。**这是 v29 的 350ms 早收尾太激进导致的，承认并修正。**
