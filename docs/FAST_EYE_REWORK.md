@@ -38,3 +38,9 @@
 - VoiceWake `StartFastEyeWatcher` 与 bridge one-shot capture 都改传 `--all-screens --width 1920 --height 1060`（比旧1280×720略高，仍保留两个屏；按3712:2048比例，避免旧1920×1140的纵向拉伸）。实测输出文件1920×1060，.meta `screenX=-1152,screenY=-153,screenWidth=3712,screenHeight=2048`；10Hz抓屏约73.6ms/帧（以前主屏1280约35ms）→ 10Hz下占CPU上升但可到。没有读取/发送任何测试截图内容到模型；临时真实截图已删除。
 - bridge三处坐标换算现在加屏幕原点：`sx = screenX + x*screenWidth/frameWidth`; `sy = screenY + y*screenHeight/frameHeight`。旧 `.meta` 无 screenX/Y 时回落0；旧主屏帧不受影响。`--window-action` 窗口枚举不受多屏影响（已拿全屏 union）。
 - 部署：build 0 errors，publish 后重启 VoiceWake **PID35336 (21:23:59)**、bridge reload。Fast 菜单仍禁用。**尚未在第二屏真实目标上端到端点击验证**；它是下一轮回归测试的一部分。
+
+## Round 4（2026-12-17 21:34）可重复的解析回归套件
+
+- 新增 `scripts/fast-eye-parse-regression.mjs`：抽取 **真实** `normalizeFastUtterance/normalizeFastTarget/parseFastVoiceIntent` 函数跑 15 条用例，不调用模型/不抓屏/不发音。覆盖上一轮全部真实失败句（A浏览器/age浏览器、把微信给我点出来、DBC harnessness、paperthink、deept等）、成功点击句、窗口最小化/退一下、以及“把音量调小”仍不误伤。
+- 本轮运行：**15/15 passed**（命令 `node scripts/fast-eye-parse-regression.mjs`）。测试用的 edge/wechat 别名与生产 DEFAULTS 一致（testConfig 里这两组名模拟当前配置）。
+- 这只是语法/路由层的回归，不是任务成功率。Fast 菜单仍禁用；点击验收阈值与多屏偏移的端到端测试、真实 CUA 成功率回归还没完成，不能宣称正式可用。
