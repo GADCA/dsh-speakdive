@@ -970,7 +970,7 @@ export async function apply(ctx, rawConfig) {
       } catch { /* no watcher (normal fast click): take one frame below */ }
       if (!usingLiveFrame) {
         child = spawn(captureExe, ['--out', latestPath, '--interval', '100', '--duration', '5000',
-          '--width', '1920', '--height', '1060', '--all-screens'], { windowsHide: true })
+          '--width', '1280', '--height', '720'], { windowsHide: true })
         child.on('error', () => { /* wait loop below will fail and fall back */ })
         let ready = false
         for (let i = 0; i < 50; i++) {

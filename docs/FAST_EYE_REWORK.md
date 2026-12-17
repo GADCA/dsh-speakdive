@@ -71,3 +71,12 @@
   → `fast-eye voice: no confident location, fallback to DSH` → `fast mode: fast path did not verify; fallback to DSH 1214 CUA (no fake success)`。**Fast 快路这次没有发出点击**（视觉模型在1920×1060双屏图里对可见的 Notepad「文件」菜单返回 wait）。
 - 回退日志：DSH turn42，**8 steps / 22.548s / firstText22.462s**，通过 `cua_run_code` 终于点开「文件」菜单并回「记事本的“文件”菜单已经点开了。」。→ 1214 CUA 兜底确实工作（成功），但**不是快**：22.5s；且 Fast 模式仍靠 DSH 才能做成。
 - 结论：端到端回归 1个案例：**快路失败(0/1)，CUA兜底成功(1/1)但耗时22.5s**；不满足“Fast 感”。多屏1920宽可能让模型看得更差（此前1280主屏能点「阅读」）。下一步应对比 1280主屏 / 1920主屏 / all-screens 对同一 Notepad「文件」的 grounding，并考虑截图缩回1280或先 active-screen；必要时增加 retry/模型判验收后的重试；Fast 菜单虽已开放但必须向用户说明当前体验未达标。
+
+## Round 8（2026-12-17 21:32）更正 Round7 并完成干净对照
+
+- **更正 Round7**：回看日志 DSH 曾写「唤起最小化的记事本」；Round8 还发现上轮遗留的 Notepad 窗口（`Start-Process notepad.exe` 返回的是启动器 PID，实际窗口进程不同，之前只杀了启动器）。因此 Round7 的“视觉模型连可见的『文件』都 wait、1920并屏所以更差”的结论**作废**——目标未确实可见。Round7 只保留可证实部分：快路 wait 后确实回退 DSH CUA，并在22.5s内完成。
+- 清理所有遗留 Notepad（21:20后启动的全部 Stop-Process）。**干净对照（VoiceWake停止/无 TTS/无自动续听）**：先经 `FastEyeCapture --window-action activate --query notepad` 把它提到前台（minimizedBefore=false），再 inbox「点击文件」：
+  - **1280×720 主屏 watcher** → `fast-eye voice: ... first=589ms total=756ms ... {"action":"click","x":55,"y":73,"label":"文件"}` → `VERIFY after click diff={"changedPct":25.1,...} afterMs=201` → `CLICKED screen=(110,146) total=888ms` → 写 reply「好，点好了。」（e2e=2514ms，包含TTS生成）。**第一次干净的 Fast 快路验收成功**。
+  - **1920×1060 all-screens watcher** 同一个可见 Notepad、同一句 → `first=883ms total=1012ms ... {"action":"wait"}` → 自动回退 DSH turn44，2 steps / 6.85s，回「文件菜单已经展开了。」→ **并屏快眼视觉变差是真实的；回退正常**。
+- **决定**：生产 watcher 和 bridge one-shot capture **回退主屏1280×720**（只去掉 `--all-screens` 调用和1920尺寸；`FastEyeCapture --all-screens` 能力保留、screenX/Y偏移保持）。多屏目标在 Fast 由 DSH CUA 处理，不靠并屏快眼。重启 VoiceWake **PID16124 (21:32:05)**、bridge reload；状态文件/live/Notepad/watcher 全部清理（最终 notepad_left=0, watcher=0）。
+- 当前实测小结（仍未完整）：干净可控案例 2个：1280主屏可见 Notepad「文件」快路成功（click 888ms，验后25.1%）；同案例并屏1920→wait→CUA 6.85s。尚未做真实麦克风多句成功率回归；没有达到正式门槛，**不标 complete**。下一轮该做完整回归表 + 用真实语音确认。
