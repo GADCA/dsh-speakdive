@@ -823,6 +823,14 @@ export async function apply(ctx, rawConfig) {
     return intent && intent.action === 'click' ? intent.target : null
   }
 
+  function readFastEyeModeState() {
+    try {
+      const rec = JSON.parse(fs.readFileSync(path.join(stateDir, 'fast-eye-mode.json'), 'utf8'))
+      if (rec?.active === true) return rec.mode === 'fast' ? 'fast' : 'daily'
+    } catch { /* no active mode */ }
+    return ''
+  }
+
   function runFastWindowHelper(exe, action, target) {
     return new Promise((resolve) => {
       let out = ''
@@ -1002,6 +1010,95 @@ export async function apply(ctx, rawConfig) {
       }
       fastEyeRunning = false
     }
+  }
+
+  // Fast 模式兜底：语法解析没命中的语音，也要全程留在 FastEye 一侧。
+  // 一帧 + deepseek-flash 直接返回 click / reply / wait，成功执行直接鼠标点击；绝不进入 DSH。
+  async function handleFastModeVoice(text, rec) {
+    if (fastEyeRunning) { log('fast-mode: busy with another fast action'); return false }
+    fastEyeRunning = true
+    try {
+      const captureExe = [
+        path.join(REPO_ROOT, 'dist', 'FastEyeCapture', 'FastEyeCapture.exe'),
+        path.join(REPO_ROOT, 'src', 'FastEyeCapture', 'bin', 'Release', 'net8.0-windows', 'FastEyeCapture.exe'),
+      ].find((p) => fs.existsSync(p))
+      if (!captureExe) throw new Error('FastEyeCapture.exe missing')
+      const dir = path.join(stateDir, 'fast-eye')
+      const livePath = path.join(dir, 'live.jpg')
+      const liveMeta = livePath + '.meta'
+      let meta = null
+      let bytes = null
+      for (let i = 0; i < 4 && !bytes; i++) {
+        try {
+          const st = fs.statSync(livePath)
+          if (Date.now() - st.mtimeMs < 1500) {
+            meta = JSON.parse(fs.readFileSync(liveMeta, 'utf8'))
+            bytes = fs.readFileSync(livePath)
+          }
+        } catch { /* watcher may be replacing the frame */ }
+        if (!bytes) await waitMs(25)
+      }
+      if (!bytes || !meta) throw new Error('no fresh live frame for Fast mode')
+      const attachments = ctx.get('attachments')
+      const llm = ctx.get('llm')
+      const sel = ctx.agents.get(state.sessionId)?.model?.current?.()
+      if (!attachments || !llm || !sel) throw new Error('model/attachments unavailable')
+      const ref = await attachments.saveImage({ data: bytes, mediaType: 'image/jpeg', name: 'fast-mode.jpg' })
+      const t0 = Date.now()
+      let textOut = ''
+      let first = 0
+      let usage = null
+      for await (const ch of llm.stream({
+        provider: sel.provider,
+        model: sel.model,
+        reasoningEffort: 'off',
+        maxTokens: 160,
+        temperature: 0,
+        system: '你是 Fast 模式的一步桌面操作器。你只负责根据当前主屏幕截图执行一个直接动作，不解释、不编造。只能返回一行 JSON。可选：{"action":"click","x":整数,"y":整数,"label":"目标原文"} → 点击截图里的目标中心；{"action":"reply","text":"给用户的极短回答"} → 不需要点击的问题；{"action":"wait"} → 没有看清/没有合适目标。坐标必须是当前截图像素(0..1279,0..719)。能从截图直接看到目标才 click；有风险或不确定就 wait。不要承诺多步或声称已执行。',
+        messages: [{ role: 'user', content: [
+          { type: 'text', text: `用户说：「${text}」。请给出这一个最直接的动作 JSON。` },
+          { type: 'image', attachment: ref },
+        ] }],
+        signal: new AbortController().signal,
+      })) {
+        if (ch?.type === 'text-delta') { if (!first) first = Date.now() - t0; textOut += ch.text }
+        else if (ch?.type === 'usage') usage = ch.usage
+      }
+      let obj = null
+      try {
+        const m = /\{[\s\S]*\}/.exec(textOut.trim())
+        obj = m ? JSON.parse(m[0]) : null
+      } catch { /* malformed -> reply fallback below */ }
+      log(`fast-mode voice: text=${JSON.stringify(text)} first=${first}ms total=${Date.now() - t0}ms usage=${JSON.stringify(usage)} reply=${JSON.stringify(textOut.trim().slice(0, 220))}`)
+      if (obj?.action === 'reply' && String(obj.text || '').trim()) {
+        await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: String(obj.text).trim().slice(0, 200), t0, tEnd: Date.now(), finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+        return true
+      }
+      if (obj?.action === 'click' && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y)) &&
+          Number(obj.x) >= 0 && Number(obj.x) < Number(meta.frameWidth) && Number(obj.y) >= 0 && Number(obj.y) < Number(meta.frameHeight)) {
+        const sx = Math.round(Number(obj.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
+        const sy = Math.round(Number(obj.y) * Number(meta.screenHeight) / Number(meta.frameHeight))
+        await new Promise((resolve, reject) => {
+          const cp = spawn(captureExe, ['--click', String(sx), String(sy)], { windowsHide: true })
+          const timer = setTimeout(() => { try { cp.kill() } catch { } reject(new Error('click helper timeout')) }, 3000)
+          cp.once('error', (e) => { clearTimeout(timer); reject(e) })
+          cp.once('exit', (code) => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error('click helper exit ' + code)) })
+        })
+        const tEnd = Date.now()
+        log(`fast-mode voice: CLICKED x=${sx} y=${sy} label=${JSON.stringify(String(obj.label || ''))} total=${tEnd - t0}ms`)
+        await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: '好，点好了。', t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+        return true
+      }
+      await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: '我没看清要点的东西，再说一次吧。', t0, tEnd: Date.now(), finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+      return true
+    } catch (e) {
+      log('fast-mode voice failed: ' + (e?.stack || e))
+      try {
+        const t = Date.now()
+        await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: 'Fast 模式这次没看清，再说一次吧。', t0: t, tEnd: t, finalAt: Number(rec?.tFinal) || t, prefetches: [] })
+      } catch { /* ignore */ }
+      return true
+    } finally { fastEyeRunning = false }
   }
 
   function localReply(text, durationMs) {
@@ -1402,7 +1499,8 @@ export async function apply(ctx, rawConfig) {
     }
 
     // —— FastEye 快车道：明说“点击 X”时用一帧视觉定位 + Win32 点击，直接回话 ——
-    if (config.fastEyeVoice !== false) {
+    const fastEyeMode = readFastEyeModeState()
+    if (config.fastEyeVoice !== false || fastEyeMode === 'fast') {
       const fastHandled = await handleFastEyeVoiceClick(text, rec)
       if (fastHandled) {
         state.processed.push(fileName)
@@ -1426,6 +1524,29 @@ export async function apply(ctx, rawConfig) {
         try { fs.renameSync(full, path.join(deliveredDir, fileName)) } catch (e) { log('archive delivered file failed: ' + e.message) }
         return
       }
+    }
+
+    // —— Fast 模式：上面语法快路没命中的，也全程留在 FastEye（单帧模型 → 直接鼠标），
+    // 绝不进入 DSH computer use。做不到就回一句没看清，让用户再说，不让 DSH 接管。 ——
+    if (fastEyeMode === 'fast') {
+      const fastModeHandled = await handleFastModeVoice(text, rec)
+      if (!fastModeHandled) {
+        try {
+          await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: '快眼正在忙，稍后再说一次吧。', t0: Date.now(), tEnd: Date.now(), finalAt: Number(rec?.tFinal) || Date.now(), prefetches: [] })
+        } catch { /* ignore */ }
+      }
+      state.processed.push(fileName)
+      if (state.processed.length > 1000) state.processed = state.processed.slice(-500)
+      const out = {
+        at: new Date().toISOString(), file: fileName, text, status: 'delivered', error: null,
+        sessionId: state.sessionId || null, requestId: 'voice-wake:' + fileName, ts: rec?.ts ?? null,
+        effort: 'fast-mode', recalled: [], fastEye: true, fastMode: true,
+      }
+      state.lastDelivery = out
+      saveState()
+      deliveryOut(out)
+      try { fs.renameSync(full, path.join(deliveredDir, fileName)) } catch (e) { log('archive delivered file failed: ' + e.message) }
+      return
     }
 
     // 同一个 inbox 文件 → 同一个 requestId：即使重试/崩溃重启，session-controller 也会按

@@ -18,6 +18,7 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _coexistItem;
     private readonly ToolStripMenuItem _autostartItem;
     private readonly ToolStripMenuItem _fastEyeItem;
+    private readonly ToolStripMenuItem _fastModeItem;
     private readonly ToolStripMenuItem _statusItem;
     private readonly System.Windows.Forms.Timer _resetStatus = new() { Interval = 1500 };
     private readonly System.Windows.Forms.Timer _bridgePoll = new() { Interval = 100 };
@@ -43,6 +44,7 @@ internal sealed class TrayContext : ApplicationContext
     private int _listenMuteEpoch;
     private bool _fastEyeModeArmed;
     private bool _fastEyeActive;
+    private string _fastEyeModeKind = "";
     private System.Diagnostics.Process? _fastEyeCapture;
     private string _fastEyeLivePath = "";
     private string _fastEyeMetaPath = "";
@@ -71,9 +73,12 @@ internal sealed class TrayContext : ApplicationContext
             UpdateStatusText();
         };
         _coexistItem.ToolTipText = "默认开启：WASAPI 共享模式，不抢麦、不暂停；闪电说/录屏/会议占用麦克风时 KWS 照常只听唤醒词。取消勾选 = 旧版让路（不推荐）。";
-        _fastEyeItem = new ToolStripMenuItem("Fast eye 模式（持续看屏 · 连续指令）") { CheckOnClick = true };
-        _fastEyeItem.ToolTipText = "勾选后，第一次唤醒起持续以10Hz看主屏幕，回复后保持续听（不说唤醒词），直到说「好的，停止吧」自动取消。";
+        _fastEyeItem = new ToolStripMenuItem("日常模式（Fast eye 看屏 · 连续指令）") { CheckOnClick = true };
+        _fastEyeItem.ToolTipText = "日常：第一次唤醒起持续以10Hz看主屏并连续续听；点击/窗口类走快路，其他复杂任务仍交给 DSH computer use。说「好的，停止吧」结束。";
         _fastEyeItem.Click += (_, _) => OnFastEyeMenuClick();
+        _fastModeItem = new ToolStripMenuItem("Fast 模式（全程快眼 · 直接鼠标）") { CheckOnClick = true };
+        _fastModeItem.ToolTipText = "Fast：唤醒后全程 FastEye——所有指令都不交给 DSH computer use；直接单帧视觉点击或本地窗口操作。适合“看见就点”的简单命令。说「好的，停止吧」结束。";
+        _fastModeItem.Click += (_, _) => OnFastModeMenuClick();
         _autostartItem = new ToolStripMenuItem("开机自启") { CheckOnClick = true };
         _autostartItem.Checked = Autostart.IsEnabled();
         _autostartItem.Click += (_, _) => SetAutostart(_autostartItem.Checked);
@@ -96,6 +101,7 @@ internal sealed class TrayContext : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(_pauseItem);
         _menu.Items.Add(_fastEyeItem);
+        _menu.Items.Add(_fastModeItem);
         _menu.Items.Add(_coexistItem);
         _menu.Items.Add(testItem);
         _menu.Items.Add(_autostartItem);
@@ -124,6 +130,7 @@ internal sealed class TrayContext : ApplicationContext
 
         Directory.CreateDirectory(AppPaths.DataDir);
         Directory.CreateDirectory(AppPaths.LogDir);
+        try { File.Delete(FastEyeModeStatePath); } catch { }
 
         if (_settings.TtsEnabled)
         {
@@ -656,18 +663,19 @@ internal sealed class TrayContext : ApplicationContext
     private void UpdateStatusText(string? detail = null)
     {
         string s;
+        string fastLabel = _fastEyeModeKind == "fast" ? "Fast" : "日常";
         switch (_state)
         {
             case EngineState.Listening:
                 s = _fastEyeModeArmed
-                    ? $"● Fast eye 待唤醒 — 说「{_settings.WakeWord}」开始连续看屏"
+                    ? $"● {fastLabel}模式待唤醒 — 说「{_settings.WakeWord}」开始连续看屏"
                     : $"● 监听中 — 说「{_settings.WakeWord}」" + (_settings.YieldToOtherMicApps ? "" : "（共享麦克风）");
                 break;
             case EngineState.Woken:
                 if (_fastEyeActive)
                     s = _engine.FollowUpActive
-                        ? "Fast eye 续听中 — 直接说，说「好的，停止吧」结束"
-                        : "Fast eye 正在聆听…";
+                        ? $"{fastLabel}模式续听中 — 直接说，说「好的，停止吧」结束"
+                        : $"{fastLabel}模式正在聆听…";
                 else
                     s = _engine.FollowUpActive
                         ? $"续听中 — 直接说，不用唤醒（{Math.Max(1, _settings.FollowUpWaitMs) / 1000.0:0.#} 秒）"
@@ -714,20 +722,48 @@ internal sealed class TrayContext : ApplicationContext
         _pauseItem.Text = _engine.UserPaused ? "继续监听" : "暂停监听";
     }
 
-    // ---- Fast eye mode: armed in tray, starts on first wake, stays until stop phrase ----
+    // ---- Fast eye modes: armed in tray, start on first wake, stay until stop phrase ----
+    private static string FastEyeModeStatePath => Path.Combine(AppPaths.DataDir, "voice-bridge", "fast-eye-mode.json");
+
+    private void WriteFastEyeModeState()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(FastEyeModeStatePath)!);
+            if (_fastEyeActive)
+                File.WriteAllText(FastEyeModeStatePath,
+                    JsonSerializer.Serialize(new { mode = _fastEyeModeKind, active = true, at = DateTime.UtcNow.ToString("o") }),
+                    new UTF8Encoding(false));
+            else if (File.Exists(FastEyeModeStatePath)) File.Delete(FastEyeModeStatePath);
+        }
+        catch (Exception ex) { Log.Warn("fast-eye state write failed: " + ex.Message); }
+    }
+
     private void OnFastEyeMenuClick()
     {
-        if (_fastEyeItem.Checked)
-        {
-            _fastEyeModeArmed = true;
-            Log.Info("fast-eye mode: ARMED — next wake starts continuous 10Hz screen + continuous voice");
-            _overlay.ShowNotice("Fast eye 模式已开：唤醒后持续看屏；说「好的，停止吧」结束。");
-            UpdateStatusText();
-        }
-        else
-        {
-            StopFastEyeMode("menu unchecked");
-        }
+        if (_fastEyeItem.Checked) ArmFastEyeMode("daily");
+        else if (_fastEyeModeKind == "daily") StopFastEyeMode("daily menu unchecked");
+    }
+
+    private void OnFastModeMenuClick()
+    {
+        if (_fastModeItem.Checked) ArmFastEyeMode("fast");
+        else if (_fastEyeModeKind == "fast") StopFastEyeMode("Fast menu unchecked");
+    }
+
+    private void ArmFastEyeMode(string kind)
+    {
+        if (_fastEyeActive || _fastEyeModeArmed) StopFastEyeMode("switch mode");
+        _fastEyeModeKind = kind;
+        _fastEyeModeArmed = true;
+        _fastEyeItem.Checked = kind == "daily";
+        _fastModeItem.Checked = kind == "fast";
+        string label = kind == "fast" ? "Fast" : "日常";
+        Log.Info($"fast-eye mode: {kind} ARMED — next wake starts continuous 10Hz screen + continuous voice");
+        _overlay.ShowNotice(kind == "fast"
+            ? "Fast 模式已开：唤醒后全程 FastEye，直接鼠标/窗口快操作；说「好的，停止吧」结束。"
+            : "日常模式已开：唤醒后持续看屏、连续听；复杂任务仍交给 DSH；说「好的，停止吧」结束。");
+        UpdateStatusText();
     }
 
     private void EnsureFastEyeActiveFromWake()
@@ -736,7 +772,8 @@ internal sealed class TrayContext : ApplicationContext
         _fastEyeActive = true;
         _engine.SetFastEyeMode(true);
         StartFastEyeWatcher();
-        Log.Info("fast-eye mode: ACTIVE after wake — 10Hz primary-screen watcher + continuous voice until stop phrase");
+        WriteFastEyeModeState();
+        Log.Info($"fast-eye mode: {(_fastEyeModeKind == "fast" ? "fast" : "daily")} ACTIVE after wake — 10Hz primary-screen watcher + continuous voice until stop phrase");
     }
 
     private void StartFastEyeWatcher()
@@ -802,12 +839,15 @@ internal sealed class TrayContext : ApplicationContext
     {
         bool was = _fastEyeActive || _fastEyeModeArmed;
         if (!was) return;
+        string previousKind = _fastEyeModeKind;
         _fastEyeModeArmed = false;
         _fastEyeActive = false;
+        _fastEyeModeKind = "";
         try { _engine.SetFastEyeMode(false); } catch { }
         StopFastEyeWatcher();
-        try { if (_fastEyeItem.Checked) _fastEyeItem.Checked = false; } catch { }
-        Log.Info("fast-eye mode: OFF (" + reason + ")");
+        try { _fastEyeItem.Checked = false; _fastModeItem.Checked = false; } catch { }
+        WriteFastEyeModeState();
+        Log.Info("fast-eye mode: OFF (" + reason + ", was=" + previousKind + ")");
         UpdateStatusText();
     }
 

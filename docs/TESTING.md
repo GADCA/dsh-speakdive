@@ -521,3 +521,13 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
   - 端到端 inbox + 我们启动的临时 Notepad（20:50:48/20:53）：`fast-eye window: minimize "notepad" elapsed=86ms ... minimizedAfter=true` →「好，最小化了。」e2e=1394ms（含TTS）；`activate ... 110ms ... minimizedBefore=true minimizedAfter=false` →「好，打开了。」e2e=1289ms。证明窗口动作无模型也准确，快于此前 DSH 3.4–4.9s。
 - **覆盖边界**：非“单击/窗口操作”的复杂任务（菜单、输入、跨窗口多步）仍走 DSH；中英别名没做（“记事本”vs标题“Notepad”仍不匹配）；“退一下”只最小化当前前台，不是撤销。别把“FastEye mode enabled”说成全部操作走直接鼠标。
 - **测试事故**：用 inbox 驱动普通语音快路后，VoiceWake 的回复自动续听5s窗把用户在旁边的说话（「没事，没跟你说话，你退下吧。」「拜拜。」等）当成指令送进 DSH（turn37–39）；用户说“拜拜”命中 stop word 后结束。已停止inbox测试，关闭测试Notepad；VoiceWake回到普通监听。**以后不要向正在使用的当前会话投 inbox 测试消息**（它无法区分测试与会话正常续听）；在用户在场时只用不产生自动续听/发声的离线selftest。
+
+### 11.20 v36：新增「Fast 模式」（全程快眼、不走 DSH）；原模式改名「日常模式」（2026-12-17 21:00）
+
+- **用户要求**：再开一个叫 **Fast** 的模式，点开之后全部语音指令走 FastEye + 直接鼠标（他一般就是看到就让“直接点”，没有复杂操作）；当前那个模式变成更日常的“日常模式”。
+- **托盘**：`_fastEyeItem` 文字改为 **「日常模式（Fast eye 看屏 · 连续指令）」**，新 `_fastModeItem` = **「Fast 模式（全程快眼 · 直接鼠标）」**；CheckOnClick 互斥。`_fastEyeModeKind`=`daily`/`fast`，`ArmFastEyeMode(kind)` 先 Stop 旧 mode 再 armed，第一次 Woken 一律 `EnsureFastEyeActiveFromWake()`（10Hz watcher + VAD1800/1300 + 无超时 follow-up）。Stop（停止语/菜单/暂停/退出）清两个勾选。
+- **模式状态文件**：active 时 VoiceWake 写 `data\voice-bridge\fast-eye-mode.json`（`mode,active,at`），inactive/switch/exit 删除，TrayContext 启动也删旧；bridge `readFastEyeModeState()` 只在 `fast` 时进入 Fast 路由。
+- **Fast 法**：`handleFile` 先走 localFastOpen（本地开 app，0 token、不走DSH）和 `handleFastEyeVoiceClick`（自然点击/窗口快操作）；若 `fast` 且仍没接住 → `handleFastModeVoice`：live.jpg(≤1500ms) + `deepseek-flash`(off,maxTokens160,temp0) 一行 JSON `click|reply|wait`；click→坐标验证/缩放→`FastEyeCapture --click`；reply→原话；wait/坏输出/异常→固定「没看清」reply。**Fast 分支无论成功失败都 return，绝不落到 DSH**。窗口最小化/最大化/激活/退一下等已在 `handleFastEyeVoiceClick` 无模型直做（86–110ms）。planner 是一步，不是多步多工具 agent 循环；复杂任务在 Fast 会回“没看清”而不自动回退 DSH。
+- **测试方式**：为避免再次被自动续听录到现场说话，**测试期间让 VoiceWake 保持停止**。手动启动同参 `FastEyeCapture` watcher，写状态文件 `{"mode":"fast","active":true}`，发一条不命中语法的 inbox「现在看一下我的屏幕，告诉我是什么软件」→ bridge 日志 `fast-mode voice: ... first=807ms total=1096ms usage={inputTokens:904,outputTokens:38,...} reply={"action":"reply","text":"当前屏幕显示的是 PaperThink（…）…"}`；同一时间线**没有 `turn N start`/DSH**，证明是单帧快 planner。然后杀 watcher/删状态文件、启动 VoiceWake PID6228 (20:59:42)；启动后读 reply id 抑制旧 reply，没有重播也没有自动续听。没有新的 unintended voice turn。
+- **未验证**：托盘菜单手工点 Fast → 第一次唤醒 → 状态文件写入这条 UI 链（systemInput=false），需用户实际试；Fast planner 的 click 分支没真实执行（只测了 unmatched→reply），但使用与既有已验证的 `FastEyeCapture --click` 同样的验证+换算。用户首次用 Fast 建议从「点击阅读」这类安全目标开始。
+- **回滚**：当前上一个已推送版本为 `901cef8`（窗口快操作修复），之前 `d628ea4`（Fast eye 日常模式 v34）。本次新的 tag 待提交后补。

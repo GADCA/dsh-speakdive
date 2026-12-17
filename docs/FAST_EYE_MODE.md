@@ -92,3 +92,33 @@
 - 端到端（inbox，Notepad 测试窗）：「把notepad最小化」→ `fast-eye window: minimize "notepad" elapsed=86ms result.ok=true minimizedAfter=true` → reply「好，最小化了。」e2e=1394ms（含 TTS 合成）；「点开notepad」→ `activate ... elapsed=110ms ... minimizedBefore=true minimizedAfter=false` →「好，打开了。」e2e=1289ms。相比刚才 DSH 3.4–4.9s 的模型时间，窗口动作本身 0.09–0.11s。
 - **尚未覆盖**：更复杂的任务（找菜单、输入文字、点击非点击类多步）仍走 DSH；`退一下` 仅最小化当前前台窗口（不是“撤销操作”）；中文“记事本”窗口标题是英文 “Notepad”，本模糊匹配未做中英应用别名词表（说“打开记事本”之前仍会走 localFastOpen/DSH）。**不能声称全部操作都改走鼠标。**
 - **测试失误记录**：这次用 inbox 直接驱动 VoiceWake 的普通（非 FastEye）快路后，回复完的 5 秒自动续听窗把用户在旁边说的话也当成指令送给了 DSH（turn37–39，包括“没事，没跟你说话，你退下吧。”）；用户说“拜拜。”命中 stop word 退出。之后立即停止 inbox 测试、关了测试 Notepad，VoiceWake 回普通监听。教训：**不要对运行中的当前语音会话发 inbox 测试消息；会留下自动续听窗并误收现场语音**。
+
+## 21:00 新增 Fast 模式（全程快眼 · 直接鼠标）；原模式改名“日常模式”
+
+托盘现在有两个互斥的模式勾选项：
+
+- **`Fast 模式（全程快眼 · 直接鼠标）`**：用户说的“我要的 Fast”。第一次唤醒进入 ACTIVE 后，**该模式的任何语音指令都不再投给 DSH computer use**；要么直接鼠标/窗口快操作，要么单帧 `deepseek-flash` 给出 click/reply/wait。找不到就回一句“没看清”，不会再让 DSH 接管。
+- **`日常模式（Fast eye 看屏 · 连续指令）`**：原 Fast eye 模式改名；仍保留复杂任务回退 DSH。
+
+两者共用同一套 FastEye 会话底座（第一次唤醒→10Hz watcher→`live.jpg`→连续无超时续听→VAD 1800/1300→「好的，停止吧」停止→取消勾选）。`_fastEyeModeKind` 区分 `daily`/`fast`，`ArmFastEyeMode` 互斥切换（点另一个模式会先停止旧的重新待命）；首次 Woken 时 `EnsureFastEyeActiveFromWake()`。
+
+### 状态文件（VoiceWake → bridge）
+
+- TrayContext 在 `_fastEyeActive` 时写 `data\voice-bridge\fast-eye-mode.json`：`{"mode":"fast"|"daily","active":true,"at":"…"}`；Stop/退出/切换/未激活时删除。启动时也会删旧文件避免崩溃残留。
+- bridge `readFastEyeModeState()`：读到 `fast` 就走 Fast 模式路由。
+
+### bridge 路由
+
+- `handleFile` 的本地 app 快路（0 token，比如“打开微信”）仍先跑，这也不走 DSH。
+- 接着 `handleFastEyeVoiceClick`：支持我们补强过的自然点击/窗口操作（`把X最小化/点开X/退一下`等）。
+- 若前一步没接住且状态=`fast`：调用 **`handleFastModeVoice(text, rec)`** —— 复用 `live.jpg`（要求 mtime<1500ms）→ `ctx.llm.stream(deepseek-flash, reasoningEffort:off, maxTokens:160, temperature:0)` 给“一帧 + 用户原话 → `{"action":"click","x":…,"y":…,"label":"…"}` 或 `{"action":"reply","text":"…"}` 或 `{"action":"wait"}`” → click 坐标验证并按 `.meta` 换算后 `FastEyeCapture --click sx sy`；reply 直接回。
+- **Fast 模式绝不往下走 DSH**：`handleFastModeVoice` 成功/失败（无帧、模型 wait、JSON坏、坐标越界等）都写 reply（失败话术「我没看清要点的东西，再说一次吧。」/「Fast 模式这次没看清，再说一次吧。」）并 return。`fastEyeRunning` 互斥仍保护。
+- 局限：planner 是**一步**（不会像 DSH 那样多条工具/多截图闭环）；用户要求“直接看就点”的简单指令可覆盖，复杂任务在 Fast 模式会得到“没看清”而不会自动改用 DSH。
+
+### 验证
+
+- `dotnet build VoiceWake` 0 errors + publish；VoiceWake重启 PID6228 (20:59:42)。重启时已经删掉旧状态文件。
+- 为防再次把用户现场说话带入自动续听，**这次测试期间停在 VoiceWake 未启动状态**（避免 TTS/follow-up）: 手动起 `FastEyeCapture` watcher + 写状态文件 `{"mode":"fast","active":true}` + inbox 一条**不命中语法**的句子「现在看一下我的屏幕，告诉我是什么软件」→ 日志：
+  `fast-mode voice: text="现在看一下我的屏幕，告诉我是什么软件" first=807ms total=1096ms usage={"inputTokens":904,"outputTokens":38,...} reply={"action":"reply","text":"当前屏幕显示的是 PaperThink（…）…"}`；
+  同时 bridge 时间线里 **没有 `turn N start` / DSH**。证明 Fast 模式在语法没命中时会调用单帧 fast planner 而不是 computer use。然后手动杀 watcher/删状态文件，启动 VoiceWake；启动后读到最后 reply id，没有重播测试 reply，也没有自动续听。
+- 未用系统托盘鼠标完整点击验证“勾选 Fast → 第一次唤醒 → ACTIVE 写状态文件”（CUA systemInput=false）；代码编译/状态写删逻辑已审过。其具体 Fast click 分支沿用之前已实测的强制换算+`--click` 方式；新的 planner click 分支这次没有真实点击测试（只测了 unmatched→reply 这条分支）。**用户首次用 Fast 模式试时请从「点击阅读」这类安全目标开始**。
