@@ -768,24 +768,93 @@ export async function apply(ctx, rawConfig) {
   }
 
   // —— FastEye 快车道：把明说的“点击 X”交给一帧视觉定位 + 本地点击，绕过 DSH agent 循环 ——
-  function parseFastClickVoice(text) {
+  function normalizeFastUtterance(text) {
     let t = String(text || '').trim()
     t = t.replace(/^[\s“”"'「」]+|[\s。.!！?？~～]+$/g, '')
-    t = t.replace(/^(?:请|麻烦你?|帮我|帮忙|给我|能不能|可以)?\s*/, '')
+    t = t.replace(/^(?:你好)?小[yi一姨艺医][，,。\s]*/i, '')
+    t = t.replace(/^(?:好的?|很好|好了|行吧?|嗯|对|行)[，,。！!\s]*/g, '')
+    t = t.replace(/^(?:你|您)?\s*(?:现在)?\s*(?:在)?\s*(?:再)?\s*(?:帮我|帮忙|给我|麻烦你?|请)?\s*/, '')
     t = t.replace(/^快速(?:模式)?\s*[，,：:\s]*/, '')
-    t = t.replace(/^[\s,，]+/, '')
-    const m = /^(?:点击|点开|点一下|点|按一下|按下|选中|选择|click)(?:一下)?\s*(?:屏幕上的|屏幕里|画面上的|页面上的)?\s*(.+)$/i.exec(t)
-    if (!m) return null
-    let target = m[1].trim().replace(/^[「『“"']+|[」』”"']+$/g, '').trim()
-    target = target.replace(/[。.!！?？]+$/g, '').trim()
+    t = t.replace(/^(?:再|也|来)\s*/, '')
+    return t.trim()
+  }
+
+  function normalizeFastTarget(target) {
+    let t = String(target || '').trim().replace(/^[「『“"']+|[」』”"']+$/g, '').trim()
+    t = t.replace(/^(?:我(?:的|下面的|上面的|下面那个|上面那个|现在的|正在用的|刚才的|那个)|这个|那个|屏幕上的|屏幕里的|当前(?:的)?|界面上的?|窗口里的?)+/g, '')
+    t = t.replace(/[。.!！?？]+$/g, '').trim()
+    return t
+  }
+
+  // 自然表达 → 本地快动作。先支持“点击/点开/打开/最小化/最大化/恢复/激活”，
+  // 其他任务原样回退 DSH。
+  function parseFastVoiceIntent(text) {
+    const t = normalizeFastUtterance(text)
+    if (!t) return null
+    const verbs = '(点击|点一下|点开|点|按一下|按下|选中|选择|click|最小化|最大化|恢复|打开|激活|切到|显示|唤起)'
+    let m = new RegExp('^(?:去\\s*)?' + verbs + '(?:一下)?\\s*(.+)$', 'i').exec(t)
+    let verb = m ? m[1].toLowerCase() : ''
+    let target = m ? m[2] : ''
+    if (!verb) {
+      m = new RegExp('^(?:把|将)(.+?)(?:也)?\\s*(?:给|帮我)?\\s*' + verbs + '(?:一下|吧|呗)?$', 'i').exec(t)
+      if (m) { target = m[1]; verb = m[2].toLowerCase() }
+    }
+    if (!verb) {
+      m = new RegExp('^(.+?)(?:也)?\\s*' + verbs + '(?:一下|吧|呗)?$', 'i').exec(t)
+      if (m) { target = m[1]; verb = m[2].toLowerCase() }
+    }
+    if (!verb) {
+      if (/^(?:你)?(?:先|再)?\s*(?:退一下|退下|退吧|退回去|退了吧|回去吧?|回去|返回去吧?)(?:吧|呗|了)?$/.test(t))
+        return { verb: '退一下', action: 'minimize_foreground', target: 'foreground' }
+      return null
+    }
+    target = normalizeFastTarget(target)
     if (!target || target.length > 80) return null
-    return target
+    let action = 'click'
+    if (verb === '点开' || verb === '打开') action = 'open'
+    else if (verb === '最小化') action = 'minimize'
+    else if (verb === '最大化') action = 'maximize'
+    else if (['恢复', '激活', '切到', '显示', '唤起'].includes(verb)) action = 'activate'
+    return { verb, action, target }
+  }
+
+  function parseFastClickVoice(text) {
+    const intent = parseFastVoiceIntent(text)
+    return intent && intent.action === 'click' ? intent.target : null
+  }
+
+  function runFastWindowHelper(exe, action, target) {
+    return new Promise((resolve) => {
+      let out = ''
+      let done = false
+      let cp
+      try { cp = spawn(exe, ['--window-action', action, '--query', target], { windowsHide: true }) }
+      catch (e) { resolve({ ok: false, error: String(e?.message || e) }); return }
+      const finish = (v) => { if (done) return; done = true; clearTimeout(timer); resolve(v) }
+      const timer = setTimeout(() => { try { cp.kill() } catch { } finish({ ok: false, error: 'window helper timeout' }) }, 3000)
+      out = ''
+      cp.stdout?.setEncoding('utf8')
+      cp.stderr?.setEncoding('utf8')
+      cp.stdout?.on('data', (d) => { out += d })
+      cp.once('error', (e) => finish({ ok: false, error: String(e?.message || e) }))
+      cp.once('exit', (code) => {
+        let obj = null
+        try {
+          const line = out.trim().split(/\r?\n/).filter(Boolean).pop()
+          obj = line ? JSON.parse(line) : null
+        } catch { /* ignore */ }
+        if (!obj) obj = { ok: false, error: 'bad window helper output: ' + out.slice(0, 200) }
+        if (code !== 0) obj.ok = false
+        finish(obj)
+      })
+    })
   }
 
   async function handleFastEyeVoiceClick(text, rec) {
     if (config.fastEyeVoice === false || !state.sessionId) return false
-    const target = parseFastClickVoice(text)
-    if (!target) return false
+    const intent = parseFastVoiceIntent(text)
+    if (!intent) return false
+    const target = intent.target
     if (fastEyeRunning) { log('fast-eye voice: busy, fallback to DSH'); return false }
     fastEyeRunning = true
     const dir = path.join(stateDir, 'fast-eye')
@@ -800,6 +869,34 @@ export async function apply(ctx, rawConfig) {
         path.join(REPO_ROOT, 'src', 'FastEyeCapture', 'bin', 'Release', 'net8.0-windows', 'FastEyeCapture.exe'),
       ].find((p) => fs.existsSync(p))
       if (!captureExe) throw new Error('FastEyeCapture.exe missing')
+
+      // 窗口级操作不用模型/截图：按窗口标题/进程名的模糊匹配直接最小化/最大化/激活。
+      if (intent.action === 'minimize' || intent.action === 'maximize' || intent.action === 'activate' || intent.action === 'minimize_foreground') {
+        const t0 = Date.now()
+        const helperAction = intent.action === 'minimize_foreground' ? 'minimize-foreground' : intent.action
+        const wr = await runFastWindowHelper(captureExe, helperAction, intent.action === 'minimize_foreground' ? '' : target)
+        if (!wr.ok) { log(`fast-eye window: ${intent.action} ${JSON.stringify(target)} no confident match, fallback to DSH: ${JSON.stringify(wr)}`); return false }
+        const tEnd = Date.now()
+        log(`fast-eye window: ${intent.action} ${JSON.stringify(target)} elapsed=${tEnd - t0}ms result=${JSON.stringify(wr)}`)
+        const ack = intent.action === 'minimize' ? '好，最小化了。' : intent.action === 'maximize' ? '好，最大化了。'
+          : intent.action === 'minimize_foreground' ? '好，收起来了。' : '好，切到那个窗口了。'
+        await writeReply({ turn: 'fast-window', effort: 'fast-eye', lastText: ack, t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+        return true
+      }
+
+      // “点开/打开 X”：先当作已存在窗口的恢复/激活（比截图点击快）；找不到才继续视觉点击。
+      if (intent.action === 'open') {
+        const t0 = Date.now()
+        const wr = await runFastWindowHelper(captureExe, 'activate', target)
+        if (wr.ok) {
+          const tEnd = Date.now()
+          log(`fast-eye window: activate ${JSON.stringify(target)} elapsed=${tEnd - t0}ms result=${JSON.stringify(wr)}`)
+          await writeReply({ turn: 'fast-window', effort: 'fast-eye', lastText: '好，打开了。', t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+          return true
+        }
+        log(`fast-eye open: no existing window matched ${JSON.stringify(target)}, try single-frame click: ${JSON.stringify(wr)}`)
+      }
+
       // Fast eye mode keeps a 10Hz watcher writing live.jpg while armed/active.
       // Reuse its newest frame (zero capture start-up); otherwise take one frame ourselves.
       const livePath = path.join(dir, 'live.jpg')
@@ -877,7 +974,7 @@ export async function apply(ctx, rawConfig) {
       const validClick = action?.action === 'click' && Number.isFinite(Number(action.x)) && Number.isFinite(Number(action.y)) &&
         Number(action.x) >= 0 && Number(action.x) < Number(meta.frameWidth) && Number(action.y) >= 0 && Number(action.y) < Number(meta.frameHeight) &&
         a && b && (a.includes(b) || b.includes(a) || common >= Math.min(2, b.length))
-      log(`fast-eye voice: target=${JSON.stringify(target)} first=${first}ms total=${Date.now() - t0}ms ${usingLiveFrame ? 'frame=live' : 'frame=oneshot'} usage=${JSON.stringify(usage)} text=${JSON.stringify(textOut.trim().slice(0, 220))}`)
+      log(`fast-eye voice: verb=${intent.verb} target=${JSON.stringify(target)} first=${first}ms total=${Date.now() - t0}ms ${usingLiveFrame ? 'frame=live' : 'frame=oneshot'} usage=${JSON.stringify(usage)} text=${JSON.stringify(textOut.trim().slice(0, 220))}`)
       if (!validClick) { log('fast-eye voice: no confident location, fallback to DSH'); return false }
       const sx = Math.round(Number(action.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
       const sy = Math.round(Number(action.y) * Number(meta.screenHeight) / Number(meta.frameHeight))

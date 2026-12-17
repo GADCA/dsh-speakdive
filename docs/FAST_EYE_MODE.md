@@ -65,3 +65,30 @@
 - 上一个已验证版本：**tag `pre-fast-eye-mode-20261217` = commit `97e6609`**（语音点击快车道、无 Fast Eye 模式）。
 - 更早只读原型：`pre-fast-eye-live-20261217` = `2131446`。
 - 模式提交后若 tray 菜单异常：`git checkout pre-fast-eye-mode-20261217` 后重新 publish + 重启 VoiceWake 即可回到没有 Fast Eye 模式的版本。
+
+## 20:48 复盘：为什么用户看到还是 computer use，以及 20:50 的补强
+
+日志证明用户确实成功启用了模式并把连续语音走通了：`20:40:28 fast-eye mode: ARMED` → `20:40:34 voice engine: fast-eye mode -> ON` + `10Hz watcher started pid=11216` → 之后 5 次 `fast-eye: persistent follow-up -> listening (no timeout)` → 到 `20:42:04` 用户手动取消勾选 `fast-eye mode: OFF (menu unchecked)`。模式本身已生效。
+
+但**快车道当时只接受“句首 点击/点一下/… + 目标”**。用户实际说的是：
+
+| 时间 | ASR 文本 | 旧版行为 |
+|---|---|---|
+| 20:40:38 | 点开我下面的微信。 | 命中旧 click parser，但把「我下面的微信」整个当目标；视觉模型返回 `wait`（679ms首token/723ms），**回退 DSH** |
+| 20:40:56 | 把我的DBC harnessney最小化。 | 不以点击动词开头 → 不命中 → DSH（4.1s） |
+| 20:41:08 | 再把我的paperthink最小化。 | 不命中 → DSH（4.5s） |
+| 20:41:22 | 你现在在点开我的paperthink。 | 前缀“你现在在”挡掉 → 不命中 → DSH（4.7s） |
+| 20:41:37 | 很好，你再把我的deept也点开。 | 嘴碎前缀 + 宾语在前 → 不命中 → DSH（3.4s） |
+| 20:41:51 | 好的，你退一下吧。 | 不是点击句 → 不命中 → DSH（4.9s） |
+
+**结论：`fast-eye mode` 管的是“持续看屏 + 连续续听 + 放宽 VAD”；真正绕过 DSH 的只有 `fastEyeVoice` 的点击快车道，而且旧匹配器太窄。它不是“所有操作都直接接管鼠标”，所以用户体感仍然是 computer use。**
+
+### 20:50 已补强（bridge 已 reload；FastEyeCapture 已重新 publish；不重启 VoiceWake）
+
+- `normalizeFastUtterance` 去掉“好的/很好/你/现在/在/再/帮我”等口癖；`parseFastVoiceIntent` 支持「点击/点一下/点开/打开/最小化/最大化/恢复/激活/切到/显示/唤起」+对象的自然说法，也支持「把 X 最小化」「把我的 deept 也点开」「好的，你退一下吧」。目标清理掉“我的/我下面的/屏幕上的”等指示词。
+- 新 **窗口级快路（无模型、无截图）**：`FastEyeCapture.exe --window-action minimize|maximize|activate --query <title/进程名>`，EnumWindows + 不区分大小写/去符号匹配 + 最长公共子串模糊匹配（≥4 字）。`--window-action find` 只读验证：`DBC harnessney → Greeting — DeepSeek Harness score .638`、`deept → DeepSeek Harness .73`、`paperthink → PaperThink 1`、`微信 → 微信 1（当时 minimized）`。
+- 「点开/打开 X」先尝试窗口激活（恢复最小化 + SetForegroundWindow/SwitchToThisWindow）；没有命中才走原来的单帧视觉点击/回退 DSH。「最小化/最大化/激活」失败就 return false 回退 DSH。「好的，你退一下吧」→ `minimize-foreground`：直接最小化当前前台窗口。
+- 解析回归（6 条真实失败句）现在：`点开下面的微信→open微信`、`把…DBC harnessney最小化→minimize`、`…paperthink最小化→minimize`、`你现在在点开…paperthink→open paperthink`、`…deept也点开→open deept`、`好的，你退一下吧→minimize_foreground`；「把音量调小」仍 null→DSH。
+- 端到端（inbox，Notepad 测试窗）：「把notepad最小化」→ `fast-eye window: minimize "notepad" elapsed=86ms result.ok=true minimizedAfter=true` → reply「好，最小化了。」e2e=1394ms（含 TTS 合成）；「点开notepad」→ `activate ... elapsed=110ms ... minimizedBefore=true minimizedAfter=false` →「好，打开了。」e2e=1289ms。相比刚才 DSH 3.4–4.9s 的模型时间，窗口动作本身 0.09–0.11s。
+- **尚未覆盖**：更复杂的任务（找菜单、输入文字、点击非点击类多步）仍走 DSH；`退一下` 仅最小化当前前台窗口（不是“撤销操作”）；中文“记事本”窗口标题是英文 “Notepad”，本模糊匹配未做中英应用别名词表（说“打开记事本”之前仍会走 localFastOpen/DSH）。**不能声称全部操作都改走鼠标。**
+- **测试失误记录**：这次用 inbox 直接驱动 VoiceWake 的普通（非 FastEye）快路后，回复完的 5 秒自动续听窗把用户在旁边说的话也当成指令送给了 DSH（turn37–39，包括“没事，没跟你说话，你退下吧。”）；用户说“拜拜。”命中 stop word 退出。之后立即停止 inbox 测试、关了测试 Notepad，VoiceWake 回普通监听。教训：**不要对运行中的当前语音会话发 inbox 测试消息；会留下自动续听窗并误收现场语音**。

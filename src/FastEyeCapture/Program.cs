@@ -3,6 +3,8 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 using System.Windows.Forms;
 
 namespace FastEyeCapture;
@@ -11,6 +13,17 @@ internal static class Program
 {
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern void SwitchToThisWindow(IntPtr hWnd, bool altTab);
+    [DllImport("user32.dll")] private static extern int GetWindowThreadProcessId(IntPtr hWnd, out int pid);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     private static void ClickAt(int x, int y)
     {
         SetCursorPos(x, y);
@@ -31,8 +44,145 @@ internal static class Program
         return int.TryParse(Arg(args, name, ""), out int n) ? n : fallback;
     }
 
+    private sealed record WinInfo(IntPtr Handle, string Title, string Process, string NormTitle, string NormProcess, bool Minimized);
+
+    private static string NormWindowText(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (char c in text.ToLowerInvariant()) if (char.IsLetterOrDigit(c)) sb.Append(c);
+        return sb.ToString();
+    }
+
+    private static int LongestCommonSubstring(string a, string b)
+    {
+        int best = 0;
+        var prev = new int[b.Length + 1];
+        for (int i = 1; i <= a.Length; i++)
+        {
+            var cur = new int[b.Length + 1];
+            for (int j = 1; j <= b.Length; j++)
+            {
+                if (a[i - 1] == b[j - 1]) { cur[j] = prev[j - 1] + 1; if (cur[j] > best) best = cur[j]; }
+            }
+            prev = cur;
+        }
+        return best;
+    }
+
+    private static List<WinInfo> ListWindows()
+    {
+        var list = new List<WinInfo>();
+        EnumWindows((hWnd, _) =>
+        {
+            if (!IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len == 0) return true;
+            var sb = new StringBuilder(len + 1);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            var title = sb.ToString().Trim();
+            if (title.Length == 0) return true;
+            GetWindowThreadProcessId(hWnd, out int pid);
+            string proc = "";
+            try { using var p = Process.GetProcessById(pid); proc = p.ProcessName; } catch { }
+            if (proc.Equals("FastEyeCapture", StringComparison.OrdinalIgnoreCase)) return true;
+            list.Add(new WinInfo(hWnd, title, proc, NormWindowText(title), NormWindowText(proc), IsIconic(hWnd)));
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    private static double WindowScore(string query, WinInfo w)
+    {
+        string q = NormWindowText(query);
+        if (q.Length == 0) return 0;
+        double best = 0;
+        foreach (var c in new[] { w.NormTitle, w.NormProcess })
+        {
+            if (c.Length == 0) continue;
+            if (c == q) best = Math.Max(best, 1.0);
+            else if (c.Contains(q) || q.Contains(c))
+                best = Math.Max(best, 0.75 + 0.2 * Math.Min(q.Length, c.Length) / (double)Math.Max(q.Length, c.Length));
+            else
+            {
+                int l = LongestCommonSubstring(q, c);
+                if (l >= 4) best = Math.Max(best, 0.45 + 0.35 * l / q.Length);
+            }
+        }
+        return best;
+    }
+
+    private static int WindowCommand(string action, string query)
+    {
+        if (action.Equals("minimize-foreground", StringComparison.OrdinalIgnoreCase))
+        {
+            var fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) { Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = "no foreground window" })); return 1; }
+            var sb = new StringBuilder(512);
+            GetWindowText(fg, sb, sb.Capacity);
+            GetWindowThreadProcessId(fg, out int fgPid);
+            string proc = "";
+            try { using var p = Process.GetProcessById(fgPid); proc = p.ProcessName; } catch { }
+            string title = sb.ToString();
+            ShowWindow(fg, 6);
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = true, action, title, processName = proc, minimizedAfter = IsIconic(fg) }));
+            return 0;
+        }
+        var windows = ListWindows();
+        var ranked = windows.Select(w => (w, score: WindowScore(query, w))).OrderByDescending(x => x.score).ThenBy(x => x.w.Minimized).ToList();
+        var top = ranked.FirstOrDefault();
+        if (top.w == null || top.score < 0.45)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                ok = false, error = "window not found", action, query,
+                candidates = ranked.Take(4).Select(x => new { title = x.w.Title, processName = x.w.Process, score = Math.Round(x.score, 3) }).ToArray(),
+            }));
+            return 1;
+        }
+        var win = top.w;
+        if (action.Equals("find", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                ok = true, action, query, title = win.Title, processName = win.Process,
+                score = Math.Round(top.score, 3), minimized = win.Minimized,
+            }));
+            return 0;
+        }
+        int cmd = action.ToLowerInvariant() switch { "minimize" => 6, "maximize" => 3, "activate" => 9, "restore" => 9, _ => -1 };
+        if (cmd < 0)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = "unknown window action", action }));
+            return 1;
+        }
+        if (action.Equals("activate", StringComparison.OrdinalIgnoreCase) || action.Equals("restore", StringComparison.OrdinalIgnoreCase))
+        {
+            ShowWindow(win.Handle, 9); // SW_RESTORE if minimized
+            if (action.Equals("activate", StringComparison.OrdinalIgnoreCase))
+            {
+                SetForegroundWindow(win.Handle);
+                SwitchToThisWindow(win.Handle, true);
+            }
+        }
+        else ShowWindow(win.Handle, cmd);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = true, action, query, handle = win.Handle.ToInt64(), title = win.Title, processName = win.Process,
+            score = Math.Round(top.score, 3), minimizedBefore = win.Minimized, minimizedAfter = IsIconic(win.Handle),
+        }));
+        return 0;
+    }
+
     private static int Main(string[] args)
     {
+        int wai = Array.IndexOf(args, "--window-action");
+        if (wai >= 0 && wai + 1 < args.Length) return WindowCommand(args[wai + 1], Arg(args, "--query", ""));
+        if (Array.IndexOf(args, "--window-list") >= 0)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(ListWindows().Select(w => new { title = w.Title, processName = w.Process, minimized = w.Minimized })));
+            return 0;
+        }
+
         int ci = Array.IndexOf(args, "--click");
         if (ci >= 0 && ci + 2 < args.Length && int.TryParse(args[ci + 1], out int clickX) && int.TryParse(args[ci + 2], out int clickY))
         {
