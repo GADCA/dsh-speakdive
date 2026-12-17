@@ -970,7 +970,7 @@ export async function apply(ctx, rawConfig) {
       } catch { /* no watcher (normal fast click): take one frame below */ }
       if (!usingLiveFrame) {
         child = spawn(captureExe, ['--out', latestPath, '--interval', '100', '--duration', '5000',
-          '--width', '1280', '--height', '720'], { windowsHide: true })
+          '--width', '1920', '--height', '1060', '--all-screens'], { windowsHide: true })
         child.on('error', () => { /* wait loop below will fail and fall back */ })
         let ready = false
         for (let i = 0; i < 50; i++) {
@@ -1034,8 +1034,8 @@ export async function apply(ctx, rawConfig) {
         a && b && (a.includes(b) || b.includes(a) || common >= Math.min(2, b.length))
       log(`fast-eye voice: verb=${intent.verb} target=${JSON.stringify(target)} first=${first}ms total=${Date.now() - t0}ms ${usingLiveFrame ? 'frame=live' : 'frame=oneshot'} usage=${JSON.stringify(usage)} text=${JSON.stringify(textOut.trim().slice(0, 220))}`)
       if (!validClick) { log('fast-eye voice: no confident location, fallback to DSH'); return false }
-      const sx = Math.round(Number(action.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
-      const sy = Math.round(Number(action.y) * Number(meta.screenHeight) / Number(meta.frameHeight))
+      const sx = Math.round(Number(meta.screenX || 0) + Number(action.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
+      const sy = Math.round(Number(meta.screenY || 0) + Number(action.y) * Number(meta.screenHeight) / Number(meta.frameHeight))
       if (usingLiveFrame) {
         verifyBeforePath = path.join(dir, `verify-before-${Date.now()}.jpg`)
         fs.writeFileSync(verifyBeforePath, bytes)
@@ -1154,8 +1154,8 @@ export async function apply(ctx, rawConfig) {
       }
       if (obj?.action === 'click' && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y)) &&
           Number(obj.x) >= 0 && Number(obj.x) < Number(meta.frameWidth) && Number(obj.y) >= 0 && Number(obj.y) < Number(meta.frameHeight)) {
-        const sx = Math.round(Number(obj.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
-        const sy = Math.round(Number(obj.y) * Number(meta.screenHeight) / Number(meta.frameHeight))
+        const sx = Math.round(Number(meta.screenX || 0) + Number(obj.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
+        const sy = Math.round(Number(meta.screenY || 0) + Number(obj.y) * Number(meta.screenHeight) / Number(meta.frameHeight))
         await new Promise((resolve, reject) => {
           const cp = spawn(captureExe, ['--click', String(sx), String(sy)], { windowsHide: true })
           const timer = setTimeout(() => { try { cp.kill() } catch { } reject(new Error('click helper timeout')) }, 3000)

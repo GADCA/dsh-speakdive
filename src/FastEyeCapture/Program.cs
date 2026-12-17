@@ -232,10 +232,24 @@ internal static class Program
         int height = Math.Max(90, ArgInt(args, "--height", 720));
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outFile))!);
         var bounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+        bool allScreens = Array.IndexOf(args, "--all-screens") >= 0;
+        if (allScreens)
+        {
+            var screens = Screen.AllScreens;
+            if (screens.Length > 0)
+            {
+                int minX = screens.Min(s => s.Bounds.Left);
+                int minY = screens.Min(s => s.Bounds.Top);
+                int maxX = screens.Max(s => s.Bounds.Right);
+                int maxY = screens.Max(s => s.Bounds.Bottom);
+                bounds = new Rectangle(minX, minY, maxX - minX, maxY - minY);
+            }
+        }
         try
         {
             File.WriteAllText(outFile + ".meta",
-                "{\"screenWidth\":" + bounds.Width + ",\"screenHeight\":" + bounds.Height +
+                "{\"screenX\":" + bounds.X + ",\"screenY\":" + bounds.Y +
+                ",\"screenWidth\":" + bounds.Width + ",\"screenHeight\":" + bounds.Height +
                 ",\"frameWidth\":" + width + ",\"frameHeight\":" + height + "}");
         }
         catch { }

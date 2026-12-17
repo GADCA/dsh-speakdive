@@ -31,3 +31,10 @@
 - 新解析 support：「把微信给我点出来」「我微信都不见了呀，把微信给我点出来」里的“把 X 给我点出来”，以及 点出来/弄出来/调出来/切出来 → open；只要句子里含该片段就能抓到，不要求整句以“把”开头。
 - 解析回归（node 直接跑抽取的 normalize/parse 函数，含 edge 误听别名；结果）：点击下面的A浏览器 → open A浏览器；点击下面的age浏览器 → open age浏览器；我微信都不见了呀，把微信给我点出来 → open 微信；点击微信里面的公众号 → click 公众号；点击爸爸 → click 爸爸；点击阅读 → click 阅读。production 的 fastAppIdForTarget 还会把 A浏览器→edge、微信→wechat（config 没 localApps 时用 DEFAULTS），本测试脚本只注入了 edge。
 - 已 reload voice-wake-bridge（no build 需要）。Fast 菜单仍禁用。剩余：OCR/UIA、高清/多屏、真实 CUA harness、真实语音回归。
+
+## Round 3（2026-12-17 21:25）多显示器 + 高清截图
+
+- `FastEyeCapture` 新参数 `--all-screens`：用 `Screen.AllScreens` 取 union bounds；本机主屏2560×1440(0,0)+竖屏1152×2048(-1152,-153) → 虚拟屏 **3712×2048，原点(-1152,-153)**。`Graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size)` 一次抓全；.meta 新增 `screenX/screenY`，原有 screenWidth/Height=union。
+- VoiceWake `StartFastEyeWatcher` 与 bridge one-shot capture 都改传 `--all-screens --width 1920 --height 1060`（比旧1280×720略高，仍保留两个屏；按3712:2048比例，避免旧1920×1140的纵向拉伸）。实测输出文件1920×1060，.meta `screenX=-1152,screenY=-153,screenWidth=3712,screenHeight=2048`；10Hz抓屏约73.6ms/帧（以前主屏1280约35ms）→ 10Hz下占CPU上升但可到。没有读取/发送任何测试截图内容到模型；临时真实截图已删除。
+- bridge三处坐标换算现在加屏幕原点：`sx = screenX + x*screenWidth/frameWidth`; `sy = screenY + y*screenHeight/frameHeight`。旧 `.meta` 无 screenX/Y 时回落0；旧主屏帧不受影响。`--window-action` 窗口枚举不受多屏影响（已拿全屏 union）。
+- 部署：build 0 errors，publish 后重启 VoiceWake **PID35336 (21:23:59)**、bridge reload。Fast 菜单仍禁用。**尚未在第二屏真实目标上端到端点击验证**；它是下一轮回归测试的一部分。

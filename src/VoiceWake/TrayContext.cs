@@ -804,8 +804,9 @@ internal sealed class TrayContext : ApplicationContext
             psi.ArgumentList.Add("--out"); psi.ArgumentList.Add(_fastEyeLivePath);
             psi.ArgumentList.Add("--interval"); psi.ArgumentList.Add("100");
             psi.ArgumentList.Add("--duration"); psi.ArgumentList.Add("3600000");
-            psi.ArgumentList.Add("--width"); psi.ArgumentList.Add("1280");
-            psi.ArgumentList.Add("--height"); psi.ArgumentList.Add("720");
+            psi.ArgumentList.Add("--all-screens");
+            psi.ArgumentList.Add("--width"); psi.ArgumentList.Add("1920");
+            psi.ArgumentList.Add("--height"); psi.ArgumentList.Add("1060");
             _fastEyeCapture = System.Diagnostics.Process.Start(psi);
             Log.Info("fast-eye: 10Hz watcher started pid=" + (_fastEyeCapture?.Id.ToString() ?? "?") + " out=" + _fastEyeLivePath);
         }
