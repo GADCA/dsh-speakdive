@@ -44,3 +44,14 @@
 - 新增 `scripts/fast-eye-parse-regression.mjs`：抽取 **真实** `normalizeFastUtterance/normalizeFastTarget/parseFastVoiceIntent` 函数跑 15 条用例，不调用模型/不抓屏/不发音。覆盖上一轮全部真实失败句（A浏览器/age浏览器、把微信给我点出来、DBC harnessness、paperthink、deept等）、成功点击句、窗口最小化/退一下、以及“把音量调小”仍不误伤。
 - 本轮运行：**15/15 passed**（命令 `node scripts/fast-eye-parse-regression.mjs`）。测试用的 edge/wechat 别名与生产 DEFAULTS 一致（testConfig 里这两组名模拟当前配置）。
 - 这只是语法/路由层的回归，不是任务成功率。Fast 菜单仍禁用；点击验收阈值与多屏偏移的端到端测试、真实 CUA 成功率回归还没完成，不能宣称正式可用。
+
+## Round 5（2026-12-17 21:40）确认 DSH 1214 CUA 的接入面（为下一步轻量 CUA loop）
+
+- 通过 `cordis_inspect` 只读确认了我们可用的接口（未执行任何工具/未改状态）：
+  - `ctx.tools.execute(input: ToolBatchInput): Promise<ToolBatchResult>`。
+  - `ToolBatchInput = { calls: ToolCallBlock[]; signal: AbortSignal; maxParallelToolCalls?; agent?: Agent; toolStep?: ToolStep; log?: {turn, step} }`；`ToolCallBlock = { type:'tool-call'; id: ToolCallId; name: 'cua_run_code'; arguments: string(JSON) }`。返回 `results`（含 content/isError）、`additionalContexts`、`concluded`。
+  - `cua_run_code` 的入参为 `{ code: string, description: string, timeoutMs?: number, ... }`（TypeScript 程序，`cua` 全局已就绪，可能需要 screenshot/read/cua.* 等）。完整 schema 已保存在本 session spill。
+  - `ctx.tools.get('cua_run_code', scopeKey)` 可拿 ToolDefinition；`ToolStep.capture(tools.getAll, agent)` 可以固定声明，保证 model step 的 tools 齐全。
+  - 还有 `ctx.computerUse` provider registry（不是注册表声明工具；不能直接调用业务方法）。
+- 因此下一步的“轻量 CUA harness”不必再自己造鼠标/截图：可直接用 DSH 的 **cua_run_code**，由 deepseek-flash-1214 产出 tool-call，然后 `ctx.tools.execute` 回传结果。待实现，需要先写一个仅给 `cua_run_code` 的小 loop（无 35 工具）并验证与 DSH 的权限/审批/session 日志兼容。
+- 本轮仅完成 API 验证与设计；**没有新增启用功能**，Fast 菜单仍禁用。下一步：实现最小 `runFastCuaLoop`（最多1-2步），先在安全目标（Notepad/阅读）上测，达标后再开放。
