@@ -330,3 +330,21 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 
 可复现测试驱动：`scripts\followup_e2e.py`（写 inbox 模拟指令 → 等 `FOLLOW-UP #` → 放用户音频 → 打印日志证据）；
 完整测试案例与步骤见 [FOLLOWUP_TEST.md](FOLLOWUP_TEST.md)。
+
+## 11. 连续对话 + Working 球（2026-12-17，v18）
+
+### 11.1 改动
+
+- **每轮回复后自动续听**：默认 `followUpAlways: true`。回复的 TTS 播完后总是 `BeginFollowUp(5000)`（不响铃、不用唤醒词）；5 秒没声音直接回到常态监听（不再弹提示语、胶囊淡出）。说「不用了 / 算了 / 取消…」等停止词仍结束续听；`followUpAlways: false` 可切回旧的只有 `[[FOLLOW_UP]]` 标记才续听。
+- **Working 进度文件 `data\voice-bridge\progress.json`**：插件在 turn/start、step/start、assistant/message、tool/result、turn/end 写最新一步的 `state` / `step` / `stage` / `detail` / `startedAt`。`detail` 只从工具名 + 参数里的 `description` / `command` 等提炼（不采集模型思考）；例如 `cua_run_code · 确认更新后的 PaperThink 版本和更新结果`、`pwsh · [Console]::OutputEncoding…`。
+- **Working 球**：`OverlayForm.Mode.Working` 把胶囊 SDF 平滑收束为球（`_workMorph` 0→1）；球内有 3 条绕转的极光带 + 漂移亮点，外圈发光。鼠标悬停时展开回胶囊显示 `第 N 步 · 正在做什么…` 与最新一步具体指令；移开又收回。`VoiceEngine.SetAssistantWorking(true)` 在干活期间保持 Showing（不回到 KWS 聆听），收到 reply 再回到正常的 TTS / 续听流程。
+
+### 11.2 实机验证（2026-12-17 上午）
+
+- `dotnet build` 0 errors；`scripts\publish.ps1` 发布成功；`VoiceWake.exe --selftest-followup` → **78 passed, 0 failed**（`data\followup-selftest.txt`）。
+- `--preview` 新序列（v19）产出 [overlay-working.png](images/overlay-working.png) 与 [overlay-working-hover.png](images/overlay-working-hover.png)；另抓了收束中间帧确认是连续变形，不是硬切。
+- 真实链路（开发参数 `--simulate` 走内部 FinalText → inbox → bridge，跳过 KWS/ASR）：
+  - `09:50:42.566 FINAL #1` → `assistant working: on` → `09:50:42.737 overlay: working step=1 正在思考… 正在理解你的指令…` → `09:50:43.574 overlay: working step=1 正在执行命令… pwsh · [Console]::OutputEncoding=…` → `09:50:43.980 overlay: working step=2 正在思考…` → `09:50:44.782 assistant reply: 极光球进度测试`（working off）。
+  - TTS 后 `09:50:50.121 FOLLOW-UP #1 listening started (no wake word; wait=5000ms)` → `09:50:55.208 FOLLOW-UP timeout: no speech in 5000ms -> end`。另一次 `reply -> "4"`（turn 10）也在 09:49:19.946 自动续听、09:49:25.012 超时关闭。
+  - 真机截图（`data\v20-live-working.png` / `v20-live-working-hover.png`）：自动收束成球；用真实鼠标移到球上后展开显示 `第 2 步 · 正在思考…`，移开后收回。
+- 边界：`--simulate` 走的是 FinalText 入口，没经过真实麦克风 KWS/ASR；带着新行为的口述连续对话仍需真实说一句确认。`--simulate` 是开发/测试参数，正常启动不受影响。

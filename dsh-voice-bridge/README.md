@@ -13,6 +13,7 @@ DSH 里一个固定的会话 **「语音助手」**，由该会话的 agent 用 
 你说话 → 你好小yi (本地 KWS) → SenseVoice 本地转写 → VoiceWake 写 data\inbox\cmd-*.json
        → 本插件（每 250ms 扫 inbox）→ 本地快路径（开 app 整句：0 模型）或 本地记忆召回
        → ctx.sessionController.prompt() 到固定会话「语音助手」(minimal preset) → agent 用 cua_run_code / pwsh 执行
+       → step/tool 事件 → data\voice-bridge\progress.json（最新一步 stage/detail）→ VoiceWake 工作态流光球
        → turn/end → 取最后一段 assistant 文字 → data\voice-bridge\reply.json
        → VoiceWake：胶囊再现 + Edge-TTS 朗读
 ```
@@ -32,6 +33,10 @@ DSH 里一个固定的会话 **「语音助手」**，由该会话的 agent 用 
   （`tools/pre-execute` 硬闸）；命中的条目只注入到当前这一条 user message，不常驻 system prompt。
 - **回复回传**：`assistant/message` 记本轮最后一段文字，`turn/end` 且 `reason.kind==='completed'` 时
   写 `data\voice-bridge\reply.json`（`id`, `text`, `turn`, `effort`, `durationMs`, `at`）。
+- **工作进度**：`turn/start` / `step/start` / `assistant/message`（tool-call）/ `tool/result` / `turn/end` 更新
+  `data\voice-bridge\progress.json`，字段有 `file` / `turn` / `step` / `state`(`working`/`done`/`error`) /
+  `stage` / `detail` / `startedAt`。`detail` 只取工具名 + 参数里的 `description` / `command` 摘要（不含模型思考）。
+  VoiceWake 轮询它驱动工作态流光球；鼠标悬停时显示「第 N 步 · stage」+ detail；`turn/end` 后写 reply 并恢复胶囊。
 - **投递可靠性**：`requestId = "voice-wake:<文件名>"`（session-controller 内去重）；成功移
   `delivered\`、失败移 `failed\`、首次启用把 inbox 遗留旧指令移到 `skipped\`（不重放）。
 - **可选控制**：`data\voice-bridge\control.json`，`{"action":"cancel"}` 取消当前 turn，
@@ -73,6 +78,7 @@ DSH 里一个固定的会话 **「语音助手」**，由该会话的 agent 用 
 | `session.json` | 当前语音会话 |
 | `last-delivery.json` | 最近投递回执（`status`, `text`, `recalled`, `effort`...） |
 | `reply.json` | 最近一条 assistant 回复（VoiceWake 读这个 + TTS） |
+| `progress.json` | 最近一轮工作中的最新一步（`step` / `stage` / `detail` / `state`；VoiceWake 轮询显示流光球） |
 | `bridge.log` | 插件日志 |
 | `delivered\ failed\ skipped\` | inbox 归档 |
 | `memory\MEMORY.md` | 长期记忆（首次自动创建空模板） |

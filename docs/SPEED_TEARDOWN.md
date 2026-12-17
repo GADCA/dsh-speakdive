@@ -49,7 +49,7 @@
 | 改动 | 之前 | 之后 | 证据 |
 |---|---|---|---|
 | 语音专用 preset | `cordis`：35 工具、39,685 字符 schema、26,950 字符 system、skills 4,300 字符 | **`minimal`**：4 工具（`cua_run_code` / `pwsh` / `read_image` / `load_workspace_dependencies`）、6,542 字符 schema、2,603 字符 system（含语音提示 + 记忆路径 + CUA 速查）、无 skills | 测试会话 8515 的请求头、system message（会话已清理，数字见本文/`bridge.log`） |
-| 系统提示接入 | `systemPrompt.section` 普通段 | 注册 **`deployment:persona-prefix`（complete:true）** 同名覆盖 minimal 的 persona（避免 multiple complete）；语音提示/记忆路径/FOLLOW_UP 完整保留 | 测试会话 8515：system=2,603，`complete:true`，voice? true（同上，已清理） |
+| 系统提示接入 | `systemPrompt.section` 普通段 | 注册 **`deployment:persona-prefix`（complete:true）** 同名覆盖 minimal 的 persona（避免 multiple complete）；语音提示/记忆路径完整保留（2026-12-17 起自动续听改为每轮都有，不再依赖 FOLLOW_UP 标记） | 测试会话 8515：system=2,603，`complete:true`，voice? true（同上，已清理） |
 | 思考档位 | 分类器 LLM + 默认 low；错误/步数升级 | **`effortRouter:false`**、固定 **`reasoningEffort:'off'`**；记忆改为本地全量召回（7 条）；不再有 classifier（省 0.3–0.6s/条） | bridge.log 无 classifier；新会话 config effort off；turn 1 `steps=1 dur=752ms` |
 | 首步 inputTokens | 15,875 | **2,654–2,890**（−82%～−83%） | 新旧 session usage |
 | CUA 速查 | 无（模型猜 API） | 在语音 prompt 里加入 listApps→getApp→getWindows→getScreenshot→click([x,y])→typeText→pressKey、app.show、pwsh Start-Process 开新应用、不要猜 API | 同一「打开记事本输入」任务：无速查 **25.97s/17 步/2 错** → 有速查 **5.62s/4 步/0 错** |

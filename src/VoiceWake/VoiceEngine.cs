@@ -58,6 +58,7 @@ public sealed class VoiceEngine : IDisposable
     private bool _userPaused;
     private bool _yielding;
     private volatile bool _ttsSpeaking;
+    private bool _assistantWorking;
     private bool _followUp;
     private int _followUpWaitMs;
     private int _followUpCount;
@@ -390,7 +391,15 @@ public sealed class VoiceEngine : IDisposable
                     if (followUp)
                     {
                         Log.Info($"FOLLOW-UP timeout: no speech in {followUpWait}ms -> end");
-                        CancelUtterance("没听到回应，先结束续听。");
+                        lock (_gate)
+                        {
+                            if (_state != EngineState.Woken) return;
+                            _followUp = false;
+                            _followUpWaitMs = 0;
+                            _state = EngineState.Listening;
+                        }
+                        ResetKws();
+                        RaiseState(EngineState.Listening, "监听中");
                     }
                     else
                     {
@@ -408,13 +417,17 @@ public sealed class VoiceEngine : IDisposable
             else if (st == EngineState.Showing)
             {
                 DateTime now = DateTime.UtcNow;
-                if ((now - _showAt).TotalMilliseconds > _s.OverlayMs)
+                bool working;
+                double elapsed;
+                lock (_gate)
                 {
-                    lock (_gate)
-                    {
-                        if (_state != EngineState.Showing) return;
-                        _state = EngineState.Listening;
-                    }
+                    if (_state != EngineState.Showing) return;
+                    working = _assistantWorking;
+                    elapsed = (now - _showAt).TotalMilliseconds;
+                }
+                if (!working && elapsed > _s.OverlayMs)
+                {
+                    lock (_gate) { if (_state == EngineState.Showing) _state = EngineState.Listening; }
                     ResetKws();
                     RaiseState(EngineState.Listening, "监听中");
                 }
@@ -741,6 +754,21 @@ public sealed class VoiceEngine : IDisposable
     {
         _ttsSpeaking = speaking;
         lock (_gate) { _ring.Clear(); ResetKws(); }
+    }
+
+    /// <summary>
+    /// True from the moment a command is sent until its reply arrives: keep the engine in the
+    /// Showing state (so the overlay stays alive and KWS stays quiet) instead of timing out to
+    /// Listening.
+    /// </summary>
+    public void SetAssistantWorking(bool working)
+    {
+        lock (_gate)
+        {
+            _assistantWorking = working;
+            if (!working && _state == EngineState.Showing) _showAt = DateTime.UtcNow;
+        }
+        Log.Info("assistant working: " + (working ? "on" : "off"));
     }
 
     public void SetUserPaused(bool paused)

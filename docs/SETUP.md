@@ -148,7 +148,8 @@ workspacePath: 'D:/dsh-speakdive'
 | `vad.silenceMs` | `800` | 停顿多久算说完 |
 | `vad.maxUtteranceMs` | `20000` | 最长一句 |
 | `vad.noSpeechTimeoutMs` | `5000` | 唤醒后多久没说话就取消 |
-| `followUpWaitMs` | `5000` | 模型带 `[[FOLLOW_UP]]` 时自动续听窗的等待时长（毫秒） |
+| `followUpWaitMs` | `5000` | 每轮回复后自动续听窗的等待时长（毫秒）；超时自动关闭 |
+| `followUpAlways` | `true` | 每轮回复后都自动续听 5 秒；`false` = 只在模型输出 `[[FOLLOW_UP]]` 时续听（旧行为） |
 | `followUpStopWords` | 常见停止词列表 | 续听时额外停止词；内置识别「不用继续对话了 / 取消 / 停止 / 先这样…」等变体 |
 | `yieldToOtherMicApps` | `false` | 旧版「让路」开关；默认完全共享（任何应用占麦时 KWS 都继续监听、不抢麦、不打断） |
 | `yieldOnlyProcesses` | `[]` | 仅旧让路开关开启时才生效；默认空 |

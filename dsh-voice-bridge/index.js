@@ -67,9 +67,8 @@ const DEFAULTS = {
     explorer: { aliases: ['资源管理器', '文件资源管理器', '此电脑', 'explorer'], path: 'explorer.exe', args: [], reply: '资源管理器打开了。' },
   },
   // —— 自动续听 ——
-  // 模型只在“确实需要用户再回答/补充”时，在回复最后单独输出 [[FOLLOW_UP]]。
-  // 插件把标记剥掉（绝不进 reply.text，因此既不显示也不朗读），并写 followUp:true；
-  // VoiceWake 播完回复后据此自动开一轮 5 秒续听（无需唤醒词）。
+  // 默认 VoiceWake 会在每轮回复播完后自动开 5 秒续听（无需唤醒词）。
+  // 旧的 [[FOLLOW_UP]] 标记仍兼容剥离（绝不进 reply.text / 朗读），但不再决定是否续听。
 }
 
 // 自动续听标记解析：容错大小写、空格、全角括号和几个等价写法；正文中出现的全部剥掉。
@@ -106,15 +105,9 @@ const VOICE_SYSTEM_PROMPT = [
   '- 日常提问或闲聊就正常简短回答。',
   '- 这是长期连续的同一个会话：记住前面做过什么，不要重复劳动。',
   '',
-  '[自动续听标记 · 只在确实需要用户接着说时使用]',
-  '- 不是每一轮都续听。只有当你判断这一轮结束后，确实需要用户再回答/确认，或任务尚未完成、下一步要等用户给信息时：',
-  '  在回复最后另起一行，单独输出精确标记 [[FOLLOW_UP]]（不要加反引号，不要解释标记）。',
-  '- 典型情况：你向用户提了一个需要答复的问题；让用户在几个选项里选一个；任务做了一半，需要用户确认或补充信息；',
-  '  让你代发消息却没给内容、约时间却没给时间或地点、让你选却没给选项。',
-  '- 如果这一轮已经完成、只是普通汇报/闲聊/失败说明，不需要用户继续输入：绝对不要输出这个标记，正常结束即可。',
-  '- 没有这个标记时，系统不会续听，会直接结束本轮并回到等待唤醒；所以只在确实需要用户接着说时才加，其他情况不用管。',
-  '- 一次回复最多输出一个标记。带标记的这轮回复仍按上面的口语风格，把问题或要用户接的话自然说出来；',
-  '  系统会隐藏并剥离 [[FOLLOW_UP]]，不会显示给用户，也不会朗读；用户会直接接着说，不需要再叫「你好小yi」。',
+  '[自动续听 · 每轮回复后都会开启]',
+  '- 系统会在每一轮回复播完后自动打开约 5 秒的续听窗（不需要唤醒词）：用户可以直接说下一句，5 秒没有声音就关闭。',
+  '- 你不需要输出 [[FOLLOW_UP]] 之类的标记，正常简短回复即可。用户可能一句一句地给你连续补充指令。',
   '',
   '[速度要求] 用户对延迟很敏感，操作要快：',
   '- 用最少的 step 完成：能在一个 cua_run_code program 里连续 await 的调用就合并，别拆成多轮。',
@@ -207,6 +200,7 @@ export async function apply(ctx, rawConfig) {
   const inboxDir = config.inboxDir
   const stateDir = config.stateDir
   const stateFile = path.join(stateDir, 'state.json')
+  const progressFile = path.join(stateDir, 'progress.json')
   const logFile = path.join(stateDir, 'bridge.log')
   const deliveredDir = path.join(stateDir, 'delivered')
   const failedDir = path.join(stateDir, 'failed')
@@ -231,6 +225,17 @@ export async function apply(ctx, rawConfig) {
     const line = `${new Date().toISOString()} ${msg}\n`
     try { fs.appendFileSync(logFile, line, 'utf8') } catch { /* ignore */ }
     try { ctx.logger?.info?.('[voice-wake-bridge] ' + msg) } catch { /* ignore */ }
+  }
+
+  // 给 VoiceWake 的「AI 正在工作」进度：最新一步在做什么（不包含模型思考内容，
+  // 只从工具调用的 name / arguments.description / command 里提炼一句人话）。
+  const writeProgress = (obj) => {
+    try {
+      const rec = { version: 1, updatedAt: Date.now(), ...obj }
+      const target = progressFile
+      fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
+      fs.renameSync(target + '.tmp', target)
+    } catch { /* best effort */ }
   }
 
   const readState = () => {
@@ -387,6 +392,7 @@ export async function apply(ctx, rawConfig) {
 
   let activeTurn = null
   let lastCommandText = ''
+  let lastCommandFile = ''
   const escalation = {
     errors: Math.max(1, Number(config.escalateAfterErrors) || 2),
     steps: Math.max(1, Number(config.escalateAfterSteps) || 8),
@@ -487,6 +493,58 @@ export async function apply(ctx, rawConfig) {
     })
   }
 
+  const clipProgressText = (s, n = 64) => {
+    const t = String(s ?? '').replace(/\s+/g, ' ').trim()
+    return t.length > n ? t.slice(0, n - 1) + '…' : t
+  }
+
+  // 从工具调用的参数里提炼一句给人看的话；不采集/不展示模型的思考内容。
+  function summarizeToolArguments(name, rawArgs) {
+    let a = rawArgs
+    if (typeof a === 'string') {
+      try { a = JSON.parse(a) } catch { a = null }
+    }
+    if (!a || typeof a !== 'object') a = {}
+    const desc = typeof a.description === 'string' ? clipProgressText(a.description, 64) : ''
+    if (name === 'cua_run_code') {
+      if (desc) return desc
+      const line = String(a.code ?? '').split(/\r?\n/).map((x) => x.trim()).find(Boolean) || '操作电脑'
+      return clipProgressText(line, 64)
+    }
+    if (name === 'pwsh') {
+      if (desc) return desc
+      return clipProgressText(a.command ?? '', 64) || '执行命令'
+    }
+    if (name === 'read_image') {
+      return clipProgressText(a.file_path ?? a.path ?? a.image_path ?? a.filePath ?? a.source ?? '查看图片', 64)
+    }
+    if (name === 'load_workspace_dependencies') return '检查工作区依赖'
+    return clipProgressText(JSON.stringify(a), 64) || name
+  }
+
+  function stageForTool(name) {
+    if (name === 'cua_run_code') return '正在操作电脑…'
+    if (name === 'pwsh') return '正在执行命令…'
+    if (name === 'read_image') return '正在查看图片…'
+    if (name === 'load_workspace_dependencies') return '正在检查环境…'
+    return '正在使用工具…'
+  }
+
+  const writeWorkProgress = (fields) => {
+    if (!activeTurn) return
+    const pstate = fields.state || 'working'
+    log(`progress: ${pstate} step=${activeTurn.steps} ${fields.stage || ''}${fields.detail ? ' :: ' + fields.detail : ''}`)
+    writeProgress({
+      file: activeTurn.file || lastCommandFile || '',
+      sessionId: state.sessionId,
+      turn: activeTurn.turn,
+      step: activeTurn.steps,
+      state: 'working',
+      startedAt: activeTurn.t0,
+      ...fields,
+    })
+  }
+
   function onVoiceSessionEvent(event) {
     const type = event?.type
     if (type === 'turn/start') {
@@ -497,10 +555,14 @@ export async function apply(ctx, rawConfig) {
         turn: event.data?.turn ?? 0,
         effort: cur || config.reasoningEffort || 'off',
         text: lastCommandText,
+        file: lastCommandFile,
         lastText: '',
+        lastTool: '',
+        lastAction: '',
         steps: 0, errors: 0, stepsSince: 0, errorsSince: 0, escalations: 0, escalatePending: false, t0: Date.now(),
       }
       log(`turn ${activeTurn.turn} start (effort=${activeTurn.effort})`)
+      writeWorkProgress({ state: 'working', stage: '正在思考…', detail: '已收到指令，正在理解…' })
     } else if (type === 'user/message') {
       if (activeTurn && event.data?.source?.kind === 'user') {
         try {
@@ -514,6 +576,17 @@ export async function apply(ctx, rawConfig) {
           const blocks = event.data?.message?.content || []
           const texts = blocks.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text.trim()).filter(Boolean)
           if (texts.length) activeTurn.lastText = texts.join('\n')
+          const calls = blocks.filter((c) => c?.type === 'tool-call' && c.name)
+          if (calls.length) {
+            const call = calls[calls.length - 1]
+            const name = String(call.name)
+            const action = summarizeToolArguments(name, call.arguments)
+            activeTurn.lastTool = name
+            activeTurn.lastAction = action
+            writeWorkProgress({ stage: stageForTool(name), detail: `${name} · ${action}`, tool: name, action })
+          } else if (texts.length) {
+            writeWorkProgress({ stage: '正在整理回复…', detail: '快说完了…' })
+          }
         } catch { /* ignore */ }
       }
     } else if (type === 'step/start') {
@@ -521,6 +594,10 @@ export async function apply(ctx, rawConfig) {
       activeTurn.steps++
       activeTurn.stepsSince++
       if (activeTurn.stepsSince >= escalation.steps) escalateEffort(`steps>=${escalation.steps}`)
+      writeWorkProgress({
+        stage: '正在思考…',
+        detail: activeTurn.steps > 1 ? '正在思考下一步…' : '正在理解你的指令…',
+      })
     } else if (type === 'tool/result') {
       if (!activeTurn) return
       const isHard = event.data?.message?.isError === true || !!event.data?.error
@@ -528,10 +605,15 @@ export async function apply(ctx, rawConfig) {
       if (!isHard) {
         try { isSoft = SOFT_ERROR_RE.test(JSON.stringify(event.data?.message?.content ?? '')) } catch { /* ignore */ }
       }
-      if (!isHard && !isSoft) return
-      activeTurn.errors++
-      activeTurn.errorsSince++
-      if (activeTurn.errorsSince >= escalation.errors) escalateEffort(isHard ? `errors>=${escalation.errors}` : `soft-errors>=${escalation.errors}`)
+      if (isHard || isSoft) {
+        activeTurn.errors++
+        activeTurn.errorsSince++
+        if (activeTurn.errorsSince >= escalation.errors) escalateEffort(isHard ? `errors>=${escalation.errors}` : `soft-errors>=${escalation.errors}`)
+      }
+      writeWorkProgress({
+        stage: '正在查看结果…',
+        detail: activeTurn.lastTool ? `${activeTurn.lastTool} · ${activeTurn.lastAction}` : '正在查看结果…',
+      })
     } else if (type === 'turn/end') {
       const turnRef = activeTurn
       if (turnRef) {
@@ -539,6 +621,16 @@ export async function apply(ctx, rawConfig) {
         log(`turn ${turnRef.turn} end: effort=${turnRef.effort} steps=${turnRef.steps} errors=${turnRef.errors} ` +
             `escalations=${turnRef.escalations} dur=${Date.now() - turnRef.t0}ms reason=${kind}`)
         if (kind === 'completed' && turnRef.lastText) writeReply(turnRef)
+        if (kind === 'completed' && turnRef.lastText) {
+          writeWorkProgress({ state: 'done', stage: '已完成', detail: '' })
+        } else if (kind === 'completed') {
+          writeWorkProgress({ state: 'error', stage: '这一轮没有回复', detail: '模型没有给出文字回复', error: 'empty reply' })
+        } else {
+          const errMsg = kind === 'aborted'
+            ? '这一轮被取消了'
+            : String(event.data?.reason?.error?.message || event.data?.reason?.error || kind)
+          writeWorkProgress({ state: 'error', stage: '这一轮没有完成', detail: clipProgressText(errMsg, 64), error: errMsg })
+        }
       }
       activeTurn = null
     }
@@ -814,6 +906,7 @@ export async function apply(ctx, rawConfig) {
             log(`recalled ${recalledBodies.length} memory entr${recalledBodies.length === 1 ? 'y' : 'ies'}: ` + recalledBodies.map((b) => b.slice(0, 60)).join(' | '))
           }
           lastCommandText = text
+          lastCommandFile = fileName
           await promptOnce(sessionId, requestId, promptText)
           delivered = true
           log(`delivered ${fileName} -> ${sessionId}: "${text.slice(0, 80)}"`)

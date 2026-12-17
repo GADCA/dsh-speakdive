@@ -34,6 +34,7 @@
   "ttsRate": "+0%",
   "ttsPython": "",
   "followUpWaitMs": 5000,
+  "followUpAlways": true,
   "followUpStopWords": [
     "不用了",
     "不用",

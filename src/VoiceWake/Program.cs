@@ -3,6 +3,7 @@ namespace VoiceWake;
 internal static class Program
 {
     public static bool Preview;
+    public static string? SimulateText;
 
     [STAThread]
     private static void Main(string[] args)
@@ -24,6 +25,8 @@ internal static class Program
         }
 
         Preview = Array.IndexOf(args, "--preview") >= 0;
+        int si = Array.IndexOf(args, "--simulate");
+        if (si >= 0 && si + 1 < args.Length) SimulateText = args[si + 1];
         int di = Array.IndexOf(args, "--dump");
         if (di >= 0 && di + 1 < args.Length) OverlayForm.DumpDir = args[di + 1];
         AppPaths.FindRoot();

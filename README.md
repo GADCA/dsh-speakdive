@@ -52,7 +52,8 @@
 - **本地语音识别**：唤醒后 SenseVoice 离线转写，自适应 VAD 自动判停，胶囊实时显示转写文本。
 - **操作任意软件**：通过 DeepSeek Harness 的 computer use 看屏、点击、输入、运行 PowerShell / 文件工具。
 - **语音回复**：任务结束后胶囊再次出现，用 Edge-TTS（默认晓晓 `zh-CN-XiaoxiaoNeural`）按句合成并朗读回复。
-- **自动续听（follow-up）**：只有助手判断「确实需要用户再回答 / 补充下一步」时，才会在回复末尾附一个隐藏标记 `[[FOLLOW_UP]]`（不会显示在回复胶囊里，也不会被朗读）。回复播完后自动再开一轮 5 秒聆听窗，**不用再叫唤醒词**；5 秒没说话，或说「不用了 / 算了 / 取消…」等停止词就结束，否则用户可以直接接着说下一条。**没带标记就正常结束、不续听**。
+- **连续对话（自动续听）**：每轮回复播完后都会自动再开一轮 5 秒聆听窗，**不用再叫唤醒词**，直接说下一句就行；5 秒没说话自动关闭，说「不用了 / 算了 / 取消…」等停止词也会结束。可用 `followUpAlways:false` 切回旧的要 `[[FOLLOW_UP]]` 标记才续听的行为；旧标记仍兼容剥离。
+- **工作态流光球 + 悬停看进度**：指令发出后胶囊收束成一个发着流光的球，AI 一直在干活就一直显示；鼠标悬停会让它展开成胶囊，显示「第 N 步 · 正在做什么」和最新一步的具体指令（如 `cua_run_code · 打开设置页`、`pwsh · …` 的命令摘要），只显示最新一步，不展示思考内容。
 - **成本控制**：只有唤醒后才调用模型；每条指令先判档（low / high / max），步数或错误达到阈值后自动升档。后台待机 **¥0**（本地唤醒，0 token）；实测多步任务中位 **¥0.06**、均值 **¥0.10**、复杂任务 ¥0.28（对外口径约 **¥0.15/任务**）。
 - **长期记忆**：只记录用户明确要求记的事实；按指令召回相关条目注入当前消息，不常驻 system prompt。
 - **免手动权限**：只为「语音助手」会话开启 `danger-full-access` 与 CUA 应用授权自动同意。
@@ -76,6 +77,21 @@
     <td>说「你好小yi」后出现，开始收音与本地转写。</td>
     <td>本地识别与模型思考时显示流光。</td>
     <td>识别出的指令；随后交给 DeepSeek Harness 执行。</td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <th width="50%">AI 工作中：胶囊收束成流光球</th>
+    <th width="50%">鼠标悬停：展开最新一步进度</th>
+  </tr>
+  <tr>
+    <td><img src="docs/images/overlay-working.png" alt="工作中：流光球" width="100%" /></td>
+    <td><img src="docs/images/overlay-working-hover.png" alt="悬停显示最新一步" width="100%" /></td>
+  </tr>
+  <tr>
+    <td>指令发出后球一直显示，流光表示正在思考 / 执行。</td>
+    <td>「第 N 步 · 正在做什么」+ 最新一步的具体指令；移开鼠标又收回成球。</td>
   </tr>
 </table>
 
@@ -185,7 +201,8 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 | `wakeWord` / `keywordsFile` | `你好小yi` / `config/keywords.txt` | 唤醒词及拼音 token 表 |
 | `kws.threshold` / `kws.score` | `0.25` / `1.0` | 越低越容易唤醒，误触也越多 |
 | `vad.silenceMs` | `800` | 静音判停时长 |
-| `followUpWaitMs` | `5000` | 模型带 `[[FOLLOW_UP]]` 时，自动续听窗的等待时长（毫秒）；超时自动结束 |
+| `followUpWaitMs` | `5000` | 每轮回复后自动续听窗的等待时长（毫秒）；超时自动关闭 |
+| `followUpAlways` | `true` | 每轮回复后都自动续听 5 秒；`false` = 只有模型输出 `[[FOLLOW_UP]]` 标记才续听（旧行为） |
 | `followUpStopWords` | 常见停止词列表 | 续听时额外停止词；内置还会识别 不用继续对话了 / 取消 / 停止 / 先这样 … 的常见变体 |
 | `yieldToOtherMicApps` | `false` | 旧版「让路」开关；默认关闭 = 与所有应用完全共享麦克风，任何应用占麦时 KWS 都继续监听 |
 | `yieldOnlyProcesses` | `[]` | 仅旧让路开关开启时才生效；默认空 |
@@ -203,7 +220,8 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
   -> VoiceWake：VAD 判停 + SenseVoice 本地转写 -> data/inbox/cmd-*.json
   -> DSH 插件：轻量 LLM 判档 + 记忆召回 -> 固定会话「语音助手」
   -> DeepSeek V4.1 Flash 1214 + CUA：截图、点击、输入、PowerShell
-  -> turn/end -> reply.json（带 followUp 标记 → 朗读完后自动续听 5 秒）-> 胶囊再现 + Edge-TTS 晓晓朗读
+  -> step/tool 事件 -> progress.json（最新一步）-> 工作态流光球（悬停展开显示第 N 步 + 最新指令）
+  -> turn/end -> reply.json -> 胶囊再现 + Edge-TTS 晓晓朗读 -> 自动续听 5 秒（不用唤醒词）
 ```
 
 模块与目录：

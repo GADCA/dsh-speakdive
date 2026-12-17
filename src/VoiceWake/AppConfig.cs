@@ -81,8 +81,10 @@ public sealed class AppSettings
     public string TtsVoice { get; set; } = "zh-CN-XiaoxiaoNeural";
     public string TtsRate { get; set; } = "+0%";
     public string TtsPython { get; set; } = "";
-    /// <summary>模型回复带 [[FOLLOW_UP]] 时，播完回复后自动开续听窗的等待时长（毫秒，默认 5 秒）。</summary>
+    /// <summary>回复播完后自动续听的等待时长（毫秒，默认 5 秒）。</summary>
     public int FollowUpWaitMs { get; set; } = 5000;
+    /// <summary>true（默认）= 每轮回复后都自动续听 5 秒；false = 只有模型输出 [[FOLLOW_UP]] 标记才续听的旧行为。</summary>
+    public bool FollowUpAlways { get; set; } = true;
     /// <summary>续听时额外的「停止词」；内置还识别 不用了 / 算了 / 取消 / 停止 … 的常见变体。</summary>
     public string[] FollowUpStopWords { get; set; } = { "不用了", "不用", "算了", "取消", "停止", "不需要了", "没事了", "先这样", "结束" };
 

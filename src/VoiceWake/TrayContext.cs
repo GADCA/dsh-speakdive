@@ -30,6 +30,11 @@ internal sealed class TrayContext : ApplicationContext
     private EngineState _state = EngineState.Starting;
     private System.Drawing.Icon? _icon;
     private int _finalCount;
+    private bool _assistantWorking;
+    private bool _workShown;
+    private int _workGeneration;
+    private string _workProgressSig = "";
+    private bool _followUpPending;
 
     public TrayContext()
     {
@@ -100,7 +105,7 @@ internal sealed class TrayContext : ApplicationContext
 
         _resetStatus.Tick += (_, _) => { _resetStatus.Stop(); UpdateStatusText(); };
         _bridgePoll.Tick += (_, _) => PollBridgeDelivery();
-        _replyPoll.Tick += (_, _) => PollReply();
+        _replyPoll.Tick += (_, _) => { PollReply(); PollWorkingProgress(); };
 
         Directory.CreateDirectory(AppPaths.DataDir);
         Directory.CreateDirectory(AppPaths.LogDir);
@@ -138,10 +143,21 @@ internal sealed class TrayContext : ApplicationContext
             }));
             Task.Delay(5000).ContinueWith(_ => Ui(() => { _overlay.ShowThinking(); Log.Info("[preview] thinking"); Task.Delay(1300).ContinueWith(_ => Ui(() => _overlay.Dump("thinking"))); }));
             Task.Delay(8000).ContinueWith(_ => Ui(() => { _overlay.ShowFinal("帮我打开浏览器，搜一下今天的天气"); Log.Info("[preview] final"); Task.Delay(1300).ContinueWith(_ => Ui(() => _overlay.Dump("final"))); }));
-            Task.Delay(13000).ContinueWith(_ => Ui(() => { _overlay.FadeOut(); Log.Info("[preview] fadeout"); }));
+            Task.Delay(10300).ContinueWith(_ => Ui(() => { _overlay.ShowWorking(0, "正在思考…", "已收到指令，正在理解…"); Log.Info("[preview] working"); }));
+            Task.Delay(11300).ContinueWith(_ => Ui(() => { _overlay.ShowWorking(3, "正在操作电脑…", "cua_run_code · 确认更新后的 PaperThink 版本和更新结果"); Log.Info("[preview] working step 3"); }));
+            Task.Delay(12900).ContinueWith(_ => Ui(() => _overlay.Dump("working")));
+            Task.Delay(14300).ContinueWith(_ => Ui(() => { _overlay.SetWorkingHoverPreview(true); Log.Info("[preview] working hover"); }));
+            Task.Delay(15900).ContinueWith(_ => Ui(() => _overlay.Dump("working-hover")));
+            Task.Delay(18000).ContinueWith(_ => Ui(() => { _overlay.FadeOut(); Log.Info("[preview] fadeout"); }));
         }
 
         Log.Info($"TrayContext started. root={AppPaths.Root} wake={_settings.WakeWord}");
+
+        if (!string.IsNullOrEmpty(Program.SimulateText))
+        {
+            Log.Info("[simulate] text: " + Program.SimulateText);
+            Task.Delay(1800).ContinueWith(_ => Ui(() => OnFinalText(Program.SimulateText!)));
+        }
     }
 
     private void Ui(Action a)
@@ -163,7 +179,7 @@ internal sealed class TrayContext : ApplicationContext
             case EngineState.Woken:
                 if (_engine.FollowUpActive)
                 {
-                    // 模型说“还需要用户接着回答/补充”，回复播完后自动开续听窗：
+                    // 回复播完后自动开续听窗（默认每轮都有；旧的 FOLLOW_UP 标记也可触发）：
                     // 不响唤醒铃、不要求唤醒词，用户直接说就行。
                     _overlay.ShowFollowUp();
                     Log.Info("overlay: follow-up listening");
@@ -186,7 +202,7 @@ internal sealed class TrayContext : ApplicationContext
             case EngineState.Yielding:
             case EngineState.Error:
             case EngineState.Starting:
-                if (!_replySpeaking) _overlay.FadeOut();
+                if (!_replySpeaking && !_assistantWorking && !_followUpPending) _overlay.FadeOut();
                 break;
         }
         UpdateStatusText(detail);
@@ -202,6 +218,21 @@ internal sealed class TrayContext : ApplicationContext
         _resetStatus.Stop();
         _resetStatus.Interval = 1500;
         _resetStatus.Start();
+
+        // Command is on its way to the voice session: from here until the reply arrives the
+        // assistant is "working". The overlay collapses from the capsule into a glowing ball.
+        _assistantWorking = true;
+        _workShown = false;
+        _workProgressSig = "";
+        int generation = ++_workGeneration;
+        _engine.SetAssistantWorking(true);
+        Task.Delay(450).ContinueWith(_ => Ui(() =>
+        {
+            if (generation != _workGeneration || !_assistantWorking || _replySpeaking || _workShown) return;
+            _workShown = true;
+            _overlay.ShowWorking(0, "正在思考…", "已收到指令，正在准备…");
+            Log.Info("overlay: working ball (waiting for first progress)");
+        }));
     }
 
     private void SaveCommand(string text)
@@ -234,7 +265,13 @@ internal sealed class TrayContext : ApplicationContext
     private void PollBridgeDelivery()
     {
         if (_lastInboxFile == null) { _bridgePoll.Stop(); return; }
-        if (++_bridgePolls > 30) { _bridgePoll.Stop(); Log.Warn("bridge ack timeout for " + _lastInboxFile); return; }
+        if (++_bridgePolls > 30)
+        {
+            _bridgePoll.Stop();
+            Log.Warn("bridge ack timeout for " + _lastInboxFile);
+            OnAssistantWorkingFailed("语音助手没有回应（超时）");
+            return;
+        }
         try
         {
             var p = Path.Combine(AppPaths.DataDir, "voice-bridge", "last-delivery.json");
@@ -260,9 +297,75 @@ internal sealed class TrayContext : ApplicationContext
                 string err = root.TryGetProperty("error", out var e) ? (e.GetString() ?? "") : "";
                 Log.Warn($"bridge ack: delivery error for {file}: {err}");
                 _statusItem.Text = "语音助手投递失败，见 data\\voice-bridge\\bridge.log";
+                OnAssistantWorkingFailed("语音助手投递失败：" + err);
             }
         }
         catch (Exception ex) { Log.Warn("bridge ack poll: " + ex.Message); }
+    }
+
+    private void OnAssistantWorkingFailed(string message)
+    {
+        if (!_assistantWorking) return;
+        message = Shorten(message, 80);
+        Log.Warn("assistant working failed: " + message);
+        EndWorkingState();
+        _overlay.ShowNotice(message);
+        _resetStatus.Stop();
+        _resetStatus.Interval = 1500;
+        _resetStatus.Start();
+        _statusItem.Text = "语音助手出错了 — " + Shorten(message, 30);
+    }
+
+    private void EndWorkingState()
+    {
+        if (!_assistantWorking) return;
+        _assistantWorking = false;
+        _workGeneration++;
+        _workShown = false;
+        _workProgressSig = "";
+        _engine.SetAssistantWorking(false);
+    }
+
+    /// <summary>Polls data\voice-bridge\progress.json: latest step / instruction while the assistant is working.</summary>
+    private void PollWorkingProgress()
+    {
+        if (!_assistantWorking) return;
+        try
+        {
+            var p = Path.Combine(AppPaths.DataDir, "voice-bridge", "progress.json");
+            if (!File.Exists(p)) return;
+            string raw;
+            using (var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var sr = new StreamReader(fs, Encoding.UTF8))
+                raw = sr.ReadToEnd();
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            string file = root.TryGetProperty("file", out var f) ? (f.GetString() ?? "") : "";
+            if (string.IsNullOrEmpty(_lastInboxFile) || !string.Equals(file, _lastInboxFile, StringComparison.Ordinal)) return;
+            string state = root.TryGetProperty("state", out var st) ? (st.GetString() ?? "") : "";
+            string stage = root.TryGetProperty("stage", out var sg) ? (sg.GetString() ?? "") : "";
+            string detail = root.TryGetProperty("detail", out var dt) ? (dt.GetString() ?? "") : "";
+            if (state == "error")
+            {
+                string err = root.TryGetProperty("error", out var ee) ? (ee.GetString() ?? "") : "";
+                OnAssistantWorkingFailed("这一轮出错了：" + (err.Length > 0 ? err : stage));
+                return;
+            }
+            if (state != "working") return;
+            int step = 0;
+            if (root.TryGetProperty("step", out var se) && se.ValueKind == JsonValueKind.Number) step = Math.Max(0, se.GetInt32());
+            if (stage.Length == 0) stage = "正在思考…";
+            if (detail.Length == 0) detail = "正在处理…";
+            string sig = step + "|" + stage + "|" + detail;
+            if (_workShown && sig == _workProgressSig) return;
+            _workProgressSig = sig;
+            _workShown = true;
+            _overlay.ShowWorking(step, stage, detail);
+            Log.Info($"overlay: working step={step} {stage} {detail}");
+        }
+        catch (JsonException) { /* file could be mid-write */ }
+        catch (IOException) { /* transient */ }
+        catch (Exception ex) { Log.Warn("progress poll: " + ex.Message); }
     }
 
     // ------------------------------------------------------------------ 语音助手回复 → 胶囊再现 + TTS 朗读
@@ -305,6 +408,7 @@ internal sealed class TrayContext : ApplicationContext
         var parsed = FollowUp.StripMarker(rawText);
         var text = CleanReply(parsed.Text);
         if (text.Length == 0) return;
+        if (_assistantWorking) EndWorkingState();
         bool followUp = followUpFlag || parsed.Flagged;
         _replyFollowUp = followUp;
         Log.Info("assistant reply: " + text + (followUp ? " [FOLLOW_UP]" : ""));
@@ -338,15 +442,22 @@ internal sealed class TrayContext : ApplicationContext
         UpdateStatusText();
         bool followUp = _replyFollowUp;
         _replyFollowUp = false;
+        bool shouldFollowUp = _settings.FollowUpAlways || followUp;
+        _followUpPending = shouldFollowUp;
         Task.Delay(spoke ? 700 : 3500).ContinueWith(_ => Ui(() =>
         {
-            if (_replySpeaking) return;
-            if (followUp && _engine.BeginFollowUp(_settings.FollowUpWaitMs))
+            if (_replySpeaking) { _followUpPending = false; return; }
+            _followUpPending = false;
+            if (shouldFollowUp && _engine.BeginFollowUp(_settings.FollowUpWaitMs))
             {
-                Log.Info("follow-up requested by model -> auto listening");
+                Log.Info(shouldFollowUp && _settings.FollowUpAlways
+                    ? "auto follow-up -> listening (no wake word)"
+                    : "follow-up requested by model -> auto listening");
                 return;
             }
-            if (followUp) Log.Warn("follow-up requested but engine could not start listening");
+            if (shouldFollowUp) Log.Warn("follow-up requested but engine could not start listening");
+            // The user may have already woken the mic during the short delay: do not hide that.
+            if (_engine.State == EngineState.Woken || _engine.State == EngineState.Recognizing) return;
             _overlay.FadeOut();
         }));
     }
@@ -372,7 +483,11 @@ internal sealed class TrayContext : ApplicationContext
                     : "正在聆听…";
                 break;
             case EngineState.Recognizing: s = "正在识别…"; break;
-            case EngineState.Showing: s = "已识别" + (string.IsNullOrEmpty(detail) ? "" : "：" + Shorten(detail, 24)); break;
+            case EngineState.Showing:
+                s = _assistantWorking
+                    ? "语音助手正在工作…"
+                    : "已识别" + (string.IsNullOrEmpty(detail) ? "" : "：" + Shorten(detail, 24));
+                break;
             case EngineState.Paused: s = "已暂停监听"; break;
             case EngineState.Yielding: s = "让路中 — 别的应用正在用麦克风"; break;
             case EngineState.Error: s = "出错：" + Shorten(detail ?? "", 40); break;

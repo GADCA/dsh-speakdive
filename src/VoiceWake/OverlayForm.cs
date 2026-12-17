@@ -39,7 +39,7 @@ namespace VoiceWake;
 /// </summary>
 public sealed class OverlayForm : Form
 {
-    private enum Mode { Listening, Thinking, Final, Notice, Reply }
+    private enum Mode { Listening, Thinking, Final, Notice, Reply, Working }
 
     // ------------------------------------------------------------------ geometry
 
@@ -66,6 +66,11 @@ public sealed class OverlayForm : Form
     private const float OrbR = 22.5f;
     private const float OrbX = PillX + 41f;           // 81 — measured off the reference
     private const float OrbY = CCY;
+
+    // Collapsed "working" form: the capsule squeezes into a glowing ball at the centre.
+    private const float BallR = 29.5f;
+    private const float BallX = CCX;
+    private const float BallY = CCY;
 
     private const int SS = 2;                         // supersampling factor
 
@@ -150,6 +155,21 @@ public sealed class OverlayForm : Form
 
     private static Color C(int r, int g, int b) => Color.FromArgb(255, r, g, b);
 
+    // Saturated cyan → blue → violet → magenta cycle for the collapsed working ball.
+    private static readonly float[] BallPalPos = { 0f, 0.14f, 0.28f, 0.42f, 0.56f, 0.70f, 0.84f, 0.93f, 1f };
+    private static readonly Color[] BallPalCol =
+    {
+        C( 28, 222, 255),   // cyan
+        C( 44, 168, 255),   // sky blue
+        C( 82, 112, 255),   // indigo
+        C(132,  86, 255),   // violet
+        C(190,  96, 255),   // orchid
+        C(255, 104, 222),   // pink
+        C(255, 128, 190),   // rose
+        C(104, 232, 232),   // aqua
+        C( 28, 222, 255),
+    };
+
     // ------------------------------------------------------------------ state
 
     private readonly System.Windows.Forms.Timer _anim = new() { Interval = 33 };
@@ -161,6 +181,12 @@ public sealed class OverlayForm : Form
     private Mode _mode = Mode.Listening;
     private string _title = "正在聆听";
     private string _subtitle = "你好小yi";
+    private int _workStep;
+    private string _workStage = "正在思考…";
+    private string _workDetail = "";
+    private float _workMorph;            // 0 = expanded working capsule, 1 = collapsed ball
+    private bool _workHover;
+    private bool _workHoverForced;       // --preview helper
 
     private Bitmap? _vec;        // GDI+ crisp layer (2x, premultiplied)
     public static string? DumpDir;   // when set (--dump), each shown state is saved as PNG here
@@ -378,6 +404,31 @@ public sealed class OverlayForm : Form
         ShowNow();
     }
 
+    /// <summary>
+    /// The assistant is working: the capsule squeezes into a flowing-light ball. Hovering the
+    /// ball expands the capsule again to show the latest step / instruction.
+    /// </summary>
+    public void ShowWorking(int step, string stage, string detail)
+    {
+        bool entering = _mode != Mode.Working;
+        _mode = Mode.Working;
+        _workStep = Math.Max(0, step);
+        _workStage = string.IsNullOrWhiteSpace(stage) ? "正在思考…" : stage.Trim();
+        _workDetail = string.IsNullOrWhiteSpace(detail) ? "正在处理…" : detail.Trim();
+        _title = (_workStep > 0 ? $"第 {_workStep} 步 · " : "") + _workStage;
+        _subtitle = _workDetail;
+        if (entering)
+        {
+            _workMorph = 0f;      // start as the capsule, then collapse into the ball
+            _workHover = false;
+            _phase = 0f;
+        }
+        ShowNow();
+    }
+
+    /// <summary>Preview/testing hook: behave as if the cursor were over the working ball.</summary>
+    public void SetWorkingHoverPreview(bool on) => _workHoverForced = on;
+
     public void FadeOut() => _target = 0f;
 
     /// <summary>Render one frame and write the premultiplied BGRA buffer as raw .bgra + .txt meta.</summary>
@@ -401,12 +452,14 @@ public sealed class OverlayForm : Form
 
     private void Tick()
     {
-        bool flowing = _mode == Mode.Thinking || _mode == Mode.Final || _mode == Mode.Reply;
+        bool flowing = _mode == Mode.Thinking || _mode == Mode.Final || _mode == Mode.Reply || _mode == Mode.Working;
         bool listening = _mode == Mode.Listening;
         _phase += flowing ? 0.13f : (listening ? 0.05f : 0.03f);
 
         _neon += ((flowing ? 1f : 0f) - _neon) * 0.10f;
         _orbRing += ((listening ? 1f : 0f) - _orbRing) * 0.12f;
+
+        if (_mode == Mode.Working && Visible) UpdateWorkHover();
 
         if (Math.Abs(_opacity - _target) > 0.005f)
         {
@@ -418,6 +471,27 @@ public sealed class OverlayForm : Form
             if (_opacity <= 0f && _target == 0f) { Hide(); return; }
             Render();
         }
+    }
+
+    private void UpdateWorkHover()
+    {
+        bool over = _workHoverForced;
+        if (!over)
+        {
+            var p = PointToClient(Cursor.Position);
+            float sc = Math.Max(1f, DeviceDpi / 96f);
+            float lx = p.X / sc, ly = p.Y / sc;
+            float dx = lx - BallX, dy = ly - BallY;
+            bool overBall = dx * dx + dy * dy <= (BallR + 9f) * (BallR + 9f);
+            bool overPill = _workMorph < 0.80f
+                            && lx >= PillX - 8f && lx <= PillX + PillW + 8f
+                            && ly >= PillY - 8f && ly <= PillY + PillH + 8f;
+            over = overBall || overPill;
+        }
+        _workHover = over;
+        float target = over ? 0f : 1f;
+        _workMorph += (target - _workMorph) * 0.16f;
+        if (MathF.Abs(_workMorph - target) < 0.003f) _workMorph = target;
     }
 
     // ------------------------------------------------------------------ layered-window plumbing
@@ -555,6 +629,29 @@ public sealed class OverlayForm : Form
         b = Srgb2LinB(PalCol[0].B);
     }
 
+    private static void BallPaletteRaw(float u, out float r, out float g, out float b)
+    {
+        u -= MathF.Floor(u);
+        for (int i = 0; i < BallPalPos.Length - 1; i++)
+        {
+            if (u >= BallPalPos[i] && u <= BallPalPos[i + 1])
+            {
+                float f = (u - BallPalPos[i]) / (BallPalPos[i + 1] - BallPalPos[i]);
+                var a = BallPalCol[i];
+                var c = BallPalCol[i + 1];
+                float ar = Srgb2LinB(a.R), ag = Srgb2LinB(a.G), ab = Srgb2LinB(a.B);
+                float cr = Srgb2LinB(c.R), cg = Srgb2LinB(c.G), cb = Srgb2LinB(c.B);
+                r = ar + (cr - ar) * f;
+                g = ag + (cg - ag) * f;
+                b = ab + (cb - ab) * f;
+                return;
+            }
+        }
+        r = Srgb2LinB(BallPalCol[0].R);
+        g = Srgb2LinB(BallPalCol[0].G);
+        b = Srgb2LinB(BallPalCol[0].B);
+    }
+
     // ------------------------------------------------------------------ light field
 
     private void RenderField()
@@ -562,6 +659,8 @@ public sealed class OverlayForm : Form
         int w2 = _w2, h2 = _h2;
         byte[] dst = _fldPx!;
         float inv = 1f / _pxPerLogical;
+        bool working = _mode == Mode.Working;
+        float wt = working ? Math.Clamp(_workMorph, 0f, 1f) : 0f;
 
         float neon = _neon;
         float orbK = _orbRing;
@@ -610,7 +709,10 @@ public sealed class OverlayForm : Form
 
                 float qx = MathF.Abs(lx - CCX) - CHX;
                 if (qx < 0f) qx = 0f;
-                float d = MathF.Sqrt(qx * qx + dy * dy) - PR;
+                float dCap = MathF.Sqrt(qx * qx + dy * dy) - PR;
+                float bdx = lx - BallX, bdy = ly - BallY;
+                float dBall = MathF.Sqrt(bdx * bdx + bdy * bdy) - BallR;
+                float d = working ? Lerp(dCap, dBall, wt) : dCap;
 
                 if (d > CullDist)
                 {
@@ -657,6 +759,13 @@ public sealed class OverlayForm : Form
 
                 float u = dist / PERIM;
                 u -= MathF.Floor(u);
+                if (working && wt > 0f)
+                {
+                    float ub = (MathF.Atan2(bdy, bdx) + HALF_PI) / TAU;
+                    ub -= MathF.Floor(ub);
+                    u += (ub - u) * wt;
+                    u -= MathF.Floor(u);
+                }
                 int ui = (int)(u * LN);
                 if (ui < 0) ui = 0; else if (ui > LN - 1) ui = LN - 1;
 
@@ -711,6 +820,7 @@ public sealed class OverlayForm : Form
                     // Focus window for the inner ribbons only: the volume light must sit in the
                     // right-hand third and low, hugging the contour, not wrap the whole capsule.
                     float gate = Smooth((lx - gx0) * gxInv) * gyf;
+                    if (working) gate = Lerp(gate, 1f, wt);
                     for (int k = 0; k < RIB; k++)
                     {
                         float kI = RInner[k] ? innerK : neon;
@@ -760,13 +870,14 @@ public sealed class OverlayForm : Form
                 // ---------------- glass orb ----------------
                 float odx = lx - OrbX, ody = ly - OrbY;
                 float orr2 = odx * odx + ody * ody;
-                if (orr2 < (OrbR + 9f) * (OrbR + 9f))
+                float orbFade = working ? 0f : 1f;
+                if (orbFade > 0.001f && orr2 < (OrbR + 9f) * (OrbR + 9f))
                 {
                     float orr = MathF.Sqrt(orr2);
 
                     float hq = orr / orbHaloR;
                     float halo = E(hq * hq) * (0.030f + 0.030f * flowK);
-                    lr += 0.18f * halo; lg += 0.28f * halo; lb += 1.00f * halo;
+                    lr += 0.18f * halo * orbFade; lg += 0.28f * halo * orbFade; lb += 1.00f * halo * orbFade;
 
                     if (orr < OrbR + 1.6f)
                     {
@@ -818,7 +929,75 @@ public sealed class OverlayForm : Form
                         cb += (ring * 1.00f + ring2) * Lerp(1.00f, 0.90f, side);
 
                         float fill = orr < OrbR ? 1f : E(dr * dr * (1f / 1.3f));
-                        lr += cr * fill; lg += cg * fill; lb += cb * fill;
+                        lr += cr * fill * orbFade; lg += cg * fill * orbFade; lb += cb * fill * orbFade;
+                    }
+                }
+
+                // ---------------- working ball: flowing interior light ----------------
+                if (working && wt > 0.004f)
+                {
+                    float br = MathF.Sqrt(bdx * bdx + bdy * bdy);
+                    if (br < BallR + 1f)
+                    {
+                        float rn = Math.Clamp(br / BallR, 0f, 1f);
+                        float ang = MathF.Atan2(bdy, bdx);
+                        float ua = ang / TAU;
+                        float edge = Smooth(Math.Clamp((1f - rn) * 2.8f, 0f, 1f));
+                        float t = _phase;
+
+                        // Soft aurora wash in the background of the ball.
+                        float sw = 0.5f + 0.5f * MathF.Sin(3f * ang + 7.5f * rn - t * 1.1f + 1.3f * MathF.Sin(rn * 4f - t * 0.4f));
+                        float wash = MathF.Pow(sw, 2.5f) * 0.30f * edge * wt;
+                        BallPaletteRaw(ua + 0.10f * MathF.Sin(rn * 5f - t * 0.5f) + 0.22f, out float wr, out float wg, out float wb);
+                        lr += wr * wash; lg += wg * wash; lb += wb * wash;
+
+                        // Ribbon 1: main orbiting current.
+                        float a1 = ang + t * 0.085f;
+                        float rad1 = 0.56f + 0.20f * MathF.Sin(2f * a1 + 0.4f) + 0.05f * MathF.Sin(4f * a1 - t * 0.33f);
+                        float wd1 = 0.075f + 0.030f * MathF.Sin(3f * a1 + 1.1f);
+                        float q1 = (rn - rad1) / wd1;
+                        float bd1 = E(q1 * q1);
+                        float hl1 = E(q1 * q1 * 0.22f);
+                        float amt1 = (bd1 * 0.95f + hl1 * 0.28f) * (0.55f + 0.45f * (0.5f + 0.5f * MathF.Sin(2f * a1 + 0.7f))) * edge * wt;
+                        BallPaletteRaw(ua + 0.06f * MathF.Sin(3f * a1) + 0.18f, out float r1c, out float g1c, out float b1c);
+                        lr += r1c * amt1 * 1.10f; lg += g1c * amt1 * 1.10f; lb += b1c * amt1 * 1.15f;
+                        float wh1 = MathF.Pow(bd1, 3f) * 0.28f * edge * wt;
+                        lr += wh1; lg += wh1; lb += wh1;
+
+                        // Ribbon 2: counter-rotating outer band.
+                        float a2 = -ang + t * 0.060f;
+                        float rad2 = 0.76f + 0.12f * MathF.Sin(3f * a2 + 1.8f) + 0.04f * MathF.Sin(5f * a2 + t * 0.30f);
+                        float wd2 = 0.060f + 0.022f * MathF.Sin(2f * a2 + 0.3f);
+                        float q2 = (rn - rad2) / wd2;
+                        float bd2 = E(q2 * q2);
+                        float hl2 = E(q2 * q2 * 0.22f);
+                        float amt2 = (bd2 * 0.85f + hl2 * 0.22f) * (0.55f + 0.45f * (0.5f + 0.5f * MathF.Sin(3f * a2 + 2.1f))) * edge * wt;
+                        BallPaletteRaw(-ua + 0.34f + 0.05f * MathF.Sin(4f * a2), out float r2c, out float g2c, out float b2c);
+                        lr += r2c * amt2 * 1.05f; lg += g2c * amt2 * 1.05f; lb += b2c * amt2 * 1.10f;
+                        float wh2 = MathF.Pow(bd2, 3f) * 0.24f * edge * wt;
+                        lr += wh2; lg += wh2; lb += wh2;
+
+                        // Ribbon 3: thin bright inner thread.
+                        float a3 = ang - t * 0.130f;
+                        float rad3 = 0.30f + 0.10f * MathF.Sin(3f * a3 + 0.9f) + 0.04f * MathF.Sin(5f * a3 + t * 0.41f);
+                        float wd3 = 0.040f + 0.015f * MathF.Sin(3f * a3 + 0.7f);
+                        float q3 = (rn - rad3) / wd3;
+                        float bd3 = E(q3 * q3);
+                        float amt3 = bd3 * (0.55f + 0.45f * (0.5f + 0.5f * MathF.Sin(2f * a3 + 1.2f))) * edge * wt;
+                        BallPaletteRaw(ua + 0.53f + 0.04f * MathF.Sin(2f * a3), out float r3c, out float g3c, out float b3c);
+                        lr += r3c * amt3 * 0.95f; lg += g3c * amt3 * 0.95f; lb += b3c * amt3 * 1.00f;
+
+                        // Drifting hot-spot + glass highlight.
+                        float hxc = MathF.Cos(_phase * 0.65f) * BallR * 0.34f;
+                        float hyc = MathF.Sin(_phase * 0.65f) * BallR * 0.27f;
+                        float hdx = bdx - hxc, hdy = bdy - hyc;
+                        float core = E((hdx * hdx + hdy * hdy) * (1f / (BallR * BallR * 0.075f)));
+                        lr += core * 0.18f * wt; lg += core * 0.26f * wt; lb += core * 0.38f * wt;
+
+                        float spx2 = bdx + BallR * 0.30f;
+                        float spy2 = bdy + BallR * 0.40f;
+                        float spec2 = E((spx2 * spx2 / 1.7f + spy2 * spy2 / 0.6f) * (1f / (BallR * BallR * 0.022f)));
+                        lr += spec2 * 0.26f * wt; lg += spec2 * 0.30f * wt; lb += spec2 * 0.36f * wt;
                     }
                 }
 
@@ -924,6 +1103,12 @@ public sealed class OverlayForm : Form
 
         float s = _pxPerLogical;
 
+        if (_mode == Mode.Working)
+        {
+            DrawTexts(g, s);           // fades out as the capsule collapses into the ball
+            return;
+        }
+
         DrawMic(g, s);
         DrawDivider(g, s);
         DrawTexts(g, s);
@@ -939,15 +1124,19 @@ public sealed class OverlayForm : Form
 
     private void DrawTexts(Graphics g, float s)
     {
-        bool wide = _mode == Mode.Final || _mode == Mode.Notice || _mode == Mode.Reply;
-        float textLeft = (PillX + 88f) * s;
-        float textRight = wide ? (PillX + PillW - 16f) * s : (PillX + 206f) * s;
+        bool working = _mode == Mode.Working;
+        bool wide = _mode == Mode.Final || _mode == Mode.Notice || _mode == Mode.Reply || working;
+        float textLeft = (PillX + (working ? 22f : 88f)) * s;
+        float textRight = wide ? (PillX + PillW - (working ? 22f : 16f)) * s : (PillX + 206f) * s;
         float avail = textRight - textLeft;
         if (avail < 10f * s) return;
 
-        float titlePx = (_mode == Mode.Final || _mode == Mode.Reply ? 15.5f : 17.5f) * s;
+        float alphaK = working ? Math.Clamp(1f - _workMorph * 1.25f, 0f, 1f) : 1f;
+        if (alphaK < 0.02f) return;
+
+        float titlePx = ((_mode == Mode.Final || _mode == Mode.Reply) ? 15.5f : (working ? 16f : 17.5f)) * s;
         using (var titleFont = FitFont(g, _title, "Microsoft YaHei UI", FontStyle.Bold, titlePx, avail, 10.5f * s))
-        using (var tb = new SolidBrush(Color.FromArgb(252, 253, 255)))
+        using (var tb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 252, 253, 255)))
         using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {
             Trimming = StringTrimming.EllipsisCharacter,
@@ -958,7 +1147,7 @@ public sealed class OverlayForm : Form
         }
 
         using (var subFont = new Font("Microsoft YaHei UI", 10f * s, FontStyle.Regular, GraphicsUnit.Pixel))
-        using (var sb = new SolidBrush(Color.FromArgb(206, 215, 238)))
+        using (var sb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 206, 215, 238)))
         using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {
             Trimming = StringTrimming.EllipsisCharacter,
