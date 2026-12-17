@@ -21,7 +21,7 @@
         classifierMaxTokens: 96
         escalateAfterErrors: 2
         escalateAfterSteps: 8
-        webToolCallBudget: 2
+        webToolCallBudget: 4
 
 # 2026-12-17: 语音专用快速 preset = minimal 的工具集 + web_search/web_fetch + 当前时间。
 # 原 minimal 只有 cua_run_code/pwsh 等 4 个工具，查资料时模型只能开浏览器用 CUA，慢且没必要。

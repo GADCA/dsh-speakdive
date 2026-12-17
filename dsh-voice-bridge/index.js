@@ -36,7 +36,7 @@ const DEFAULTS = {
   pollMs: 250,
   clientTimeZone: 'Asia/Shanghai',
   maxAttempts: 3,
-  webToolCallBudget: 2,          // per voice turn: one web_search + at most one follow-up web call
+  webToolCallBudget: 4,          // per voice turn: one web_search + up to three follow-up web calls
   autoApproveCuaAccess: true,
   memoryDir: '',                // 默认 <stateDir>\memory（MEMORY.md）
   // —— 自适应思考档位（effort router）——
@@ -99,8 +99,9 @@ const VOICE_SYSTEM_PROMPT = [
   '[先分派任务 · 别把每个问题都当成操作电脑]',
   '- 不用工具就能回答的（概念、算术、翻译、写作、建议、闲聊）直接用大模型知识回答，不调用任何工具。',
   '- 需要最新信息、天气、新闻、价格、论文或期刊官网规定时，直接用 web_search：把不同说法合并进同一次 queries（1~3 条并行查）；',
-  '  需要读原文再用 web_fetch。通常一次 web_search、最多再 web_fetch 一个官网页面；查到可用信息就马上收尾回答。',
-  '- 不要把同一个问题换着词反复搜；最多两轮网络工具还查不到确证，就基于已有信息给出最可信的答案并说明不确定，别原地打转。',
+  '  通常一次 web_search 的摘要片段已经足够作答；只有需要具体条款细节时才 web_fetch 原文，查到可用信息就马上收尾回答。',
+  '- 查资料优先采信期刊官网、出版社指南等一手来源；第三方模板、博客只能在没有官方来源时参考，并说明不确定。',
+  '- 不要把同一个问题换着词反复搜；网络工具总共最多 4 次。用完还没确证，就基于已有信息给出最可信的答案并说明不确定，别原地打转。',
   '- 只有用户确实要操作这台电脑（打开/切换/关闭应用、点击、输入、截屏、看当前屏幕或本地文件、运行命令）',
   '  才用 computer use（cua_run_code）/pwsh。',
   '- 不要用 cua_run_code 打开浏览器、看屏幕来查资料，也不要用 pwsh 抓网页。',
