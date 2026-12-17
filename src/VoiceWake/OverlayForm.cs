@@ -481,8 +481,12 @@ public sealed class OverlayForm : Form
             var p = PointToClient(Cursor.Position);
             float sc = Math.Max(1f, DeviceDpi / 96f);
             float lx = p.X / sc, ly = p.Y / sc;
-            float dx = lx - BallX, dy = ly - BallY;
-            bool overBall = dx * dx + dy * dy <= (BallR + 9f) * (BallR + 9f);
+            float prog = Math.Clamp(_workMorph, 0f, 1f);
+            float travel = Smooth(Math.Clamp((prog - 0.55f) / 0.45f, 0f, 1f));
+            float ballCx = Lerp(OrbX, BallX, travel);
+            float ballR = Lerp(OrbR, BallR, travel);
+            float dx = lx - ballCx, dy = ly - CCY;
+            bool overBall = dx * dx + dy * dy <= (ballR + 9f) * (ballR + 9f);
             bool overPill = _workMorph < 0.80f
                             && lx >= PillX - 8f && lx <= PillX + PillW + 8f
                             && ly >= PillY - 8f && ly <= PillY + PillH + 8f;
@@ -490,8 +494,13 @@ public sealed class OverlayForm : Form
         }
         _workHover = over;
         float target = over ? 0f : 1f;
-        _workMorph += (target - _workMorph) * 0.16f;
-        if (MathF.Abs(_workMorph - target) < 0.003f) _workMorph = target;
+        // Time-based-looking linear steps with per-stage Smooth() easing in RenderWorkField.
+        // The collapse (~0.8 s) and the hover-expand (~0.6 s) are symmetric enough to read as one
+        // continuous deformation: capsule → left ball, then ball → centre.
+        float step = target < _workMorph ? 0.055f : 0.040f;
+        float delta = target - _workMorph;
+        if (MathF.Abs(delta) <= step) _workMorph = target;
+        else _workMorph += MathF.Sign(delta) * step;
     }
 
     // ------------------------------------------------------------------ layered-window plumbing
@@ -541,7 +550,8 @@ public sealed class OverlayForm : Form
         EnsureBuffers(w2, h2);
 
         BuildTables();
-        RenderField();
+        if (_mode == Mode.Working) RenderWorkField();
+        else RenderField();
         RenderVectorLayer();
         Composite();
         Blit();
@@ -1035,6 +1045,258 @@ public sealed class OverlayForm : Form
         });
     }
 
+    // ------------------------------------------------------------------ working state (v19)
+    //
+    // Working mode has its own, deliberately simple visual family:
+    //   * expanded: a plain dark capsule (same place as the listening capsule) with the glowing
+    //     thinking ball sitting on its left, where the microphone orb used to be;
+    //   * collapse: stage A — the capsule retracts into that left ball; stage B — the ball
+    //     glides from the left slot to the screen centre and grows slightly;
+    //   * hover: the same path in reverse.
+    //
+    // The old perimeter aurora is NOT used here (the user asked to keep it, but not for working
+    // capsules). It remains intact in RenderField() and in git history (commit 361e8a6).
+    private void RenderWorkField()
+    {
+        int w2 = _w2, h2 = _h2;
+        byte[] dst = _fldPx!;
+        float inv = 1f / _pxPerLogical;
+
+        float p = Math.Clamp(_workMorph, 0f, 1f);
+        float a = Smooth(Math.Clamp(p / 0.55f, 0f, 1f));             // stage A: capsule → left ball
+        float b = Smooth(Math.Clamp((p - 0.55f) / 0.45f, 0f, 1f));   // stage B: ball glides to centre
+        bool capOn = b <= 0.0001f;
+        float capRight = Lerp(PX1, OrbX, a);
+        float capRad = Lerp(PR, OrbR, a);
+        float capMid = (OrbX + capRight) * 0.5f;
+        float capHalf = (capRight - OrbX) * 0.5f;
+        float capK = 1f - a;
+        float ballCx = Lerp(OrbX, BallX, b);
+        float ballR = Lerp(OrbR, BallR, b);
+
+        float hotK = 1f / (HotSig * HotSig);
+        float siK = 1f / (SkinInSig * SkinInSig);
+        float ihK = 1f / (InnerHaloSig * InnerHaloSig);
+        const float b1k = 1f / (Bl1S * Bl1S), b2k = 1f / (Bl2S * Bl2S);
+        const float b3k = 1f / (Bl3S * Bl3S), b4k = 1f / (Bl4S * Bl4S);
+        float fadeOut0 = CullDist - FadeBand;
+        float fadeInv = 1f / FadeBand;
+
+        // Understated, static rim colours (no flowing aurora on the working capsule).
+        float rimLr = Srgb2LinB(118), rimLg = Srgb2LinB(196), rimLb = Srgb2LinB(255);
+        float rimRr = Srgb2LinB(180), rimRg = Srgb2LinB(160), rimRb = Srgb2LinB(255);
+
+        Parallel.For(0, h2, y =>
+        {
+            float ly = (y + 0.5f) * inv;
+            float dy = ly - CCY;
+            int rowBase = y * w2 * 4;
+
+            for (int x = 0; x < w2; x++)
+            {
+                float lx = (x + 0.5f) * inv;
+                int o = rowBase + x * 4;
+                float lr = 0f, lg = 0f, lb = 0f;
+
+                float wdx = lx - ballCx, wdy = ly - CCY;
+                float rho = MathF.Sqrt(wdx * wdx + wdy * wdy);
+                float db = rho - ballR;
+                float dc = 1e9f;
+                if (capOn)
+                {
+                    float cqx = MathF.Abs(lx - capMid) - capHalf;
+                    if (cqx < 0f) cqx = 0f;
+                    dc = MathF.Sqrt(cqx * cqx + dy * dy) - capRad;
+                }
+
+                if ((!capOn || dc > CullDist) && db > CullDist)
+                {
+                    dst[o] = 0; dst[o + 1] = 0; dst[o + 2] = 0; dst[o + 3] = 0;
+                    continue;
+                }
+
+                // ---------------- simple working capsule ----------------
+                if (capOn)
+                {
+                    if (dc < 0f)
+                    {
+                        float ty = Smooth((ly - PillY) / PillH);
+                        float baseR = Lerp(Srgb2LinB(60), Srgb2LinB(52), ty);
+                        float baseG = Lerp(Srgb2LinB(63), Srgb2LinB(56), ty);
+                        float baseB = Lerp(Srgb2LinB(87), Srgb2LinB(80), ty);
+                        float bdk = 0.82f + 0.18f * Smooth(Math.Clamp(-dc * (1f / 9f), 0f, 1f));
+                        lr += baseR * bdk; lg += baseG * bdk; lb += baseB * bdk;
+                    }
+
+                    if (capK > 0.003f && dc < CullDist)
+                    {
+                        float adc = MathF.Abs(dc);
+                        float w = Math.Clamp((lx - (OrbX - capRad)) /
+                                             MathF.Max(1f, (capRight + capRad) - (OrbX - capRad)), 0f, 1f);
+                        float ww = Smooth(w);
+                        float rimR = Lerp(rimLr, rimRr, ww);
+                        float rimG = Lerp(rimLg, rimRg, ww);
+                        float rimB = Lerp(rimLb, rimRb, ww);
+
+                        // A thin static rim: no travelling highlights and no perimeter ribbons.
+                        float hot = E(adc * adc * hotK) * HotAmp * 0.80f * capK;
+                        lr += rimR * hot; lg += rimG * hot; lb += rimB * hot;
+                        if (dc > 0f)
+                        {
+                            float q = dc * dc;
+                            float bl = (E(q * b1k) * Bl1A + E(q * b2k) * Bl2A
+                                      + E(q * b3k) * Bl3A + E(q * b4k) * Bl4A) * 0.70f * capK;
+                            lr += rimR * bl; lg += rimG * bl; lb += rimB * bl;
+                        }
+                        else
+                        {
+                            float si = (E(dc * dc * siK) * SkinInAmp + E(dc * dc * ihK) * InnerHaloAmp) * 0.65f * capK;
+                            lr += rimR * si; lg += rimG * si; lb += rimB * si;
+                        }
+                    }
+                }
+
+                // ---------------- glowing thinking ball (expanded at left / collapsed at centre) ----------------
+                if (db < CullDist)
+                {
+                    float ang = MathF.Atan2(wdy, wdx);
+                    float ub = (ang + HALF_PI) / TAU;
+                    ub -= MathF.Floor(ub);
+                    int ui = (int)(ub * LN);
+                    if (ui < 0) ui = 0; else if (ui > LN - 1) ui = LN - 1;
+
+                    float ad = MathF.Abs(db);
+                    float ra = _rimA[ui];
+                    float hot = E(ad * ad * hotK) * HotAmp * ra;
+                    lr += _rimR[ui] * hot; lg += _rimG[ui] * hot; lb += _rimB[ui] * hot;
+                    if (db > 0f)
+                    {
+                        float q = db * db;
+                        float bl = E(q * b1k) * Bl1A + E(q * b2k) * Bl2A
+                                 + E(q * b3k) * Bl3A + E(q * b4k) * Bl4A;
+                        lr += _palR[ui] * bl; lg += _palG[ui] * bl; lb += _palB[ui] * bl;
+                    }
+                    else
+                    {
+                        float si = E(db * db * siK) * SkinInAmp + E(db * db * ihK) * InnerHaloAmp;
+                        lr += _palR[ui] * si; lg += _palG[ui] * si; lb += _palB[ui] * si;
+                    }
+
+                    // Ribbons wrapped around the ball (same language as the aurora, but all inside
+                    // the ball's own glow — this is the one showy part of working mode).
+                    {
+                        float fu = ub * LN - ui;
+                        for (int k = 0; k < RIB; k++)
+                        {
+                            float o0 = _ribOff[k][ui], w0 = _ribWid[k][ui];
+                            float off = o0 + (_ribOff[k][ui + 1] - o0) * fu;
+                            float wid = w0 + (_ribWid[k][ui + 1] - w0) * fu;
+                            float q = (db - off) / wid;
+                            float qq = q * q;
+                            if (qq > 12f) continue;
+                            float I = ExpTab[(int)(qq * 256f)] * RInten[k];
+                            lr += _ribR[k][ui] * I; lg += _ribG[k][ui] * I; lb += _ribB[k][ui] * I;
+                        }
+                    }
+
+                    // Ball body (use the capsule body while the ball still sits inside the capsule).
+                    if (db < 0f && !(capOn && dc < 0f))
+                    {
+                        float ty = Smooth((ly - PillY) / PillH);
+                        float baseR = Lerp(Srgb2LinB(60), Srgb2LinB(52), ty);
+                        float baseG = Lerp(Srgb2LinB(63), Srgb2LinB(56), ty);
+                        float baseB = Lerp(Srgb2LinB(87), Srgb2LinB(80), ty);
+                        float bdk = 0.82f + 0.18f * Smooth(Math.Clamp(-db * (1f / 9f), 0f, 1f));
+                        lr += baseR * bdk; lg += baseG * bdk; lb += baseB * bdk;
+                    }
+
+                    float rn = Math.Clamp(rho / ballR, 0f, 1f);
+                    float ua = ang / TAU;
+                    float edge = Smooth(Math.Clamp((1f - rn) * 2.8f, 0f, 1f));
+                    float t = _phase;
+
+                    // Soft aurora wash in the background of the ball.
+                    float sw = 0.5f + 0.5f * MathF.Sin(3f * ang + 7.5f * rn - t * 1.1f + 1.3f * MathF.Sin(rn * 4f - t * 0.4f));
+                    float wash = MathF.Pow(sw, 2.5f) * 0.30f * edge;
+                    BallPaletteRaw(ua + 0.10f * MathF.Sin(rn * 5f - t * 0.5f) + 0.22f, out float wr, out float wg, out float wb);
+                    lr += wr * wash; lg += wg * wash; lb += wb * wash;
+
+                    // Ribbon 1: main orbiting current.
+                    float a1 = ang + t * 0.085f;
+                    float rad1 = 0.56f + 0.20f * MathF.Sin(2f * a1 + 0.4f) + 0.05f * MathF.Sin(4f * a1 - t * 0.33f);
+                    float wd1 = 0.075f + 0.030f * MathF.Sin(3f * a1 + 1.1f);
+                    float q1 = (rn - rad1) / wd1;
+                    float bd1 = E(q1 * q1);
+                    float hl1 = E(q1 * q1 * 0.22f);
+                    float amt1 = (bd1 * 0.95f + hl1 * 0.28f) * (0.55f + 0.45f * (0.5f + 0.5f * MathF.Sin(2f * a1 + 0.7f))) * edge;
+                    BallPaletteRaw(ua + 0.06f * MathF.Sin(3f * a1) + 0.18f, out float r1c, out float g1c, out float b1c);
+                    lr += r1c * amt1 * 1.10f; lg += g1c * amt1 * 1.10f; lb += b1c * amt1 * 1.15f;
+                    float wh1 = MathF.Pow(bd1, 3f) * 0.28f * edge;
+                    lr += wh1; lg += wh1; lb += wh1;
+
+                    // Ribbon 2: counter-rotating outer band.
+                    float a2 = -ang + t * 0.060f;
+                    float rad2 = 0.76f + 0.12f * MathF.Sin(3f * a2 + 1.8f) + 0.04f * MathF.Sin(5f * a2 + t * 0.30f);
+                    float wd2 = 0.060f + 0.022f * MathF.Sin(2f * a2 + 0.3f);
+                    float q2 = (rn - rad2) / wd2;
+                    float bd2 = E(q2 * q2);
+                    float hl2 = E(q2 * q2 * 0.22f);
+                    float amt2 = (bd2 * 0.85f + hl2 * 0.22f) * (0.55f + 0.45f * (0.5f + 0.5f * MathF.Sin(3f * a2 + 2.1f))) * edge;
+                    BallPaletteRaw(-ua + 0.34f + 0.05f * MathF.Sin(4f * a2), out float r2c, out float g2c, out float b2c);
+                    lr += r2c * amt2 * 1.05f; lg += g2c * amt2 * 1.05f; lb += b2c * amt2 * 1.10f;
+                    float wh2 = MathF.Pow(bd2, 3f) * 0.24f * edge;
+                    lr += wh2; lg += wh2; lb += wh2;
+
+                    // Ribbon 3: thin bright inner thread.
+                    float a3 = ang - t * 0.130f;
+                    float rad3 = 0.30f + 0.10f * MathF.Sin(3f * a3 + 0.9f) + 0.04f * MathF.Sin(5f * a3 + t * 0.41f);
+                    float wd3 = 0.040f + 0.015f * MathF.Sin(3f * a3 + 0.7f);
+                    float q3 = (rn - rad3) / wd3;
+                    float bd3 = E(q3 * q3);
+                    float amt3 = bd3 * (0.55f + 0.45f * (0.5f + 0.5f * MathF.Sin(2f * a3 + 1.2f))) * edge;
+                    BallPaletteRaw(ua + 0.53f + 0.04f * MathF.Sin(2f * a3), out float r3c, out float g3c, out float b3c);
+                    lr += r3c * amt3 * 0.95f; lg += g3c * amt3 * 0.95f; lb += b3c * amt3 * 1.00f;
+
+                    // Drifting hot-spot + glass highlight.
+                    float hxc = MathF.Cos(t * 0.65f) * ballR * 0.34f;
+                    float hyc = MathF.Sin(t * 0.65f) * ballR * 0.27f;
+                    float hdx = wdx - hxc, hdy = wdy - hyc;
+                    float core = E((hdx * hdx + hdy * hdy) * (1f / (ballR * ballR * 0.075f)));
+                    lr += core * 0.18f; lg += core * 0.26f; lb += core * 0.38f;
+
+                    float spx2 = wdx + ballR * 0.30f;
+                    float spy2 = wdy + ballR * 0.40f;
+                    float spec2 = E((spx2 * spx2 / 1.7f + spy2 * spy2 / 0.6f) * (1f / (ballR * ballR * 0.022f)));
+                    lr += spec2 * 0.26f; lg += spec2 * 0.30f; lb += spec2 * 0.36f;
+
+                    if (db > fadeOut0)
+                    {
+                        float fd = 1f - Smooth((db - fadeOut0) * fadeInv);
+                        lr *= fd; lg *= fd; lb *= fd;
+                    }
+                }
+
+                bool inside = (capOn && dc < 0f) || db < 0f;
+                float alpha;
+                if (inside)
+                {
+                    alpha = 1f;
+                }
+                else
+                {
+                    float m = lr > lg ? lr : lg;
+                    if (lb > m) m = lb;
+                    alpha = Lin2Srgb(m);
+                }
+
+                dst[o] = (byte)(Lin2Srgb(lb) * 255f + 0.5f);
+                dst[o + 1] = (byte)(Lin2Srgb(lg) * 255f + 0.5f);
+                dst[o + 2] = (byte)(Lin2Srgb(lr) * 255f + 0.5f);
+                dst[o + 3] = (byte)(alpha * 255f + 0.5f);
+            }
+        });
+    }
+
     /// <summary>One soft, gently waving band across the orb interior.</summary>
     private static float OrbBand(float x, float y, float angle, float offset, float width, float freq, float wobble, float amp)
     {
@@ -1126,12 +1388,12 @@ public sealed class OverlayForm : Form
     {
         bool working = _mode == Mode.Working;
         bool wide = _mode == Mode.Final || _mode == Mode.Notice || _mode == Mode.Reply || working;
-        float textLeft = (PillX + (working ? 22f : 88f)) * s;
-        float textRight = wide ? (PillX + PillW - (working ? 22f : 16f)) * s : (PillX + 206f) * s;
+        float textLeft = (PillX + 88f) * s;
+        float textRight = wide ? (PillX + PillW - 16f) * s : (PillX + 206f) * s;
         float avail = textRight - textLeft;
         if (avail < 10f * s) return;
 
-        float alphaK = working ? Math.Clamp(1f - _workMorph * 1.25f, 0f, 1f) : 1f;
+        float alphaK = working ? 1f - Smooth(Math.Clamp(_workMorph / 0.5f, 0f, 1f)) : 1f;
         if (alphaK < 0.02f) return;
 
         float titlePx = ((_mode == Mode.Final || _mode == Mode.Reply) ? 15.5f : (working ? 16f : 17.5f)) * s;
@@ -1146,7 +1408,9 @@ public sealed class OverlayForm : Form
             g.DrawString(_title, titleFont, tb, new RectangleF(textLeft, (PillY + 9f) * s, avail, 23f * s), fmt);
         }
 
-        using (var subFont = new Font("Microsoft YaHei UI", 10f * s, FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var subFont = working
+                   ? FitFont(g, _subtitle, "Microsoft YaHei UI", FontStyle.Regular, 10f * s, avail, 8.2f * s)
+                   : new Font("Microsoft YaHei UI", 10f * s, FontStyle.Regular, GraphicsUnit.Pixel))
         using (var sb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 206, 215, 238)))
         using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {

@@ -333,6 +333,8 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 
 ## 11. 连续对话 + Working 球（2026-12-17，v18）
 
+> **v19 更新（2026-12-17 10:00 后）**：下面 11.1 / 11.2 是 v18 初版（单段 SDF 收束、悬停展开时左侧没有球）。已按用户反馈重做为 v19，见 §11.3：展开态左边是思考球（替代麦克风）、胶囊先收束进左侧球再滑到中央、Working 态不再用外圈流光（旧特效代码保留，见 [overlay-aurora-archive.md](overlay-aurora-archive.md)）。
+
 ### 11.1 改动
 
 - **每轮回复后自动续听**：默认 `followUpAlways: true`。回复的 TTS 播完后总是 `BeginFollowUp(5000)`（不响铃、不用唤醒词）；5 秒没声音直接回到常态监听（不再弹提示语、胶囊淡出）。说「不用了 / 算了 / 取消…」等停止词仍结束续听；`followUpAlways: false` 可切回旧的只有 `[[FOLLOW_UP]]` 标记才续听。
@@ -348,3 +350,15 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
   - TTS 后 `09:50:50.121 FOLLOW-UP #1 listening started (no wake word; wait=5000ms)` → `09:50:55.208 FOLLOW-UP timeout: no speech in 5000ms -> end`。另一次 `reply -> "4"`（turn 10）也在 09:49:19.946 自动续听、09:49:25.012 超时关闭。
   - 真机截图（`data\v20-live-working.png` / `v20-live-working-hover.png`）：自动收束成球；用真实鼠标移到球上后展开显示 `第 2 步 · 正在思考…`，移开后收回。
 - 边界：`--simulate` 走的是 FinalText 入口，没经过真实麦克风 KWS/ASR；带着新行为的口述连续对话仍需真实说一句确认。`--simulate` 是开发/测试参数，正常启动不受影响。
+
+### 11.3 v19：展开态左侧球 + 两段式收束 + 简化胶囊（2026-12-17 10:00 后）
+
+- **新视觉**：Working 模式改走独立的 `RenderWorkField()`（不再调用带外圈极光的 `RenderField()`）：
+  展开时是「简洁深色胶囊 + 左侧的思考球」（球和听写时的麦克风球同一位置 OrbX=81、半径 22.5）；
+  收束分两段：`a=Smooth(p/0.55)` 胶囊向这个左侧球收拢，`b=Smooth((p-0.55)/0.45)` 球从左侧滑到正中 CCX=208 并从半径 22.5 长到 29.5；悬停走反向路径。
+  工作态胶囊只保留静态渐变边线 + 细 glow，不再有外圈流光带／流动高光。旧实现完整保留在 `RenderField()` 的 `working` 分支和 commit `361e8a6`（说明见 [overlay-aurora-archive.md](overlay-aurora-archive.md)）。
+- **动画参数**：`_workMorph` 线性步进（收束 0.040/tick，展开 0.055/tick）；hover 命中测试跟随正在移动的球心/半径，展开时胶囊矩形维持 hover。副标题用 `FitFont` 自动缩小（最低 8.2px）以完整显示步骤详情。
+- **验证**：`--preview` v22 → `data\v22-working.png` / `v22-working-hover.png`（已更新 [overlay-working.png](images/overlay-working.png) / [overlay-working-hover.png](images/overlay-working-hover.png)）；抓了 9 帧收束中间态确认是「胶囊 → 左侧球 → 中央球」的连续变形。`--simulate` 真机链路 `10:05:32.236 FINAL` → `10:05:32.834 overlay: working step=1 正在思考…` → `10:05:33.605 …step=1 正在执行命令… pwsh · …` → `10:05:34.013 step=2 正在思考…` → `10:05:34.426 assistant reply`。
+- 10:06:42–10:07:31 的一次 23 步记事本模拟：progress 一路更新到 `step=23`（`cua_run_code · 定位已打开的记事本窗口`、`pwsh · Start-Process notepad.exe; …` 等）并且 `assistant working` 一直保持；实际把鼠标移到已收束的球上后，展开显示 `第 1 步 · 正在执行命令… / pwsh · Start-Process notepad.exe; …`（`data\v23-live-hover.png`；球在中央时为 `v23-live-ball.png`）。TTS 后 `FOLLOW-UP #1` 5 秒超时正常关闭。
+- **顺手修的噪声 bug**：10:05:37 的测试里，自动续听窗把环境噪声识别成 `ASR raw="。" => command="。"`，曾错误投给模型。已在 `VoiceEngine.FinishUtterance` 里加「必须含至少一个字母/数字（`\p{L}\p{N}`）」过滤，纯标点/噪声不会成为指令。
+- 边界同前：真人口述 KWS/ASR 链路的连续对话仍待实测。

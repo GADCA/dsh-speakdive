@@ -522,9 +522,16 @@ public sealed class VoiceEngine : IDisposable
             var clean = StripWakeWord(full);
             Log.Info($"ASR raw=\"{full}\" => command=\"{clean}\"");
 
+            // Pure punctuation / noise ("。", "…") is not a command: never send it to the model.
+            if (!string.IsNullOrWhiteSpace(clean) && !Regex.IsMatch(clean, @"[\p{L}\p{N}]"))
+            {
+                Log.Info($"ASR result has no words: \"{clean}\" -> ignored");
+                clean = "";
+            }
+
             if (string.IsNullOrWhiteSpace(clean))
             {
-                CancelUtterance(wasFollowUp ? "没听清，先结束续听。" : (string.IsNullOrWhiteSpace(full) ? "没听清，再说一次吧" : full));
+                CancelUtterance(wasFollowUp ? "没听清，先结束续听。" : "没听清，再说一次吧");
                 return;
             }
 
