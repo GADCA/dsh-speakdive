@@ -412,3 +412,11 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - **收紧流光范围**：`Bl1S 2.6→2.5`、`Bl2S 6.5→5.8`、`Bl3S 13→11.5`、`Bl4S 30→22`；`Bl2A .032→.030`、`Bl3A .026→.022`、`Bl4A .014→.011`；`CullDist 42→32`、`FadeBand 14→12`；`AddAuroraBall` 外晕倍率 `1.45→1.25`。`LogicalW/H 456×192` 透明留白、`UiScale .85` 不变（画布仍够用，不会重新出现硬边）。`v39/40 listening-white` 与 `working-hover-white` 可见外晕明显收窄。
 - 预览：preview 在 31s fade 后 32s 再 ShowReply 22 字两行样例（`[preview] reply two-line`），33.5s Dump `reply-two-line`；`shoot.py` 加 `reply-two-line` 截图。docs/images 更新：`overlay-reply.png` 为两行样例，新增 `overlay-reply-scroll.png` 为渐隐滚动样例。
 - 边界：仍为 preview + `--simulate` 验证；未测真实 TTS 逐字同步，两行阈值是固定字号档位。
+
+### 11.9 v25：桌面快捷方式改名 + 透明极光球图标（2026-12-17 11:20 后）
+
+- 用户反馈：桌面快捷方式图标在黑底上看起来是一团黑，要求「把流光的图标搞成透明背景」，快捷方式名称改成软件名。
+- **图标源**：临时给 `OverlayForm.Dump()` 增加 2× 场缓冲导出（`working-field.bgra`，1163×490，premultiplied BGRA；之后已撤销该临时代码），从中心 `(w/2,h/2)` 裁 300×300 square，保留极光球 + 渐隐外晕；以 premultiplied 方式 LANCZOS 缩到 256 后 un-premultiply 回 straight alpha。裁切四边 alpha 均为 0（脚本里断言，避免有透明方底）；无任何深色底板 / 圆角矩形 / 星芒。
+- **产出**：`assets/dsh-speakdive.png` / `assets/dsh-speakdive.ico`（256/128/64/48/32/24/16 多尺寸）；同步覆盖旧的 `assets/voice-assistant.*` 作为同内容 legacy alias。`scripts/make-voice-assistant-icon.py` 已重写为透明背景版本，源改为 `data/_dump/working-field.bgra`。
+- **快捷方式**：`C:\Users\17288\OneDrive\桌面\启动语音助手.lnk` → **`dsh-speakdive.lnk`**；Target/Args/WorkingDirectory 保留（PowerShell hidden → `scripts\start-voice-assistant.ps1`），`IconLocation` → `assets\dsh-speakdive.ico,0`，Description 同步成 `dsh-speakdive — 启动 DeepSeek Harness + VoiceWake 托盘`。桌面仅此一个 `.lnk`。`scripts/start-voice-assistant.ps1` 注释也更新为新名字。
+- **docs**：docs/images/voice-assistant-icon.png / .ico 换成新透明图标；README 功能 bullet 末尾注明 shortcut 更名和 transparent icon。
