@@ -70,7 +70,7 @@ const DEFAULTS = {
     calculator: { aliases: ['计算器', 'calculator'], path: 'calc.exe', args: [], reply: '计算器打开了。' },
     explorer: { aliases: ['资源管理器', '文件资源管理器', '此电脑', 'explorer'], path: 'explorer.exe', args: [], reply: '资源管理器打开了。' },
     edge: {
-      aliases: ['edge', 'edge浏览器', '微软edge', '微软浏览器', '浏览器'],
+      aliases: ['edge', 'edge浏览器', '微软edge', '微软浏览器', '浏览器', 'a浏览器', 'age浏览器', '艾吉浏览器', 'a级浏览器'],
       path: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', args: [], reply: '浏览器打开了。',
     },
     settings: {
@@ -781,9 +781,19 @@ export async function apply(ctx, rawConfig) {
 
   function normalizeFastTarget(target) {
     let t = String(target || '').trim().replace(/^[「『“"']+|[」』”"']+$/g, '').trim()
-    t = t.replace(/^(?:我(?:的|下面的|上面的|下面那个|上面那个|现在的|正在用的|刚才的|那个)|这个|那个|屏幕上的|屏幕里的|当前(?:的)?|界面上的?|窗口里的?)+/g, '')
+    t = t.replace(/^(?:我(?:的|下面的|上面的|下面那个|上面那个|现在的|正在用的|刚才的|那个)|这个|那个|屏幕上的|屏幕里的|当前(?:的)?|界面上的?|窗口里的?|下面(?:的)?|上面(?:的)?|左边(?:的)?|右边(?:的)?|中间(?:的)?)+/g, '')
     t = t.replace(/[。.!！?？]+$/g, '').trim()
     return t
+  }
+
+  function fastAppIdForTarget(target) {
+    const norm = (s) => String(s || '').replace(/\s+/g, '').toLowerCase()
+    const t = norm(target)
+    const apps = (config.localApps && typeof config.localApps === 'object') ? config.localApps : DEFAULTS.localApps
+    for (const [id, app] of Object.entries(apps)) {
+      for (const alias of app.aliases || []) if (norm(alias) === t) return id
+    }
+    return ''
   }
 
   // 自然表达 → 本地快动作。先支持“点击/点开/打开/最小化/最大化/恢复/激活”，
@@ -804,6 +814,10 @@ export async function apply(ctx, rawConfig) {
       if (m) { target = m[1]; verb = m[2].toLowerCase() }
     }
     if (!verb) {
+      m = /(?:把|将)(.+?)(?:给我)?\s*(点出来|弄出来|调出来|切出来|点开|打开)(?:一下|吧|呗)?$/.exec(t)
+      if (m) { target = m[1].replace(/给我$/, ''); verb = m[2] }
+    }
+    if (!verb) {
       if (/^(?:你)?(?:先|再)?\s*(?:退一下|退下|退吧|退回去|退了吧|回去吧?|回去|返回去吧?)(?:吧|呗|了)?$/.test(t))
         return { verb: '退一下', action: 'minimize_foreground', target: 'foreground' }
       return null
@@ -811,10 +825,12 @@ export async function apply(ctx, rawConfig) {
     target = normalizeFastTarget(target)
     if (!target || target.length > 80) return null
     let action = 'click'
-    if (verb === '点开' || verb === '打开') action = 'open'
+    if (['点开', '打开', '点出来', '弄出来', '调出来', '切出来'].includes(verb)) action = 'open'
     else if (verb === '最小化') action = 'minimize'
     else if (verb === '最大化') action = 'maximize'
     else if (['恢复', '激活', '切到', '显示', '唤起'].includes(verb)) action = 'activate'
+    // “点击微信/点击Edge浏览器”如果是本地应用别名，优先走已有窗口激活（比截图点击更准）。
+    if ((action === 'click' || action === 'open') && fastAppIdForTarget(target)) action = 'open'
     return { verb, action, target }
   }
 
@@ -896,6 +912,7 @@ export async function apply(ctx, rawConfig) {
         path.join(REPO_ROOT, 'src', 'FastEyeCapture', 'bin', 'Release', 'net8.0-windows', 'FastEyeCapture.exe'),
       ].find((p) => fs.existsSync(p))
       if (!captureExe) throw new Error('FastEyeCapture.exe missing')
+      const appAliasId = fastAppIdForTarget(target)
 
       // 窗口级操作不用模型/截图：按窗口标题/进程名的模糊匹配直接最小化/最大化/激活。
       if (intent.action === 'minimize' || intent.action === 'maximize' || intent.action === 'activate' || intent.action === 'minimize_foreground') {
@@ -914,12 +931,26 @@ export async function apply(ctx, rawConfig) {
       // “点开/打开 X”：先当作已存在窗口的恢复/激活（比截图点击快）；找不到才继续视觉点击。
       if (intent.action === 'open') {
         const t0 = Date.now()
-        const wr = await runFastWindowHelper(captureExe, 'activate', target)
+        const wr = await runFastWindowHelper(captureExe, 'activate', appAliasId || target)
         if (wr.ok) {
           const tEnd = Date.now()
           log(`fast-eye window: activate ${JSON.stringify(target)} elapsed=${tEnd - t0}ms result=${JSON.stringify(wr)}`)
           await writeReply({ turn: 'fast-window', effort: 'fast-eye', lastText: '好，打开了。', t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
           return true
+        }
+        if (appAliasId) {
+          const apps = (config.localApps && typeof config.localApps === 'object') ? config.localApps : DEFAULTS.localApps
+          const app = apps[appAliasId]
+          if (app?.path) {
+            try {
+              const cp = spawn(app.path, app.args || [], { cwd: app.workdir || undefined, detached: true, stdio: 'ignore' })
+              cp.on('error', (e) => log('fast-eye app launch error: ' + e.message))
+              cp.unref()
+              log(`fast-eye app: launched ${appAliasId} for ASR target ${JSON.stringify(target)}`)
+              await writeReply({ turn: 'fast-window', effort: 'fast-eye', lastText: app.reply || '好，打开了。', t0, tEnd: Date.now(), finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+              return true
+            } catch (e) { log('fast-eye app launch failed: ' + (e?.message || e)) }
+          }
         }
         log(`fast-eye open: no existing window matched ${JSON.stringify(target)}, try single-frame click: ${JSON.stringify(wr)}`)
       }

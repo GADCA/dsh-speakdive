@@ -22,3 +22,12 @@
 4. 用一个**轻量但真实的 1214 CUA harness**替代单帧 planner（保留读屏→动作→回传→下一步）。至少先把 DSH CUA 作为 Fast 快路失败后的可靠兜底实装并验证。
 5. 真实语音指令回归集（至少包含上一轮15条失败句、成功句和空白/停止语），定量通过门槛；未达标 Fast 菜单继续禁用。
 6. 更新 docs/菜单提示/rollback tag。
+
+## Round 2（2026-12-17 21:30）ASR 错词 → 本地 app / 窗口动作
+
+- `normalizeFastTarget` 新增剥离开头的「下面的/上面的/左边的/右边的/中间(的)」等指示词（之前只剥「我下面的」开头，所以「点击下面的A浏览器」目标仍是“下面的A浏览器”）。
+- `DEFAULTS.localApps.edge.aliases` 增补 ASR 误听别名：`a浏览器`、`age浏览器`、`艾吉浏览器`、`a级浏览器`（原已有 edge/edge浏览器/微软edge/微软浏览器/浏览器）。
+- 新 `fastAppIdForTarget(target)`：完全匹配本地 app 别名时把 `click` 改为 `open`（点击 Edge/微信等应用名优先做窗口激活，而不是在截图里找一个可能叫不出名字的图标）。`handleFastEyeVoiceClick` 的 open 分支用 appId 作为窗口查询词（edge 可匹配 msedge 进程），窗口未找到时直接用 `config.localApps[id]` 的 path/args 本地 `spawn`（还是 0 token，不是 DSH）。
+- 新解析 support：「把微信给我点出来」「我微信都不见了呀，把微信给我点出来」里的“把 X 给我点出来”，以及 点出来/弄出来/调出来/切出来 → open；只要句子里含该片段就能抓到，不要求整句以“把”开头。
+- 解析回归（node 直接跑抽取的 normalize/parse 函数，含 edge 误听别名；结果）：点击下面的A浏览器 → open A浏览器；点击下面的age浏览器 → open age浏览器；我微信都不见了呀，把微信给我点出来 → open 微信；点击微信里面的公众号 → click 公众号；点击爸爸 → click 爸爸；点击阅读 → click 阅读。production 的 fastAppIdForTarget 还会把 A浏览器→edge、微信→wechat（config 没 localApps 时用 DEFAULTS），本测试脚本只注入了 edge。
+- 已 reload voice-wake-bridge（no build 需要）。Fast 菜单仍禁用。剩余：OCR/UIA、高清/多屏、真实 CUA harness、真实语音回归。
