@@ -420,3 +420,11 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - **产出**：`assets/dsh-speakdive.png` / `assets/dsh-speakdive.ico`（256/128/64/48/32/24/16 多尺寸）；同步覆盖旧的 `assets/voice-assistant.*` 作为同内容 legacy alias。`scripts/make-voice-assistant-icon.py` 已重写为透明背景版本，源改为 `data/_dump/working-field.bgra`。
 - **快捷方式**：`C:\Users\17288\OneDrive\桌面\启动语音助手.lnk` → **`dsh-speakdive.lnk`**；Target/Args/WorkingDirectory 保留（PowerShell hidden → `scripts\start-voice-assistant.ps1`），`IconLocation` → `assets\dsh-speakdive.ico,0`，Description 同步成 `dsh-speakdive — 启动 DeepSeek Harness + VoiceWake 托盘`。桌面仅此一个 `.lnk`。`scripts/start-voice-assistant.ps1` 注释也更新为新名字。
 - **docs**：docs/images/voice-assistant-icon.png / .ico 换成新透明图标；README 功能 bullet 末尾注明 shortcut 更名和 transparent icon。
+
+### 11.10 v26：快捷方式图标改用 GitHub 原版品牌 logo（2026-12-17 11:28 后）
+
+- 用户反馈：透明极光球图标「还是有点丑」；要求用「原来发表到 github 上面的那一个图标」。
+- 源改为仓库发布的 `docs/images/favicon.png`（GitHub Pages favicon，512 px square，蓝色 D 形 logo；与 README 的 `logo.png` 同一标志）。裁掉透明留白并留 8% 呼吸空间，裁成方形 506 px，LANCZOS 缩到 256；四边 alpha 均为 0。没有改动 logo 图形本身。
+- `scripts/make-voice-assistant-icon.py` 重写：不再用 working-field 极光球 dump，直接从 favicon 生成。输出 `assets/dsh-speakdive-logo.png/.ico`（新路径用于绕过 Explorer 的旧图标缓存）；同时把 `assets/dsh-speakdive.*`、`assets/voice-assistant.*` 的旧极光球图标覆盖为 logo，不再留旧图。
+- `dsh-speakdive.lnk` 的 `IconLocation` 改为 `assets\dsh-speakdive-logo.ico,0`（名字、Target/Args/WorkingDirectory 不变）；`SHChangeNotify(0x08000000)` 通知 Explorer 刷新。docs/images/voice-assistant-icon.png / .ico 也换回 logo 版；README 的 icon 说明改为 GitHub 原版 logo。
+- 边界：仅 shortcut icon 指定文件与图片改动，VoiceWake 程序、界面动效没有改，进程仍在运行。
