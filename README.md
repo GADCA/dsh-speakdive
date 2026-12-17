@@ -298,6 +298,7 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 - [docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md) — 给 AI Agent 的安装与验收手册
 - [docs/DESIGN-NOTES.md](docs/DESIGN-NOTES.md) — 架构决策与踩坑记录
 - [docs/TESTING.md](docs/TESTING.md) — 实机验证数据
+- [docs/SKYDIVE_10HZ_BENCHMARK.md](docs/SKYDIVE_10HZ_BENCHMARK.md) — 10Hz 视觉循环最小基准：deepseek-flash 单帧→动作约 0.55–0.75s（2026-12-17）
 - [docs/FOLLOWUP_TEST.md](docs/FOLLOWUP_TEST.md) — 自动续听（`[[FOLLOW_UP]]`）的测试方案与实测记录
 - [docs/BENCHMARK.md](docs/BENCHMARK.md) — 成本 / 速度实测，OpenAI Skydive 对比与社区项目调研
 - [docs/SPEED_TEARDOWN.md](docs/SPEED_TEARDOWN.md) — Opensky 速度链路拆解 → 我们已落地的提速改造与前后实测（2026-12-16 晚）
