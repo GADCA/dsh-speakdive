@@ -97,16 +97,16 @@ public sealed class OverlayForm : Form
     // The reference glow is *tight*: at 8 px out it is ~10% of the way from background, and
     // it is gone by ~12 px. An earlier pass used σ up to 24 px, which the layered window
     // rendered as a pale 25 px veil rather than as light.
-    private const float Bl1A = 0.055f, Bl1S = 2.6f;
-    private const float Bl2A = 0.032f, Bl2S = 6.5f;
-    private const float Bl3A = 0.026f, Bl3S = 13.0f;
-    private const float Bl4A = 0.014f, Bl4S = 30.0f;
+    private const float Bl1A = 0.055f, Bl1S = 2.5f;
+    private const float Bl2A = 0.030f, Bl2S = 5.8f;
+    private const float Bl3A = 0.022f, Bl3S = 11.5f;
+    private const float Bl4A = 0.011f, Bl4S = 22.0f;
 
     // The long bloom term is still bright at CullDist, so cutting there would leave a
     // visible ring on a dark desktop. Everything fades to exactly zero over the last
     // FadeBand px instead. (v14 hid this because the premultiply bug crushed the tail first.)
-    private const float CullDist = 42f;               // beyond this the pixel is transparent
-    private const float FadeBand = 14f;               // px over which the field fades out
+    private const float CullDist = 32f;               // beyond this the pixel is transparent
+    private const float FadeBand = 12f;               // px over which the field fades out
 
     // 2-D focus window for the *inner* ribbons (the volume light inside the capsule).
     // The reference carries its interior aurora along the bottom right, under the menu button,
@@ -420,7 +420,7 @@ public sealed class OverlayForm : Form
 
         _mode = Mode.Listening;
         _title = "继续聆听";
-        _subtitle = "直接说 · 不用唤醒";
+        _subtitle = "";             // follow-up only shows the title, no extra line
         // Do NOT reset _phase here: the aurora field should keep moving while the content
         // cross-fades; resetting it would make the background jump at the hand-off.
         ShowNow();
@@ -1331,7 +1331,7 @@ public sealed class OverlayForm : Form
             float wm2 = wmod * wmod;
             float bl = E(q * b1k / wm2) * Bl1A + E(q * b2k / wm2) * Bl2A
                      + E(q * b3k / wm2) * Bl3A + E(q * b4k / wm2) * Bl4A;
-            bl *= (0.78f + 0.22f * wmod) * 1.45f;
+            bl *= (0.78f + 0.22f * wmod) * 1.25f;
             br += _palR[ui] * bl; bg += _palG[ui] * bl; bb += _palB[ui] * bl;
         }
         else
@@ -1504,7 +1504,7 @@ public sealed class OverlayForm : Form
         float titlePx = ((_mode == Mode.Final || _mode == Mode.Reply) ? 15.5f : (working ? 16f : 17.5f)) * s;
         float titleTop = hasSub ? (PillY + 9f) * s : (PillY + (PillH - 23f) * 0.5f) * s;
         using (var titleFont = FitFont(g, _title, "Microsoft YaHei UI", FontStyle.Bold, titlePx, avail, 10.5f * s))
-        using (var tb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 26, 34, 58)))
+        using (var tb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 55, 70, 102)))
         using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {
             Trimming = StringTrimming.EllipsisCharacter,
@@ -1519,7 +1519,7 @@ public sealed class OverlayForm : Form
             using (var subFont = working
                        ? FitFont(g, _subtitle, "Microsoft YaHei UI", FontStyle.Regular, 10f * s, avail, 8.2f * s)
                        : new Font("Microsoft YaHei UI", 10f * s, FontStyle.Regular, GraphicsUnit.Pixel))
-            using (var sb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 70, 85, 120)))
+            using (var sb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 84, 100, 130)))
             using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
             {
                 Trimming = StringTrimming.EllipsisCharacter,
@@ -1541,7 +1541,7 @@ public sealed class OverlayForm : Form
         float avail = (PillW - 88f - 16f) * s;
         float px = 19.5f * s;
         using var font = new Font("Microsoft YaHei UI", px, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var tb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 26, 34, 58));
+        using var tb = new SolidBrush(Color.FromArgb((int)(255 * alphaK), 55, 70, 102));
         using var fmt = (StringFormat)StringFormat.GenericTypographic.Clone();
         fmt.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces;
         fmt.Trimming = StringTrimming.None;
@@ -1557,6 +1557,29 @@ public sealed class OverlayForm : Form
             return;
         }
 
+        // Not a single line: first try a calm static two-line reply (the preferred layout).
+        // Try progressively smaller type so moderately long answers still avoid a ticker.
+        var wrap = (StringFormat)StringFormat.GenericTypographic.Clone();
+        wrap.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;     // wrap allowed
+        wrap.Trimming = StringTrimming.None;
+        wrap.LineAlignment = StringAlignment.Center;
+        foreach (float logicalPx in new[] { 19.5f, 17.5f, 16.0f })
+        {
+            using var twoFont = new Font("Microsoft YaHei UI", logicalPx * s, FontStyle.Bold, GraphicsUnit.Pixel);
+            float lineH = twoFont.GetHeight(g);
+            var layout = g.MeasureString(_title, twoFont, new SizeF(avail, 10000f), wrap);
+            int lines = Math.Max(1, (int)MathF.Round(layout.Height / lineH));
+            if (lines <= 2)
+            {
+                float blockH = lineH * 2f;
+                g.DrawString(_title, twoFont, tb,
+                    new RectangleF(textLeft, CCY * s - blockH * 0.5f, avail, blockH + 1f), wrap);
+                return;
+            }
+        }
+
+        // Only when it cannot fit two lines at all: the slow single-line ticker, now with
+        // soft alpha fades at both ends instead of a hard clipping line.
         float t = (float)_replyScrollTime;
         const float hold = 0.7f;
         float dur = Math.Clamp(_title.Length * 0.20f, 2.0f, 18.0f);
@@ -1564,8 +1587,26 @@ public sealed class OverlayForm : Form
         float offset = maxOff * u;
 
         var state = g.Save();
-        g.SetClip(new RectangleF(textLeft - 1f, (PillY + 2f) * s, avail + 2f, (PillH - 4f) * s));
-        g.DrawString(_title, font, tb, new RectangleF(textLeft - offset, top, width + 20f * s, textH), fmt);
+        g.SetClip(new RectangleF(textLeft, (PillY + 2f) * s, avail, (PillH - 4f) * s));
+        var drawRect = new RectangleF(textLeft - offset, top, width + 20f * s, textH);
+        if (offset <= 0.5f)
+        {
+            g.DrawString(_title, font, tb, drawRect, fmt);
+        }
+        else
+        {
+            float fade = Math.Min(26f * s, avail * 0.20f);
+            Color ink = Color.FromArgb((int)(255 * alphaK), 55, 70, 102);
+            Color clear = Color.FromArgb(0, 55, 70, 102);
+            using var gb = new LinearGradientBrush(
+                new RectangleF(textLeft, top, avail, textH), clear, clear, 0f);
+            gb.InterpolationColors = new ColorBlend(4)
+            {
+                Colors = new[] { clear, ink, ink, clear },
+                Positions = new[] { 0f, fade / avail, 1f - fade / avail, 1f }
+            };
+            g.DrawString(_title, font, gb, drawRect, fmt);
+        }
         g.Restore(state);
     }
 
@@ -1602,7 +1643,7 @@ public sealed class OverlayForm : Form
 
         float tx = boxX + 14f, tw = boxW - 28f;
         using (var titleFont = FitFont(g, _title, "Microsoft YaHei UI", FontStyle.Bold, 11.5f * s, tw * s, 8.5f * s))
-        using (var tb = new SolidBrush(Color.FromArgb(255, 24, 34, 58)))
+        using (var tb = new SolidBrush(Color.FromArgb(255, 55, 70, 102)))
         using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {
             Trimming = StringTrimming.EllipsisCharacter,
@@ -1613,7 +1654,7 @@ public sealed class OverlayForm : Form
         }
 
         using (var subFont = FitFont(g, _subtitle, "Microsoft YaHei UI", FontStyle.Regular, 8.8f * s, tw * s, 7.4f * s))
-        using (var sb = new SolidBrush(Color.FromArgb(255, 70, 84, 120)))
+        using (var sb = new SolidBrush(Color.FromArgb(255, 84, 100, 130)))
         using (var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {
             Trimming = StringTrimming.EllipsisCharacter,

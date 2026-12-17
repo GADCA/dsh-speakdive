@@ -158,6 +158,13 @@ internal sealed class TrayContext : ApplicationContext
             Task.Delay(24000).ContinueWith(_ => Ui(() => _overlay.Dump("reply-mid")));
             Task.Delay(29000).ContinueWith(_ => Ui(() => _overlay.Dump("reply-late")));
             Task.Delay(31000).ContinueWith(_ => Ui(() => { _overlay.FadeOut(); Log.Info("[preview] reply fadeout"); }));
+            Task.Delay(32000).ContinueWith(_ => Ui(() =>
+            {
+                _overlay.ShowReply("我帮你查了一下，今天天气不错，适合出去走走。");
+                Log.Info("[preview] reply two-line");
+            }));
+            Task.Delay(33500).ContinueWith(_ => Ui(() => _overlay.Dump("reply-two-line")));
+            Task.Delay(35000).ContinueWith(_ => Ui(() => { _overlay.FadeOut(); Log.Info("[preview] reply two-line fadeout"); }));
         }
 
         Log.Info($"TrayContext started. root={AppPaths.Root} wake={_settings.WakeWord}");

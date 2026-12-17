@@ -401,3 +401,14 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - `RenderVectorLayer()` 正常画完新 listening 矢量层并 `g.Dispose()` 后，`ApplyListenFade()`：0–42% 旧回复层 `1−Smooth(t/.42)` 淡出（新层 alpha0）；42–100% 新聆听标题+波形 `Smooth((t−.42)/.58)` 淡入。用 `MultiplyVectorAlpha`（LockBits 把所有 BGRA 乘 alpha）缩放新层，再用 `ColorMatrix`（四个对角 = oldA）把 `_vecPrev` 叠回去。**不是两个标题重叠鬼影**；整个胶囊和光场一直可见，`_neon`/`_orbRing` 按原平滑自然从 reply 过渡到 listening。`EndListenFade()` 在结束后释放快照。simulate 实测 `v38-followup-fade-*`、sheet：旧回复淡出→新「继续聆听」+波形出现。
 - **删除右侧装饰**：`DrawRightWidgets()` 里的 sparkle（`DrawSparkle` 两枚四芒星 + 径向光斑）和 menu（圆形底色、描边、三个点）整段删除，`DrawSparkle()` 方法一并删。保留 waveform（随语音跳动，唯一有动态信息的右侧元素），中心从 `PillX+249` 移到 `PillX+263`，让 12 条波形在剩余右栏里左右对称居中（文字仍在 `PillX+206` 前结束）。
 - 验证：`dotnet build` 成功；`v37/v38-listening.png` 确认只剩波形、星芒和三点已消失；真实 `--simulate` 11:04:03→11:04:10（`assistant reply` → spoken → `overlay: follow-up listening`）触发过渡，截图看到旧回复→淡出→续听（后续「没听清…」是模拟未口述 5s 超时的正常 notice，不是 bug）。
+
+### 11.8 v24：回复排版与文字色、滚动渐隐、续听去副标题、收紧外晕（2026-12-17 11:15 左右）
+
+- 用户反馈：滚动黑字太丑；滚动左右要有渐变遮罩；长回复分两行更好、分两行就别滚；续听只显示「继续聆听」；外圈流光太宽要压缩（球外也一样）。
+- **回复文字颜色**：原来是近黑 `(26,34,58)`（对浅底 234,238,255 对比度 13.8:1，过硬）。按浅色玻璃面的常见做法换成深蓝灰：主文字 `(55,70,102)` = `#374666`（约 8.15:1，仍过 WCAG AAA 大字 / AA 正文），副文字 `(84,100,130)`（约 5.16:1，过 AA）；普通标题、悬停气泡文字同步用同一组色，整体更协调。对比度用相对亮度公式手算验证。
+- **回复排版**：`DrawReplyText` 先量 19.5px 单行；放得下→原样一行。放不下→用带自动换行的 GDI+ `MeasureString` 依次试 19.5 / 17.5 / 16px，选第一个「行数 ≤ 2」的字号静态画两行（`LineAlignment=Center`，按 `Font.GetHeight` 的两行块垂直居中），**两行后不再滚动**。连 16px 两行都放不下才回退单行 19.5px 滚动。preview 的 22 字「我帮你查了一下，今天天气不错，适合出去走走。」→19.5px 两行静态（`v40-reply-two-line`、`reply-two-line-white.png`）；57 字长句→16px 仍 5 行→单行滚动。
+- **滚动两端渐隐**：只有滚动分支用带 alpha 的 `LinearGradientBrush` + `ColorBlend`：两端各 0 alpha，中间 `ink`（两端 fade 宽 = min(26×s, avail×20%)，四个 stop 0 / fade/avail / 1−fade/avail / 1）；`offset<=0.5` 仍用纯色，所以停顿在开头的前 0.7s 不会把首字淡掉。裁剪矩形改成精确的 textLeft/avail，边界处 alpha=0，不再是硬切一条线。`v39 reply-early/mid-white` 与 `reply-mask-zoom.png` 可看到左右都柔和淡出。
+- **续听只显示标题**：`ShowFollowUp` 的 `_subtitle` 从「直接说 · 不用唤醒」清空，`hasSub=false`→标题按已有逻辑垂直居中；`v40-followup-title.png` 为 simulate 续听截图，只剩「继续聆听」+ 波形。
+- **收紧流光范围**：`Bl1S 2.6→2.5`、`Bl2S 6.5→5.8`、`Bl3S 13→11.5`、`Bl4S 30→22`；`Bl2A .032→.030`、`Bl3A .026→.022`、`Bl4A .014→.011`；`CullDist 42→32`、`FadeBand 14→12`；`AddAuroraBall` 外晕倍率 `1.45→1.25`。`LogicalW/H 456×192` 透明留白、`UiScale .85` 不变（画布仍够用，不会重新出现硬边）。`v39/40 listening-white` 与 `working-hover-white` 可见外晕明显收窄。
+- 预览：preview 在 31s fade 后 32s 再 ShowReply 22 字两行样例（`[preview] reply two-line`），33.5s Dump `reply-two-line`；`shoot.py` 加 `reply-two-line` 截图。docs/images 更新：`overlay-reply.png` 为两行样例，新增 `overlay-reply-scroll.png` 为渐隐滚动样例。
+- 边界：仍为 preview + `--simulate` 验证；未测真实 TTS 逐字同步，两行阈值是固定字号档位。
