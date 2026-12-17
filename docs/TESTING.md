@@ -531,3 +531,11 @@ turn/end (completed) → assistant text 含 [[FOLLOW_UP]]
 - **测试方式**：为避免再次被自动续听录到现场说话，**测试期间让 VoiceWake 保持停止**。手动启动同参 `FastEyeCapture` watcher，写状态文件 `{"mode":"fast","active":true}`，发一条不命中语法的 inbox「现在看一下我的屏幕，告诉我是什么软件」→ bridge 日志 `fast-mode voice: ... first=807ms total=1096ms usage={inputTokens:904,outputTokens:38,...} reply={"action":"reply","text":"当前屏幕显示的是 PaperThink（…）…"}`；同一时间线**没有 `turn N start`/DSH**，证明是单帧快 planner。然后杀 watcher/删状态文件、启动 VoiceWake PID6228 (20:59:42)；启动后读 reply id 抑制旧 reply，没有重播也没有自动续听。没有新的 unintended voice turn。
 - **未验证**：托盘菜单手工点 Fast → 第一次唤醒 → 状态文件写入这条 UI 链（systemInput=false），需用户实际试；Fast planner 的 click 分支没真实执行（只测了 unmatched→reply），但使用与既有已验证的 `FastEyeCapture --click` 同样的验证+换算。用户首次用 Fast 建议从「点击阅读」这类安全目标开始。
 - **回滚**：当前上一个已推送版本为 `901cef8`（窗口快操作修复），之前 `d628ea4`（Fast eye 日常模式 v34）。本次新的 tag 待提交后补。
+
+### 11.21 v37：Fast 模式被禁用并开始重做——Round 1：点击验收（2026-12-17 21:20–21:28）
+
+- **止损**：21:20 起 `_fastModeItem` 文本“Fast 模式（重做中 · 暂不可用）”、`Enabled=false`，VoiceWake 重启 PID23784；日常模式仍可勾选。提交 `500c5ea`。原因：21:01–21:04 的 Fast 真实使用成功率极低，ASR 屡错、模型多次 wait、4次发出点击但未验收，B站点击后截图仍新建标签页却回“好，点好了”。
+- **官方资料**：DeepSeek V4.1-Flash-1214 (2026-12-14) 大幅提高长程 CUA；OSWorld V2.1 83.3*。官方指南强调需要 Agent 框架：读屏→模型决策→客户端执行→结果回传→下一步，DSH/Codex/Claude Code/OpenCode 等支持；它并非单帧猜坐标 prompt。旧 Fast 绕开 DSH CUA，故 1214 的 CUA 提升基本没用上；日常模式的 `cua_run_code` 才是正式回路。
+- **新验收**：`FastEyeCapture.exe --image-diff before.jpg after.jpg`（每4px采样 RGB差>45 → changedPct）。对上一轮真实失败图：B站点击前→后只有 **1.13%**（地址栏 placeholder 变，仍新建标签页）→低于2.5%阈值，判失败；不同页面33.46%。`handleFastEyeVoiceClick` 在 `usingLiveFrame` 时点击前存 `verify-before-*.jpg`，等最多1.2s拿新帧存 after 并比较；`changedPct < 2.5`/无新帧/不ok → **不写“好，点好了。”**，日志 `VERIFY FAILED ... fallback to DSH instead of claiming success`，finally 删除两临时图。
+- **回退改动**：`handleFile` 的 Fast 模式分支不再调用单帧 planner 后说没看清；fast 路失败/没把握/验收失败 → log `fast path did not verify; fallback to DSH 1214 CUA (no fake success)` → 继续走原 DSH session-controller 正式 CUA 回路。Fast 菜单目前仍禁用，需后续 OCR/UIA、多屏、高清、ASR纠错与真实回归达标后才重新开放。
+- **本轮验证**：node --check OK；dotnet build FastEyeCapture 0 errors；`dist\FastEyeCapture.exe --image-diff` 对上述真实图输出 1.13 / 33.46；publish 后 bridge plugin reload。未向正在运行的语音会话发 inbox（避免再次误收现场语音）。新的“点击成功判定”未在真实语音上端到端演练；详情与未完成清单见 `docs/FAST_EYE_REWORK.md`。

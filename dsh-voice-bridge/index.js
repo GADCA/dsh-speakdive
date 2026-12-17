@@ -858,6 +858,23 @@ export async function apply(ctx, rawConfig) {
     })
   }
 
+  function runFastImageDiff(exe, beforePath, afterPath) {
+    return new Promise((resolve) => {
+      let out = ''
+      let cp
+      try { cp = spawn(exe, ['--image-diff', beforePath, afterPath], { windowsHide: true }) }
+      catch (e) { resolve({ ok: false, error: String(e?.message || e) }); return }
+      cp.stdout?.setEncoding('utf8')
+      cp.stdout?.on('data', (d) => { out += d })
+      cp.once('error', (e) => resolve({ ok: false, error: String(e?.message || e) }))
+      cp.once('exit', (code) => {
+        let obj = null
+        try { obj = JSON.parse(out.trim().split(/\r?\n/).filter(Boolean).pop() || 'null') } catch { }
+        resolve(obj || { ok: false, error: 'bad diff output: ' + out.slice(0, 100) })
+      })
+    })
+  }
+
   async function handleFastEyeVoiceClick(text, rec) {
     if (config.fastEyeVoice === false || !state.sessionId) return false
     const intent = parseFastVoiceIntent(text)
@@ -871,6 +888,8 @@ export async function apply(ctx, rawConfig) {
     let metaPath = latestPath + '.meta'
     let usingLiveFrame = false
     let child = null
+    let verifyBeforePath = ''
+    let verifyAfterPath = ''
     try {
       const captureExe = [
         path.join(REPO_ROOT, 'dist', 'FastEyeCapture', 'FastEyeCapture.exe'),
@@ -986,6 +1005,12 @@ export async function apply(ctx, rawConfig) {
       if (!validClick) { log('fast-eye voice: no confident location, fallback to DSH'); return false }
       const sx = Math.round(Number(action.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
       const sy = Math.round(Number(action.y) * Number(meta.screenHeight) / Number(meta.frameHeight))
+      if (usingLiveFrame) {
+        verifyBeforePath = path.join(dir, `verify-before-${Date.now()}.jpg`)
+        fs.writeFileSync(verifyBeforePath, bytes)
+      }
+      let beforeMtime = 0
+      try { beforeMtime = fs.statSync(latestPath).mtimeMs } catch { }
       await new Promise((resolve, reject) => {
         const cp = spawn(captureExe, ['--click', String(sx), String(sy)], { windowsHide: true })
         const timer = setTimeout(() => { try { cp.kill() } catch { } reject(new Error('click helper timeout')) }, 3000)
@@ -993,6 +1018,25 @@ export async function apply(ctx, rawConfig) {
         cp.once('exit', (code) => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error('click helper exit ' + code)) })
       })
       const tEnd = Date.now()
+      if (usingLiveFrame) {
+        let afterBytes = null
+        for (let i = 0; i < 15; i++) {
+          await waitMs(80)
+          try {
+            const st = fs.statSync(latestPath)
+            if (st.mtimeMs > beforeMtime) { afterBytes = fs.readFileSync(latestPath); break }
+          } catch { /* watcher replacing file */ }
+        }
+        if (!afterBytes) { log('fast-eye voice: VERIFY no new screenshot within 1.2s -> fallback to DSH'); return false }
+        verifyAfterPath = path.join(dir, `verify-after-${Date.now()}.jpg`)
+        fs.writeFileSync(verifyAfterPath, afterBytes)
+        const d = await runFastImageDiff(captureExe, verifyBeforePath, verifyAfterPath)
+        log(`fast-eye voice: VERIFY after click target=${JSON.stringify(target)} diff=${JSON.stringify(d)} afterMs=${Date.now() - tEnd}`)
+        if (!d.ok || !(Number(d.changedPct) >= 2.5)) {
+          log('fast-eye voice: VERIFY FAILED (screen barely changed) -> fallback to DSH instead of claiming success')
+          return false
+        }
+      }
       log(`fast-eye voice: CLICKED target=${JSON.stringify(target)} label=${JSON.stringify(action.label)} screen=(${sx},${sy}) total=${tEnd - t0}ms (shadow pre-check: ${first}ms first token)`)
       await writeReply({
         turn: 'fast-click', effort: 'fast-eye', lastText: '好，点好了。',
@@ -1007,6 +1051,9 @@ export async function apply(ctx, rawConfig) {
       if (!usingLiveFrame) {
         try { if (fs.existsSync(latestPath)) fs.unlinkSync(latestPath) } catch { /* ignore */ }
         try { if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath) } catch { /* ignore */ }
+      }
+      for (const vp of [verifyBeforePath, verifyAfterPath]) {
+        try { if (vp && fs.existsSync(vp)) fs.unlinkSync(vp) } catch { /* ignore */ }
       }
       fastEyeRunning = false
     }
@@ -1529,24 +1576,9 @@ export async function apply(ctx, rawConfig) {
     // —— Fast 模式：上面语法快路没命中的，也全程留在 FastEye（单帧模型 → 直接鼠标），
     // 绝不进入 DSH computer use。做不到就回一句没看清，让用户再说，不让 DSH 接管。 ——
     if (fastEyeMode === 'fast') {
-      const fastModeHandled = await handleFastModeVoice(text, rec)
-      if (!fastModeHandled) {
-        try {
-          await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: '快眼正在忙，稍后再说一次吧。', t0: Date.now(), tEnd: Date.now(), finalAt: Number(rec?.tFinal) || Date.now(), prefetches: [] })
-        } catch { /* ignore */ }
-      }
-      state.processed.push(fileName)
-      if (state.processed.length > 1000) state.processed = state.processed.slice(-500)
-      const out = {
-        at: new Date().toISOString(), file: fileName, text, status: 'delivered', error: null,
-        sessionId: state.sessionId || null, requestId: 'voice-wake:' + fileName, ts: rec?.ts ?? null,
-        effort: 'fast-mode', recalled: [], fastEye: true, fastMode: true,
-      }
-      state.lastDelivery = out
-      saveState()
-      deliveryOut(out)
-      try { fs.renameSync(full, path.join(deliveredDir, fileName)) } catch (e) { log('archive delivered file failed: ' + e.message) }
-      return
+      // 2026-12-17 晚重做：单帧猜坐标的尝试失败/没把握时，不再直接回“没看清”后卡死，
+      // 而是回退到 DSH 的正式 1214 CUA 回路（带截图反馈/Accessibility/多步）。
+      log('fast mode: fast path did not verify; fallback to DSH 1214 CUA (no fake success)')
     }
 
     // 同一个 inbox 文件 → 同一个 requestId：即使重试/崩溃重启，session-controller 也会按

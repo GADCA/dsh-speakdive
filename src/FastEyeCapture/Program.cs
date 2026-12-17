@@ -173,8 +173,42 @@ internal static class Program
         return 0;
     }
 
+    private static int ImageDiff(string a, string b)
+    {
+        try
+        {
+            using var ia = new Bitmap(a);
+            using var ib = new Bitmap(b);
+            if (ia.Width != ib.Width || ia.Height != ib.Height)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = "dimension mismatch" }));
+                return 1;
+            }
+            int step = 4, total = 0, diff = 0;
+            for (int y = 0; y < ia.Height; y += step)
+            for (int x = 0; x < ia.Width; x += step)
+            {
+                var p = ia.GetPixel(x, y);
+                var q = ib.GetPixel(x, y);
+                int d = Math.Abs(p.R - q.R) + Math.Abs(p.G - q.G) + Math.Abs(p.B - q.B);
+                if (d > 45) diff++;
+                total++;
+            }
+            double pct = total > 0 ? 100.0 * diff / total : 0;
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = true, changedPct = Math.Round(pct, 2), sampled = total }));
+            return 0;
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = e.Message }));
+            return 1;
+        }
+    }
+
     private static int Main(string[] args)
     {
+        int di = Array.IndexOf(args, "--image-diff");
+        if (di >= 0 && di + 2 < args.Length) return ImageDiff(args[di + 1], args[di + 2]);
         int wai = Array.IndexOf(args, "--window-action");
         if (wai >= 0 && wai + 1 < args.Length) return WindowCommand(args[wai + 1], Arg(args, "--query", ""));
         if (Array.IndexOf(args, "--window-list") >= 0)
