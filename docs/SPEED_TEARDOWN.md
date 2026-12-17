@@ -4,6 +4,8 @@
 > 结论：Opensky 的“快”主要不是模型更快，而是 **上下文极小 + 每步只有一张新图 + 动作成批 + 本地短路 + 关 thinking**。我们已把这些里最能落地的部分做进语音桥，并把 Opensky 完整卸载。
 > 实测环境与边界：Windows 11 x64、24 逻辑处理器、32GB、3840×2160、DeepSeek V4.1 Flash 1214（`deepseek-flash`）。旧语音会话是 `session-1617cfb1…`（`cordis` preset、`reasoningEffort=low`、`effortRouter=true`）；新测试会话是 `session-8515a1ad…`（`minimal` preset、`reasoningEffort=off`、`effortRouter=false`，带 CUA 速查；**测试结束后已随测试产物清理删除，数字取自当时日志**）。变更后尚未做多次统计性实验，数字为单次/对照日志。
 
+> **2026-12-17 15:30 补：** 语音会话再升级为专用 `voice-fast` preset：保留原 minimal 的 4 个工具，加 `web_search` / `web_fetch` 和 `time-context`，共 6 个工具。系统提示现在要求先判断「直接答 / 联网查 / 才操作电脑」；`tools/pre-execute` 每轮最多放行 2 次联网工具。实测「17 乘 23」不调工具 **794ms**，上海天气 1 次 `web_search` **4.1s**；期刊摘要规则走联网搜索，不再打开浏览器/看屏幕。下面提到 `minimal`、4 工具、system 2,603 字符和输入 2,654–2,890 tokens 的数字是当时 baseline；新的 preset 细节见 [dsh-voice-bridge/README.md](../dsh-voice-bridge/README.md)。
+
 ## 1. Opensky 到底快在哪（按影响排序）
 
 源码：[walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) 是另一个项目；本报告只看 [saadkamal/opensky](https://github.com/saadkamal/opensky) main `934ab9f`。

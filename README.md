@@ -258,6 +258,8 @@ DSH 插件配置在 [dsh-voice-bridge/cordis.patch.yml](dsh-voice-bridge/cordis.
 
 > **2026-12-16 晚已落地速度改造**：语音会话改 `minimal` preset（工具 35→4、system 26,950→2,603 字符、首步 input 15,875→2,654–2,890 tokens）、固定 `reasoningEffort: off`、去掉每条指令的 LLM 判档，并加本地「打开 app」快路径（0 token / 203ms）与 CUA 速查（同一记事本任务 25.97s/17 步 → 5.62s/4 步）。下方与 BENCHMARK 的数字是**改造前**的基准；拆解、改动与前后对照见 **[docs/SPEED_TEARDOWN.md](docs/SPEED_TEARDOWN.md)**。
 
+> **2026-12-17 语音工具升级**：专属 `voice-fast` preset = 原 4 工具 + `web_search` / `web_fetch` + `time-context`（共 6 个工具，不再用电脑屏幕查资料）。提示词先分派「直接答 / 联网查 / 才操作电脑」，每轮联网工具硬上限 2 次。实测纯问答 0.79s，天气 1 次 web_search 4.1s，期刊摘要规则用 web_search/web_fetch，不再走 cua_run_code / pwsh。旧 minimal 数字保留为历史基线。
+
 2026-12-16 在本机真实语音会话实测（DeepSeek V4.1 Flash 1214，高峰价；48 个 completed turn，¥2.326 总成本）：
 
 | 指标 | 实测 |

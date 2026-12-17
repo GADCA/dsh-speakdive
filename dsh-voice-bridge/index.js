@@ -31,11 +31,12 @@ const DEFAULTS = {
   workspacePath: REPO_ROOT,
   workspaceTitle: '语音助手',
   sessionTitle: '语音助手',
-  agentPreset: 'minimal',
+  agentPreset: 'voice-fast',
   permissionPreset: 'danger-full-access',
   pollMs: 250,
   clientTimeZone: 'Asia/Shanghai',
   maxAttempts: 3,
+  webToolCallBudget: 2,          // per voice turn: one web_search + at most one follow-up web call
   autoApproveCuaAccess: true,
   memoryDir: '',                // 默认 <stateDir>\memory（MEMORY.md）
   // —— 自适应思考档位（effort router）——
@@ -95,8 +96,18 @@ const VOICE_SYSTEM_PROMPT = [
   '- 用户是全程免手动的语音交互，不方便看屏幕或点确认。能直接做就直接执行，不要问「要不要我继续」这类多余的话。',
   '- 只有确实缺少关键信息时，才用一句话简短追问，例如：让你代发消息却没给消息内容；约时间却没给时间或地点；',
   '  让你选却没给选项。不要把缺失的关键信息替用户编掉；能问清就先问清，拿到回答再执行。',
+  '[先分派任务 · 别把每个问题都当成操作电脑]',
+  '- 不用工具就能回答的（概念、算术、翻译、写作、建议、闲聊）直接用大模型知识回答，不调用任何工具。',
+  '- 需要最新信息、天气、新闻、价格、论文或期刊官网规定时，直接用 web_search：把不同说法合并进同一次 queries（1~3 条并行查）；',
+  '  需要读原文再用 web_fetch。通常一次 web_search、最多再 web_fetch 一个官网页面；查到可用信息就马上收尾回答。',
+  '- 不要把同一个问题换着词反复搜；最多两轮网络工具还查不到确证，就基于已有信息给出最可信的答案并说明不确定，别原地打转。',
+  '- 只有用户确实要操作这台电脑（打开/切换/关闭应用、点击、输入、截屏、看当前屏幕或本地文件、运行命令）',
+  '  才用 computer use（cua_run_code）/pwsh。',
+  '- 不要用 cua_run_code 打开浏览器、看屏幕来查资料，也不要用 pwsh 抓网页。',
+  '  只有 web_search / web_fetch 不可用或结果不足时才考虑别的办法；查不到就直说。',
+  '- 你的推理、写作、解释和总结能力照常发挥，别只盯着电脑操作。',
   '- 需要操作这台电脑时，优先用 computer use 工具（如 cua_run_code）看屏幕、点击、输入、打开应用；',
-  '  查文件、运行命令可用 PowerShell / 文件工具。',
+  '  查本机文件、运行命令可用 PowerShell / 文件工具。',
   '- 做完后，用一句自然、口语化的中文告诉用户结果（一般 10~30 字，最多两句）：像真人朋友那样完整顺口，',
   '  不要电报体、不要公文腔（少用「已」「完毕」这类），不要 Markdown / 列表 / emoji；',
   '  不要为了短而写得四不像。例如「打开好啦，正停在搜索页。」而不是「已打开」。',
@@ -110,7 +121,8 @@ const VOICE_SYSTEM_PROMPT = [
   '- 你不需要输出 [[FOLLOW_UP]] 之类的标记，正常简短回复即可。用户可能一句一句地给你连续补充指令。',
   '',
   '[速度要求] 用户对延迟很敏感，操作要快：',
-  '- 用最少的 step 完成：能在一个 cua_run_code program 里连续 await 的调用就合并，别拆成多轮。',
+  '- 先判断要不要工具：能直接答就直接答；查资料通常一次 web_search 就够，最多再 web_fetch 一个关键页面。',
+  '- 真的需要操作电脑时用最少的 step：能在一个 cua_run_code program 里连续 await 的调用就合并，别拆成多轮。',
   '- 找窗口：cua.listApps() 找到目标 app → cua.getApp(app.id) → app.getWindows()（一次就够）；别对一堆 app 逐个 getApp（会逐个弹授权、很慢）。',
   '',
   '[CUA 速查 · 少走弯路]',
@@ -519,6 +531,11 @@ export async function apply(ctx, rawConfig) {
       return clipProgressText(a.file_path ?? a.path ?? a.image_path ?? a.filePath ?? a.source ?? '查看图片', 64)
     }
     if (name === 'load_workspace_dependencies') return '检查工作区依赖'
+    if (name === 'web_search') {
+      const qs = Array.isArray(a.queries) ? a.queries.join(' · ') : (a.query ?? '')
+      return clipProgressText(desc || qs || '搜索网页', 64)
+    }
+    if (name === 'web_fetch') return clipProgressText(desc || a.url || '读取网页', 64)
     return clipProgressText(JSON.stringify(a), 64) || name
   }
 
@@ -527,6 +544,8 @@ export async function apply(ctx, rawConfig) {
     if (name === 'pwsh') return '正在执行命令…'
     if (name === 'read_image') return '正在查看图片…'
     if (name === 'load_workspace_dependencies') return '正在检查环境…'
+    if (name === 'web_search') return '正在查资料…'
+    if (name === 'web_fetch') return '正在看网页…'
     return '正在使用工具…'
   }
 
@@ -560,6 +579,7 @@ export async function apply(ctx, rawConfig) {
         lastTool: '',
         lastAction: '',
         steps: 0, errors: 0, stepsSince: 0, errorsSince: 0, escalations: 0, escalatePending: false, t0: Date.now(),
+        webCalls: 0,
       }
       log(`turn ${activeTurn.turn} start (effort=${activeTurn.effort})`)
       writeWorkProgress({ state: 'working', stage: '正在思考…', detail: '已收到指令，正在理解…' })
@@ -715,6 +735,16 @@ export async function apply(ctx, rawConfig) {
   // 才允许该会话的工具去写记忆文件；读类工具不受影响。被拦下时给模型一句可执行的提示。
   ctx.on('tools/pre-execute', async (exec, next) => {
     try {
+      if (exec?.agent?.id === state.sessionId && activeTurn &&
+          (exec.name === 'web_search' || exec.name === 'web_fetch')) {
+        const budget = Math.max(1, Number(config.webToolCallBudget) || 2)
+        if (activeTurn.webCalls >= budget) {
+          log(`web budget: blocked ${exec.name} after ${activeTurn.webCalls}/${budget} calls`)
+          return { kind: 'deny', reason: `语音模式的联网查资料最多 ${budget} 次，已经用完。请立刻用已有信息回答，不确定就直说。` }
+        }
+        activeTurn.webCalls++
+        log(`web budget: ${exec.name} ${activeTurn.webCalls}/${budget}`)
+      }
       if (exec?.agent?.id === state.sessionId && WRITE_TOOL_NAMES.has(exec.name)) {
         let blob = ''
         try { blob = JSON.stringify(exec.arguments ?? '') } catch { /* ignore */ }
