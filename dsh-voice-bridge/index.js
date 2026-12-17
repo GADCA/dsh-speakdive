@@ -918,7 +918,8 @@ export async function apply(ctx, rawConfig) {
       if (intent.action === 'minimize' || intent.action === 'maximize' || intent.action === 'activate' || intent.action === 'minimize_foreground') {
         const t0 = Date.now()
         const helperAction = intent.action === 'minimize_foreground' ? 'minimize-foreground' : intent.action
-        const wr = await runFastWindowHelper(captureExe, helperAction, intent.action === 'minimize_foreground' ? '' : target)
+        // 中文应用别名（记事本→notepad 等）也作为窗口查询词，避免中文标题/英文进程名对不上。
+        const wr = await runFastWindowHelper(captureExe, helperAction, intent.action === 'minimize_foreground' ? '' : (appAliasId || target))
         if (!wr.ok) { log(`fast-eye window: ${intent.action} ${JSON.stringify(target)} no confident match, fallback to DSH: ${JSON.stringify(wr)}`); return false }
         const tEnd = Date.now()
         log(`fast-eye window: ${intent.action} ${JSON.stringify(target)} elapsed=${tEnd - t0}ms result=${JSON.stringify(wr)}`)
@@ -1050,6 +1051,9 @@ export async function apply(ctx, rawConfig) {
       })
       const tEnd = Date.now()
       if (usingLiveFrame) {
+        // Give the UI a moment to paint after the click before sampling. A 195ms sample
+        // once saw 0% though the menu opened (false negative).
+        await waitMs(220)
         let afterBytes = null
         for (let i = 0; i < 15; i++) {
           await waitMs(80)
@@ -1061,9 +1065,21 @@ export async function apply(ctx, rawConfig) {
         if (!afterBytes) { log('fast-eye voice: VERIFY no new screenshot within 1.2s -> fallback to DSH'); return false }
         verifyAfterPath = path.join(dir, `verify-after-${Date.now()}.jpg`)
         fs.writeFileSync(verifyAfterPath, afterBytes)
-        const d = await runFastImageDiff(captureExe, verifyBeforePath, verifyAfterPath)
+        let d = await runFastImageDiff(captureExe, verifyBeforePath, verifyAfterPath)
+        if (d.ok && Number(d.changedPct) < 2.0) {
+          // UI menus/animations can take another beat; retry acceptance once with a later frame.
+          await waitMs(500)
+          try {
+            fs.writeFileSync(verifyAfterPath, fs.readFileSync(latestPath))
+            const d2 = await runFastImageDiff(captureExe, verifyBeforePath, verifyAfterPath)
+            log(`fast-eye voice: VERIFY recheck after extra 500ms diff=${JSON.stringify(d2)}`)
+            if (d2.ok) d = d2
+          } catch { /* keep first result */ }
+        }
         log(`fast-eye voice: VERIFY after click target=${JSON.stringify(target)} diff=${JSON.stringify(d)} afterMs=${Date.now() - tEnd}`)
-        if (!d.ok || !(Number(d.changedPct) >= 2.5)) {
+        // Recalibrated after real-voice Notepad menu success measured 2.42% (was wrongly rejected at 2.5),
+        // while the known false B站 click measured 1.13%. Threshold 2.0 separates those cases.
+        if (!d.ok || !(Number(d.changedPct) >= 2.0)) {
           log('fast-eye voice: VERIFY FAILED (screen barely changed) -> fallback to DSH instead of claiming success')
           return false
         }

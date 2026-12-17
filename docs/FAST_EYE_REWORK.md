@@ -80,3 +80,13 @@
   - **1920×1060 all-screens watcher** 同一个可见 Notepad、同一句 → `first=883ms total=1012ms ... {"action":"wait"}` → 自动回退 DSH turn44，2 steps / 6.85s，回「文件菜单已经展开了。」→ **并屏快眼视觉变差是真实的；回退正常**。
 - **决定**：生产 watcher 和 bridge one-shot capture **回退主屏1280×720**（只去掉 `--all-screens` 调用和1920尺寸；`FastEyeCapture --all-screens` 能力保留、screenX/Y偏移保持）。多屏目标在 Fast 由 DSH CUA 处理，不靠并屏快眼。重启 VoiceWake **PID16124 (21:32:05)**、bridge reload；状态文件/live/Notepad/watcher 全部清理（最终 notepad_left=0, watcher=0）。
 - 当前实测小结（仍未完整）：干净可控案例 2个：1280主屏可见 Notepad「文件」快路成功（click 888ms，验后25.1%）；同案例并屏1920→wait→CUA 6.85s。尚未做真实麦克风多句成功率回归；没有达到正式门槛，**不标 complete**。下一轮该做完整回归表 + 用真实语音确认。
+
+## Round 9（2026-12-17 21:35–21:38）用户授权后：真实麦克风语音路径通过「唤醒→VAD→ASR→FastEye点击→验收→TTS」全链
+
+- 用户说“现在不动电脑，授权给你，测吧”。先把临时 settings `muteOtherSpeakersWhileListening=false`（否则 Woken 会把合成语音静音），用 Windows `System.Speech` Huihui 中文声合成 **「你好小易。」** + 单独的 **「点击文件。」** 两个 WAV，从扬声器播放给麦克风。测试完恢复 `true` 并重启 VoiceWake。
+- 第一次直接合「你好小艺，点击文件」被 ASR 写「你好，小丽点击文件」→ WakePrefix 未剥掉小丽 → DSH 兜底。后来改为先只播「你好小易。」：日志 `ASR raw="你好，小易。" => command=""` → `wake phrase only -> keep listening for the actual command`，**VAD留在Woken等下一句**；随后播「点击文件。」→ `ASR raw="点击文件。" => command="点击文件。"` → FINAL #4。证明真实语音的“唤醒后停顿再说指令”路径也通。
+- 第一次 real-voice Fast 尝试：模型找到文件并点击，但新加的验收等待太短（afterMs195）→ changedPct 0 → 错判失败回退 DSH（turn46 2步6.7s，DSH看到菜单已经开了）。说明不是 cua 动作失败，而是验收采样时机假阴性。
+- **修复**：验收前至少等220ms；若 changedPct<2.0 则额外等500ms再用最新帧重算一次；并把阈值 **2.5→2.0**（上一轮成功25.1%、并屏失败0；DeepSeek `B站` 假成功1.13%，2.0可隔开；实际第二次real-voice菜单成功测得2.42%，2.5会误杀）。改后 reload bridge。
+- **最终成功链路**（21:37:47–21:37:55）：合成为「你好小易。」→ WAKE #4 → ASR/wake-only → 立刻播「点击文件。」→ `ASR raw="点击文件。" => command="点击文件。"` → FastEye live 帧（1280×720主屏）→ `fast-eye voice: first=390ms total=478ms usage={inputTokens:201,outputTokens:17,cacheReadTokens:640,...} text={action:click,x:55,y:73,label:文件}` → `VERIFY after click diff=changedPct 6.77, afterMs=437` → `CLICKED screen=(110,146) total=633ms` → `reply -> 好，点好了。` → VoiceWake `assistant reply spoken` 21:37:55.594。**没有 turn start/DSH**。这是真实音频到点击全链路成功 1 次。
+- 另发现：voice→“最小化记事本”窗口查询之前用中文 target 对英文进程/标题会失配；已把 `fastAppIdForTarget` 的 appId（如 notepad）也用于 minimize/maximize/activate 的窗口查询词（不仅 open）。未单独实测该中文句。
+- 清理：所有测试 wav/Notepad/watcher/state 删除；`muteOtherSpeakersWhileListening` 还原 true；VoiceWake 重启 PID36552 (21:38:11)，无 watcher。还有：FollowUp 普通5s窗在测试间隙偶尔录到一点环境/TTS尾音（ASR raw "。" or "你好小姨"）——无影响，后续可再处理。假成功风险仍靠阈值+DSH兜底；门槛/多句成功率还没正式定义与达成，goal 保持 active。
