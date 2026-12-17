@@ -664,7 +664,11 @@ public sealed class VoiceEngine : IDisposable
     private static bool LooksLikeWakeOnlyText(string text)
     {
         string s = Regex.Replace(text ?? "", @"[\s，,。.!！?？、…~～]", "");
-        if (s.StartsWith("你好") || s.StartsWith("您好")) s = s.Substring(2);
+        // Require the greeting prefix; otherwise a short command such as “小明是谁” starts with
+        // 小 and would be misclassified. A bare exact wake word is handled by StripWakeWord
+        // returning an empty command before this helper is consulted.
+        if (!s.StartsWith("你好") && !s.StartsWith("您好")) return false;
+        s = s.Substring(2);
         if (s.Length == 0) return true;
         return s.Length <= 4 && (s.StartsWith("小") || s.StartsWith("晓"));
     }
