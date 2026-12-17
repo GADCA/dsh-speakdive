@@ -122,3 +122,13 @@
 - 再次临时 mute false、生成「你好小易。」「打开计算器。」Huihui WAV、重启 VoiceWake 后第一次播 wake-only 返回没有日志（可能开头过早），第二次播 WAKE 命中，ASR `你好，小艺` → `wake phrase only`，随后环境声 rms0.04–0.06 被反复识别成「。」并走 `wake phrase only -> keep listening`，未得到「打开计算器」FINAL。我们主动停止 VoiceWake、删 wav、还原 mute=true、重启 PID3164 (21:49:48)，clean（watcher0/stateFalse）。
 - 这是合成 TTS 回灌/环境声的测试台噪声问题，不是功能改坏的证据；但也未获得新成功样本。**不能算成功，也没有代码改动。**
 - 本轮结论：真实语音回归不能靠临时播 TTS 一直跑，应该录制固定测试音频从虚拟音源或耳麦输入，或至少在安静/已知音频链路上测。当前已成功的真声案例仍是：点击文件633ms（verify 6.77%）、最小化记事本112ms；失败慢例与回退也有记录。继续 active。
+
+## Round 12 后直接用户指示：最后真声重试又失败 → 按“不好就算了”停止并再次禁用 Fast
+
+- 用户说明听到多次唤醒“小艺”，并说“再试几次如果还是效果不好就算了”。
+- 最后 1 次真实 TTS 语音重试（重新生成 wake-only/command-only，VoiceWake 临时 mute=false，1280主屏 watcher + Fast state，visual Notepad）：
+  - ASR：`点击文件。` FINAL #1（语音识别正确）。
+  - 但 FastEye 模型这次返回非 click / no confident（`fast-eye voice: no confident location, fallback to DSH`）→ `fast mode: fast path did not verify` → DSH turn49 **5 steps / 10.054s** 才完成（期间又显示/恢复被最小化的 Notepad）。
+  - 同句昨天(21:37)真声成功633ms，今天失败回退10s——**稳定性仍未达门槛**。按用户“算了”，停止继续测试。
+- 处理：恢复 `muteOtherSpeakersWhileListening=true`；删除 wav/watcher/state/Notepad；**重新禁用 Fast 菜单**（`Enabled=false`, 文本“Fast 模式（测试未达标 · 暂不可用）”）避免误点；build/publish，VoiceWake 重启 **PID13712 (21:51:11)**，watcher0 stateFalse。
+- 结论：不宣称 Fast 正式可用；日常模式（DSH 1214 CUA 直接回路）仍在。当前成功与失败案例、已修内容、未完成清单均留档，回滚点沿 `pre-fast-mode-reenable-v2-20261217` 等 tag/commit 历史。Goal 不标 complete。

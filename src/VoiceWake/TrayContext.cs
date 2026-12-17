@@ -76,9 +76,9 @@ internal sealed class TrayContext : ApplicationContext
         _fastEyeItem = new ToolStripMenuItem("日常模式（Fast eye 看屏 · 连续指令）") { CheckOnClick = true };
         _fastEyeItem.ToolTipText = "日常：第一次唤醒起持续以10Hz看主屏并连续续听；点击/窗口类走快路，其他复杂任务仍交给 DSH computer use。说「好的，停止吧」结束。";
         _fastEyeItem.Click += (_, _) => OnFastEyeMenuClick();
-        // 21:45 rework: Fast = 快眼优先，点击必须通过截图验收；失败/没把握时自动交给 DSH 的 1214 CUA 兜底。
-        _fastModeItem = new ToolStripMenuItem("Fast 模式（快眼优先 · 1214 CUA 兜底）") { CheckOnClick = true };
-        _fastModeItem.ToolTipText = "Fast：先尝试快眼/直接鼠标（点击后必须截图验收）；失败/没把握时自动回退 DSH 的 1214 CUA 回路（不再虚报成功）。日常模式则直接走 DSH CUA。";
+        // 21:51 用户说“再试几次不好就算了”：最后真声重试又 wait→DSH 10s，停止试验；Fast 入口再次禁用，避免误点。
+        _fastModeItem = new ToolStripMenuItem("Fast 模式（测试未达标 · 暂不可用）") { CheckOnClick = true, Enabled = false };
+        _fastModeItem.ToolTipText = "Fast 模式真声回归仍不稳定，已暂停。当前可用的是日常模式（DSH 1214 CUA 正式回路）。";
         _fastModeItem.Click += (_, _) => OnFastModeMenuClick();
         _autostartItem = new ToolStripMenuItem("开机自启") { CheckOnClick = true };
         _autostartItem.Checked = Autostart.IsEnabled();
