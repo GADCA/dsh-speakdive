@@ -58,6 +58,7 @@
 - **长期记忆**：只记录用户明确要求记的事实。**不再每轮自动把所有记忆注入上下文**；语音会话有专属 `voice_memory` 工具，模型只在当前请求确实需要用户个人事实时用 1~3 个关键词检索（本地 2-gram，只返回最高分相关条目）；`query:"*"` 才列全部。隐私/上下文/速度都更好。
 - **免手动权限**：只为「语音助手」会话开启 `danger-full-access` 与 CUA 应用授权自动同意。
 - **麦克风完全共享**：与「闪电说」、录屏、会议等任何应用共用麦克风（WASAPI 共享模式）——不抢麦、不打断对方，也不因别家占麦而暂停 KWS。始终只监听唤醒词「你好小yi」，听到后再正常运行；空闲 5 分钟自动卸载 ASR（约 400MB → 130MB）。
+- **监听时静音其他声音**：唤醒后等待/识别你这句话期间（Woken / Recognizing，含自动续听窗），自动把 Windows 所有活动**播放端点**静音（音乐/视频/通知都停），转去处理或播报前恢复原静音状态；原本就静音的端点保持静音。唤醒提示音播完约 900ms 后才静音，不吞提示音。配置 `muteOtherSpeakersWhileListening`（默认 `true`）。日志写 `speaker mute: ...`。
 - **可配置**：唤醒词与阈值、TTS 音色与语速、思考档位与升档阈值、授权策略均可通过配置调整。
 
 ## 界面预览
@@ -167,7 +168,7 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 | 模型 ~265 MB 下载慢 / 中断 | 网络而定，可能 5–15 分钟 | 重跑 `download-models.ps1` 会断点续传；HuggingFace 慢时加 `-HfBase 'https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main'`；KWS 也可用 `-KwsUrl <镜像地址>`。 |
 | `edge-tts` 安装 | 约 1.4 MB 依赖，通常很快 | 固定了含 v2-token 修复的 commit；若 GitHub archive 抽风，重跑 `python -m pip install -r scripts\requirements-tts.txt`。 |
 | TTS 回复很慢 | **运行期**约 5–20 秒/条，长回复更慢（实测 7s / 6s / 19s；最长一轮从唤醒到播完 ~31s），走 Edge-TTS 网络，不是安装卡住 | 提示词已限制回复 10–30 字、最多两句；回复越短越快；命中的句子会缓存；也可临时设 `ttsEnabled: false`（只显文字、不朗读）。 |
-| 日志正常但系统没声音 | 闪电说等语音输入法**录音时会把系统输出设备静音**（`mute=True`），这是它自身行为 | 先检查/解除系统静音（例如任务栏音量图标或音量合成器）。VoiceWake 不抢麦、也不会暂停监听。 |
+| 日志正常但系统没声音 | ① 闪电说等语音输入法**录音时会把系统输出设备静音**（`mute=True`），这是它自身行为。② VoiceWake 自己会在**等待/识别命令时**静音活动播放端点（默认开启），转 Showing/Listening 后自动恢复，日志 `speaker mute: restored N/N` | 先检查/解除系统静音（例如任务栏音量图标或音量合成器）。若 VoiceWake 异常退出没恢复，可手动取消静音；不想让它静音设 `muteOtherSpeakersWhileListening:false`。 |
 | 安全边界 | 语音会话默认 `danger-full-access` + CUA 自动同意，约等于你本人权限 | **不在电脑旁时请暂停监听或退出 VoiceWake**；需要更保守可改 `permissionPreset` / 关闭 `autoApproveCuaAccess`（见“安全与隐私”）。 |
 
 ### 系统要求
@@ -201,6 +202,8 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 | `wakeWord` / `keywordsFile` | `你好小yi` / `config/keywords.txt` | 唤醒词及拼音 token 表 |
 | `kws.threshold` / `kws.score` | `0.25` / `1.0` | 越低越容易唤醒，误触也越多 |
 | `vad.silenceMs` | `800` | 静音判停时长 |
+| `vad.earlySilenceMs` | `350` | 流式识别结果已以句末标点结束时，提前判停的静音阈值 |
+| `muteOtherSpeakersWhileListening` | `true` | 等待/识别命令期间把全部活动播放端点静音，离开 Woken/Recognizing 时恢复（提示音后 900ms 才生效） |
 | `followUpWaitMs` | `5000` | 每轮回复后自动续听窗的等待时长（毫秒）；超时自动关闭 |
 | `followUpAlways` | `true` | 每轮回复后都自动续听 5 秒；`false` = 只有模型输出 `[[FOLLOW_UP]]` 标记才续听（旧行为） |
 | `followUpStopWords` | 常见停止词列表 | 续听时额外停止词；内置还会识别 不用继续对话了 / 取消 / 停止 / 先这样 … 的常见变体 |

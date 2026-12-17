@@ -39,6 +39,7 @@ internal sealed class TrayContext : ApplicationContext
     private int _workGeneration;
     private string _workProgressSig = "";
     private bool _followUpPending;
+    private int _listenMuteEpoch;
 
     public TrayContext()
     {
@@ -194,6 +195,7 @@ internal sealed class TrayContext : ApplicationContext
     {
         if (Program.Preview) return;
         _state = st;
+        bool delayListeningMute = false;
         switch (st)
         {
             case EngineState.Woken:
@@ -215,6 +217,7 @@ internal sealed class TrayContext : ApplicationContext
                     {
                         try { WakeChime.Play(Path.Combine(AppPaths.DataDir, "wake-chime.wav")); }
                         catch (Exception ex) { Log.Warn("cue chime failed: " + ex.Message); try { System.Media.SystemSounds.Asterisk.Play(); } catch { } }
+                        delayListeningMute = true; // let the short wake chime finish before muting the device
                     }
                     _overlay.ShowListening(_settings.WakeWord);
                     if (bargeIn) Log.Info("overlay: barge-in listening");
@@ -231,7 +234,40 @@ internal sealed class TrayContext : ApplicationContext
                 if (!_replySpeaking && !_assistantWorking && !_followUpPending) _overlay.FadeOut();
                 break;
         }
+        ApplyListeningMute(st, delayListeningMute);
         UpdateStatusText(detail);
+    }
+
+    /// <summary>
+    /// While waiting for / recognizing the user's speech mute all render endpoints so music,
+    /// videos or notification sounds don't fight the local ASR. Restore as soon as we stop listening.
+    /// </summary>
+    private void ApplyListeningMute(EngineState st, bool delayForChime)
+    {
+        int epoch = ++_listenMuteEpoch;
+        if (!_settings.MuteOtherSpeakersWhileListening)
+        {
+            SpeakerMute.RestoreAfterListening();
+            return;
+        }
+        if (st != EngineState.Woken && st != EngineState.Recognizing)
+        {
+            SpeakerMute.RestoreAfterListening();
+            return;
+        }
+        if (delayForChime)
+        {
+            // WakeChime.Play is an asynchronous winmm PlaySound (~0.85s). Do not swallow it by
+            // muting immediately; arm the mute for just after the chime if still listening.
+            Task.Delay(900).ContinueWith(_ => Ui(() =>
+            {
+                if (epoch != _listenMuteEpoch) return;
+                if (_state == EngineState.Woken || _state == EngineState.Recognizing)
+                    SpeakerMute.MuteForListening();
+            }));
+            return;
+        }
+        SpeakerMute.MuteForListening();
     }
 
     /// <summary>
@@ -669,6 +705,7 @@ internal sealed class TrayContext : ApplicationContext
     private void ExitApp()
     {
         Log.Info("exit requested");
+        try { SpeakerMute.RestoreAfterListening(); } catch { }
         try { _tray.Visible = false; _tray.Dispose(); } catch { }
         try { _engine.Dispose(); } catch { }
         try { _overlay.Dispose(); } catch { }

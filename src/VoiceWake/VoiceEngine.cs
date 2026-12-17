@@ -670,7 +670,8 @@ public sealed class VoiceEngine : IDisposable
         if (!s.StartsWith("你好") && !s.StartsWith("您好")) return false;
         s = s.Substring(2);
         if (s.Length == 0) return true;
-        return s.Length <= 4 && (s.StartsWith("小") || s.StartsWith("晓"));
+        // “小易17”“小明是谁”不是纯唤醒词残留；只有 小/晓 + 1~3 个汉字的短残片才算。
+        return Regex.IsMatch(s, @"^[小晓][\u4e00-\u9fff]{1,3}$");
     }
 
     private void CancelUtterance(string message)

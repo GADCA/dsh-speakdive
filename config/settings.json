@@ -28,6 +28,7 @@
   "yieldToOtherMicApps": false,
   "yieldOnlyProcesses": [],
   "playCueSound": true,
+  "muteOtherSpeakersWhileListening": true,
   "overlayMs": 6000,
   "asrIdleMinutes": 5,
   "ttsEnabled": true,

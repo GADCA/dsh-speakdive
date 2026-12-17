@@ -154,6 +154,7 @@ workspacePath: 'D:/dsh-speakdive'
 | `yieldToOtherMicApps` | `false` | 旧版「让路」开关；默认完全共享（任何应用占麦时 KWS 都继续监听、不抢麦、不打断） |
 | `yieldOnlyProcesses` | `[]` | 仅旧让路开关开启时才生效；默认空 |
 | `playCueSound` | `true` | 唤醒提示音（`data\wake-chime.wav`，第一次自动生成） |
+| `muteOtherSpeakersWhileListening` | `true` | 等待/识别命令期间自动静音所有活动播放端点，离开后恢复原静音状态；唤醒提示音播完约 900ms 后生效 |
 | `overlayMs` | `6000` | 「已识别」胶囊停留时长 |
 | `asrIdleMinutes` | `5` | ASR 空闲多少分钟卸载（0=不卸载） |
 | `ttsEnabled` | `true` | 是否朗读回复；`false` = 只显示文字 |
@@ -208,8 +209,10 @@ workspacePath: 'D:/dsh-speakdive'
 - `ttsPython` 指到你装 edge-tts 的那个 python；`python -c "import edge_tts"` 应成功。
 - DeepSeek Harness 的回复是否为空？纯工具调用轮次不会触发朗读。
 - **整个系统都没声音**：一些语音输入软件（如「闪电说」）录音时会把默认输出设备静音（mute=true / vol=0），
-  正常结束录音会恢复；如果它卡死就会一直静音。检查系统音量/输出设备，必要时结束卡住的录音进程并取消静音
-  （VoiceWake 默认不再让路；它仍会照常监听唤醒词）。
+  正常结束录音会恢复；如果它卡死就会一直静音。检查系统音量/输出设备，必要时结束卡住的录音进程并取消静音。
+  **另外** VoiceWake 自己默认在等待/识别命令时主动静音所有活动播放端点（`speaker mute: listening ...`），
+  转去处理或播报时会恢复（`speaker mute: restored N/N`）；若它异常退出未恢复，可手动取消静音，或设
+  `muteOtherSpeakersWhileListening:false`。VoiceWake 仍共享麦克风、不抢麦。
 
 **弹了授权 / 没权限操作**
 - 语音会话应自动 `danger-full-access` + 自动同意 CUA 应用授权；若你改过 `permissionPreset` 或

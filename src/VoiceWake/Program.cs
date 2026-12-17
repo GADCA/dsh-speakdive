@@ -18,6 +18,20 @@ internal static class Program
             return;
         }
 
+        if (Array.IndexOf(args, "--selftest-speaker-mute") >= 0)
+        {
+            AppPaths.FindRoot();
+            Directory.CreateDirectory(AppPaths.DataDir);
+            Directory.CreateDirectory(AppPaths.LogDir);
+            Log.Info("[selftest] speaker mute: begin");
+            SpeakerMute.MuteForListening();
+            Log.Info("[selftest] speaker mute: IsActive=" + SpeakerMute.IsActive);
+            Thread.Sleep(500);
+            SpeakerMute.RestoreAfterListening();
+            Log.Info("[selftest] speaker mute: restored IsActive=" + SpeakerMute.IsActive);
+            return;
+        }
+
         using var mutex = new Mutex(true, @"Local\VoiceWake_SingleInstance", out bool createdNew);
         if (!createdNew)
         {

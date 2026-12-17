@@ -75,6 +75,8 @@ public sealed class AppSettings
     /// <summary>仅当 YieldToOtherMicApps=true 时生效的旧版名单；默认空。</summary>
     public string[] YieldOnlyProcesses { get; set; } = Array.Empty<string>();
     public bool PlayCueSound { get; set; } = true;
+    /// <summary>True = while actively listening to a command, mute all playback endpoints, then restore.</summary>
+    public bool MuteOtherSpeakersWhileListening { get; set; } = true;
     public int OverlayMs { get; set; } = 6000;
     /// <summary>ASR 模型空闲多少分钟后卸载（0 = 不卸载）。下次唤醒时再懒加载。</summary>
     public double AsrIdleMinutes { get; set; } = 5;
