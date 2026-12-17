@@ -63,3 +63,11 @@
 - `handleFile` 路由：`if (fastEyeMode === 'fast' || (fastEyeMode !== 'daily' && config.fastEyeVoice !== false))` 尝试快眼；**daily 模式不再尝试单帧快路，直接 DSH**。Fast 模式先 `handleFastEyeVoiceClick`（自然点击/窗口快操作；live watcher 帧点击后有2.5%图差验收）；若返回 false（没把握/验收失败/窗口没匹配）日志 `fast path did not verify; fallback to DSH 1214 CUA`，随后继续原 DSH session-controller 正式回路。`handleFastModeVoice` 单帧 planner 不再调用（保留死代码但无路由——后续清理）。成功快路返回 true（有验收才会写“好，点好了。”）；DSH 回退不会假报成功。
 - 结合前面：多屏高清 capture/meta offset、ASR别名、窗口/app快操作、parser15/15回归、image-diff离线验收都仍在。**真正“1214 CUA harness轻量 loop”尚未写；现在只是恢复了 DSH 原生的完整 CUA 回路作为 Fast 的兜底**，所以速度不会始终0.6s，但可完成率不再靠单帧吹。
 - **尚未进行**：重新开放后的真实语音端到端回归（成功数/速度）、点击验收阈值实测调参（2.5%）、Fast窗口/第二屏真实点击。**本轮不把 objective 标为 complete**。下一次应先无干扰地测一轮（测试时停 VoiceWake，防续听误收现场话）。
+
+## Round 7（2026-12-17 21:29）第一次无干扰端到端回归：Fast 快路失败，但 DSH 1214 CUA 兜底成功
+
+- 测试方法（避免自动续听误收现场语音）：停 VoiceWake；手动启动 `FastEyeCapture --all-screens --width1920 --height1060` watcher 并写 `fast-eye-mode.json={"mode":"fast","active":true}`；启动一行文字的 Notepad；用 inbox 发文本 **「点击文件」**。全程不通过麦克风、不播放 TTS；测完清洁状态并重启 VoiceWake **PID36468 (21:30:04)**，无旧 reply 重播。
+- 快路日志：`fast-eye voice: verb=点击 target="文件" first=954ms total=1004ms frame=live usage={inputTokens:1267,outputTokens:5,...} text={"action":"wait"}`
+  → `fast-eye voice: no confident location, fallback to DSH` → `fast mode: fast path did not verify; fallback to DSH 1214 CUA (no fake success)`。**Fast 快路这次没有发出点击**（视觉模型在1920×1060双屏图里对可见的 Notepad「文件」菜单返回 wait）。
+- 回退日志：DSH turn42，**8 steps / 22.548s / firstText22.462s**，通过 `cua_run_code` 终于点开「文件」菜单并回「记事本的“文件”菜单已经点开了。」。→ 1214 CUA 兜底确实工作（成功），但**不是快**：22.5s；且 Fast 模式仍靠 DSH 才能做成。
+- 结论：端到端回归 1个案例：**快路失败(0/1)，CUA兜底成功(1/1)但耗时22.5s**；不满足“Fast 感”。多屏1920宽可能让模型看得更差（此前1280主屏能点「阅读」）。下一步应对比 1280主屏 / 1920主屏 / all-screens 对同一 Notepad「文件」的 grounding，并考虑截图缩回1280或先 active-screen；必要时增加 retry/模型判验收后的重试；Fast 菜单虽已开放但必须向用户说明当前体验未达标。
