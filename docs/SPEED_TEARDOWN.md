@@ -5,6 +5,8 @@
 > 实测环境与边界：Windows 11 x64、24 逻辑处理器、32GB、3840×2160、DeepSeek V4.1 Flash 1214（`deepseek-flash`）。旧语音会话是 `session-1617cfb1…`（`cordis` preset、`reasoningEffort=low`、`effortRouter=true`）；新测试会话是 `session-8515a1ad…`（`minimal` preset、`reasoningEffort=off`、`effortRouter=false`，带 CUA 速查；**测试结束后已随测试产物清理删除，数字取自当时日志**）。变更后尚未做多次统计性实验，数字为单次/对照日志。
 
 > **2026-12-17 15:30 补：** 语音会话再升级为专用 `voice-fast` preset：保留原 minimal 的 4 个工具，加 `web_search` / `web_fetch` 和 `time-context`，共 6 个工具。系统提示现在要求先判断「直接答 / 联网查 / 才操作电脑」；`tools/pre-execute` 每轮最多放行 4 次联网工具。实测「17 乘 23」不调工具 **794ms**，上海天气 1 次 `web_search` **4.1s**；期刊摘要规则从 118.7s / 21 步的电脑操作降到 **17.6s / 4 步的 web_search**，不再打开浏览器/看屏幕。下面提到 `minimal`、4 工具、system 2,603 字符和输入 2,654–2,890 tokens 的数字是当时 baseline；新的 preset 细节见 [dsh-voice-bridge/README.md](../dsh-voice-bridge/README.md)。
+>
+> **2026-12-17 晚最终：** 用户又说「能用的都开放」：`agentPreset` 改为 shipped **`standard`**（35 个工具全开，含 web_search/web_fetch、文件读写搜索、jobs、skills、subagent、workflow 等），保留完整 agent 能力；`voice-fast` 实验 preset 已从 `cordis.patch.yml` 删除。先用提示词分派「直接答 / 联网查 / 才操作电脑」再执行；35 工具下的纯问答仍为 719ms。另：TTS 新旧回复改为串行取消（不会同时念两段）、说「你好小yi…」可打断 TTS 或取消工作中的 DSH turn 并立刻改口下新指令。
 
 ## 1. Opensky 到底快在哪（按影响排序）
 

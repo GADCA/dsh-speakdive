@@ -82,7 +82,9 @@ internal sealed class ReplySpeaker
         Task<string>? pending = SynthAsync(sentences[0], ct);
         for (int i = 0; i < sentences.Count; i++)
         {
+            ct.ThrowIfCancellationRequested();
             var mp3 = await pending!.ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             pending = i + 1 < sentences.Count ? SynthAsync(sentences[i + 1], ct) : null;
             await PlayAsync(mp3, ct).ConfigureAwait(false);
         }
@@ -121,6 +123,11 @@ internal sealed class ReplySpeaker
         try
         {
             await proc.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            try { proc.Kill(true); } catch { }
+            throw;
         }
         catch (OperationCanceledException)
         {

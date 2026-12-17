@@ -211,16 +211,19 @@ public sealed class VoiceEngine : IDisposable
             else _noiseFloor += (rms - _noiseFloor) * 0.002;
 
             if (_userPaused || _yielding) return;
-            if (_ttsSpeaking) return; // TTS 播放期间冻结唤醒：别把助手自己说的话听成「你好小yi」
 
-            if (_ringMax > 0)
+            // Wake-word KWS stays alive while the assistant speaks or works: saying the wake
+            // phrase then is an explicit barge-in (handled by TrayContext: stop TTS / cancel the
+            // current DSH turn). The ordinary 2.5s pre-roll is only collected when truly idle.
+            bool canKws = _state == EngineState.Listening ||
+                          (_state == EngineState.Showing && (_assistantWorking || _ttsSpeaking));
+            if (canKws)
             {
-                _ring.AddRange(mono);
-                if (_ring.Count > _ringMax) _ring.RemoveRange(0, _ring.Count - _ringMax);
-            }
-
-            if (_state == EngineState.Listening)
-            {
+                if (_state == EngineState.Listening && !_ttsSpeaking && _ringMax > 0)
+                {
+                    _ring.AddRange(mono);
+                    if (_ring.Count > _ringMax) _ring.RemoveRange(0, _ring.Count - _ringMax);
+                }
                 FeedKws(mono, sr);
             }
             else if (_state == EngineState.Woken)
@@ -265,6 +268,7 @@ public sealed class VoiceEngine : IDisposable
     private void BeginWake()
     {
         // called under _gate from audio thread
+        bool bargeIn = _ttsSpeaking || _assistantWorking;
         _wakeCount++;
         _followUp = false;
         _followUpWaitMs = 0;
@@ -274,9 +278,10 @@ public sealed class VoiceEngine : IDisposable
         _speechSeen = false;
         _lastRms = 0;
         _utt.Clear();
-        _utt.AddRange(_ring); // include pre-roll (usually just the tail of the wake word)
+        if (bargeIn) _ring.Clear();                  // old pre-roll may hold TTS / previous turn audio
+        else _utt.AddRange(_ring);                   // normal: include the wake phrase's pre-roll
         _lastPartial = DateTime.MinValue;
-        Log.Info($"WAKE #{_wakeCount} keyword matched (noiseFloor={_noiseFloor:0.0000})");
+        Log.Info($"{(bargeIn ? "BARGE-IN WAKE" : "WAKE")} #{_wakeCount} keyword matched (noiseFloor={_noiseFloor:0.0000})");
 
         // 空闲卸载过的 ASR：趁用户说话这几秒先在后台预热回来，别等说完了再等 ~0.8s 的加载。
         Interlocked.Exchange(ref _lastAsrUseTicks, DateTime.UtcNow.Ticks);

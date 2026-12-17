@@ -27,6 +27,10 @@ internal sealed class TrayContext : ApplicationContext
     private bool _replySpeaking;
     private bool _replyFollowUp;
     private ReplySpeaker? _speaker;
+    private CancellationTokenSource? _replyCts;
+    private Task? _replyTask;
+    private int _replyEpoch;
+    private bool _suppressRepliesUntilNextCommand;
     private EngineState _state = EngineState.Starting;
     private System.Drawing.Icon? _icon;
     private int _finalCount;
@@ -202,12 +206,18 @@ internal sealed class TrayContext : ApplicationContext
                 }
                 else
                 {
-                    if (_settings.PlayCueSound)
+                    // A wake phrase heard while TTS is playing / the assistant is working is a
+                    // user barge-in: stop the speech, cancel the active DSH turn, then listen to
+                    // the new instruction in the same session.
+                    bool bargeIn = _assistantWorking || _replySpeaking;
+                    if (bargeIn) HandleVoiceBargeIn();
+                    if (!bargeIn && _settings.PlayCueSound)
                     {
                         try { WakeChime.Play(Path.Combine(AppPaths.DataDir, "wake-chime.wav")); }
                         catch (Exception ex) { Log.Warn("cue chime failed: " + ex.Message); try { System.Media.SystemSounds.Asterisk.Play(); } catch { } }
                     }
                     _overlay.ShowListening(_settings.WakeWord);
+                    if (bargeIn) Log.Info("overlay: barge-in listening");
                 }
                 break;
             case EngineState.Recognizing:
@@ -224,8 +234,42 @@ internal sealed class TrayContext : ApplicationContext
         UpdateStatusText(detail);
     }
 
+    /// <summary>
+    /// The VoiceEngine only raises this path via the wake-word KWS while busy (say “你好小yi…”).
+    /// It is a deliberate user interruption, not ambient speech: cancel the active task / TTS,
+    /// then let the normal Woken listening flow take the new instruction.
+    /// </summary>
+    private void HandleVoiceBargeIn()
+    {
+        Log.Info($"voice barge-in: working={_assistantWorking} speaking={_replySpeaking}");
+        if (_assistantWorking)
+        {
+            _suppressRepliesUntilNextCommand = true;
+            RequestCancelActiveWork();
+            EndWorkingState();
+        }
+        if (_replySpeaking) CancelReplySpeech();
+        _followUpPending = false;
+    }
+
+    private void RequestCancelActiveWork()
+    {
+        try
+        {
+            string dir = Path.Combine(AppPaths.DataDir, "voice-bridge");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, "control.json");
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, "{\"action\":\"cancel\"}", new UTF8Encoding(false));
+            File.Move(tmp, path, true);
+            Log.Info("voice barge-in: wrote control.cancel for the active DSH turn");
+        }
+        catch (Exception ex) { Log.Warn("voice barge-in: writing cancel control failed: " + ex.Message); }
+    }
+
     private void OnFinalText(string text)
     {
+        _suppressRepliesUntilNextCommand = false;
         _finalCount++;
         _overlay.ShowFinal(text);
         try { Clipboard.SetText(text); } catch (Exception ex) { Log.Warn("clipboard failed: " + ex.Message); }
@@ -409,6 +453,11 @@ internal sealed class TrayContext : ApplicationContext
             string id = root.TryGetProperty("id", out var idEl) ? (idEl.GetString() ?? "") : "";
             if (id.Length == 0 || string.Equals(id, _lastReplyId, StringComparison.Ordinal)) return;
             _lastReplyId = id;
+            if (_suppressRepliesUntilNextCommand)
+            {
+                Log.Info("reply poll: ignored late reply from interrupted turn " + id);
+                return;
+            }
             string text = root.TryGetProperty("text", out var txEl) ? (txEl.GetString() ?? "") : "";
             if (text.Trim().Length == 0) return;
             bool followUp = root.TryGetProperty("followUp", out var fuEl) && fuEl.ValueKind == JsonValueKind.True;
@@ -426,6 +475,7 @@ internal sealed class TrayContext : ApplicationContext
         if (text.Length == 0) return;
         if (_assistantWorking) EndWorkingState();
         bool followUp = followUpFlag || parsed.Flagged;
+        CancelReplySpeech();          // a new reply always supersedes / stops the previous TTS
         _replyFollowUp = followUp;
         Log.Info("assistant reply: " + text + (followUp ? " [FOLLOW_UP]" : ""));
         _overlay.ShowReply(text);
@@ -441,17 +491,66 @@ internal sealed class TrayContext : ApplicationContext
             FinishReply(false);
             return;
         }
-        _ = _speaker.SpeakAsync(text).ContinueWith(t =>
+        int epoch = _replyEpoch;
+        var cts = new CancellationTokenSource();
+        _replyCts = cts;
+        var previous = _replyTask ?? Task.CompletedTask;
+        _replyTask = SpeakReplyAfterAsync(previous, text, epoch, cts);
+    }
+
+    /// <summary>
+    /// Serialize reply audio: wait for the canceled predecessor, then play the newest reply.
+    /// CancelReplySpeech() stops WaveOut/Edge-TTS immediately, so two replies never overlap.
+    /// </summary>
+    private async Task SpeakReplyAfterAsync(Task previous, string text, int epoch, CancellationTokenSource cts)
+    {
+        try { await previous.ConfigureAwait(false); } catch { /* superseded */ }
+        bool ok = false;
+        Exception? error = null;
+        try
         {
-            bool ok = t.Status == TaskStatus.RanToCompletion;
-            if (!ok) Log.Warn("tts speak failed: " + (t.Exception?.GetBaseException().Message ?? t.Status.ToString()));
-            Ui(() => FinishReply(ok));
+            if (cts.IsCancellationRequested) { cts.Dispose(); return; }
+            await _speaker!.SpeakAsync(text, cts.Token).ConfigureAwait(false);
+            ok = true;
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            cts.Dispose();
+            return;
+        }
+        catch (Exception ex) { error = ex; }
+
+        Ui(() =>
+        {
+            if (epoch != _replyEpoch) { cts.Dispose(); return; }
+            if (ReferenceEquals(_replyCts, cts)) _replyCts = null;
+            if (error != null) Log.Warn("tts speak failed: " + (error.GetBaseException().Message ?? error.ToString()));
+            cts.Dispose();
+            FinishReply(ok);
         });
+    }
+
+    /// <summary>Stop the current reply audio and invalidate its continuation (new reply / barge-in).</summary>
+    private void CancelReplySpeech()
+    {
+        _replyEpoch++;
+        var old = _replyCts;
+        _replyCts = null;
+        if (old != null || _replySpeaking) Log.Info("tts: cancel previous reply (superseded / barge-in)");
+        if (old != null) { try { old.Cancel(); } catch { /* already finished */ } }
+        if (_replySpeaking)
+        {
+            _replySpeaking = false;
+            _replyFollowUp = false;
+            _followUpPending = false;
+            _engine.SetTtsSpeaking(false);
+        }
     }
 
     private void FinishReply(bool spoke)
     {
         if (!_replySpeaking) return;
+        int epoch = _replyEpoch;
         Log.Info(spoke ? "assistant reply spoken" : "assistant reply shown (no audio)");
         _replySpeaking = false;
         _engine.SetTtsSpeaking(false);
@@ -462,6 +561,7 @@ internal sealed class TrayContext : ApplicationContext
         _followUpPending = shouldFollowUp;
         Task.Delay(spoke ? 700 : 3500).ContinueWith(_ => Ui(() =>
         {
+            if (epoch != _replyEpoch) return;      // superseded by newer reply or barge-in
             if (_replySpeaking) { _followUpPending = false; return; }
             _followUpPending = false;
             if (shouldFollowUp && _engine.BeginFollowUp(_settings.FollowUpWaitMs))

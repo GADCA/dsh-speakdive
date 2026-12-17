@@ -10,7 +10,7 @@
         # stateDir: 'D:/dsh-speakdive/data/voice-bridge'
         # workspacePath: 'D:/dsh-speakdive'
         sessionTitle: '语音助手'
-        agentPreset: 'voice-fast'
+        agentPreset: 'standard'
         permissionPreset: 'danger-full-access'
         pollMs: 250
         clientTimeZone: 'Asia/Shanghai'
@@ -22,94 +22,3 @@
         escalateAfterErrors: 2
         escalateAfterSteps: 8
         webToolCallBudget: 4
-
-# 2026-12-17: 语音专用快速 preset = minimal 的工具集 + web_search/web_fetch + 当前时间。
-# 原 minimal 只有 cua_run_code/pwsh 等 4 个工具，查资料时模型只能开浏览器用 CUA，慢且没必要。
-# 只给 voice bridge 用这个 preset，不动其他会话的 minimal。
-- insert:
-    - id: preset-voice-fast
-      name: '@deepseek-ai/dsh-agent-preset'
-      config:
-        id: voice-fast
-        name: 语音助手 · 联网版
-        description: VoiceWake 快速语音会话：极简工具 + 联网查资料 + 当前时间
-        order: 5
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: You are a helpful voice assistant.
-              complete: true
-              includeRuntimeContext: false
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-            config:
-              timeZone: Asia/Shanghai
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              read: false
-              readImage: true
-              write: false
-              edit: false
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-            config:
-              search: true
-              fetch: true
-              searchTimeoutMs: 30000
-              fetchTimeoutMs: 30000
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-          - id: persistent-shell
-            name: cordis:group
-            group: true
-            isolate:
-              terminals: true
-            config:
-              - id: pty
-                name: '@deepseek-ai/dsh-terminal'
-              - id: terminal-bash
-                name: '@deepseek-ai/dsh-terminal-bash'
-                disabled: !!js process.platform === 'win32'
-                config:
-                  timeoutMs: 300000
-              - id: persistent-bash
-                name: '@deepseek-ai/dsh-tool-bash-persistent'
-                disabled: !!js process.platform === 'win32'
-                config:
-                  timeoutMs: 300000
-                  description: |-
-                    Run commands in a bash shell
-                    * When invoking this tool, the contents of the "command" parameter does NOT need to be XML-escaped.
-                    * State is persistent across command calls and discussions with the user.
-                    * To inspect a particular line range of a file, e.g. lines 10-25, try 'sed -n 10,25p /path/to/the/file'.
-                    * Please avoid commands that may produce a very large amount of output.
-                    * Please run long lived commands in the background, e.g. 'sleep 10 &' or start a server in the background.
-              - id: terminal-pwsh
-                name: '@deepseek-ai/dsh-terminal-bash'
-                disabled: !!js process.platform !== 'win32'
-                config:
-                  shellDialect: pwsh
-                  timeoutMs: 300000
-              - id: persistent-pwsh
-                name: '@deepseek-ai/dsh-tool-pwsh-persistent'
-                disabled: !!js process.platform !== 'win32'
-                config:
-                  timeoutMs: 300000
-                  description: |-
-                    Run commands in a PowerShell shell
-                    * When invoking this tool, the contents of the "command" parameter does NOT need to be XML-escaped.
-                    * You don't have access to the internet via this tool.
-                    * State is persistent across command calls and discussions with the user.
-                    * Use native Windows paths (C:\...) and $env:NAME variables; this is PowerShell, not bash.
-                    * Please avoid commands that may produce a very large amount of output.
-                    * Please run long lived commands in the background, e.g. 'Start-Job' or start a server with Start-Process.

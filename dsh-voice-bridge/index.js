@@ -31,7 +31,7 @@ const DEFAULTS = {
   workspacePath: REPO_ROOT,
   workspaceTitle: '语音助手',
   sessionTitle: '语音助手',
-  agentPreset: 'voice-fast',
+  agentPreset: 'standard',
   permissionPreset: 'danger-full-access',
   pollMs: 250,
   clientTimeZone: 'Asia/Shanghai',
