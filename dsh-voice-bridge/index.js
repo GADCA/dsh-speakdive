@@ -243,6 +243,22 @@ const CLASSIFIER_SYSTEM_PROMPT = [
   '只输出一行 JSON，不要解释：{"effort":"low"}',
 ].join('\n')
 
+// 语义续听判断器：不是匹配用户说的某个词，而是把最近对话交给同一视觉/语言模型，
+// 让它结合上下文判断：助手回答完这句话后，用户是否已经明确结束整段对话、不需要自动续听。
+const END_DECIDER_SYSTEM_PROMPT = [
+  '你是语音助手对话的「续听判断器」。请阅读最近几轮对话和用户刚说的一句话，',
+  '判断：助手正常回答完这句话后，用户是否已经明确要结束这段对话、不该再自动继续聆听。',
+  '必须按整句话的语义和上下文判断，不要只因为出现了「不用 / 算了 / 停 / 退」等字眼就判结束。',
+  '',
+  '返回 {"end":true}：用户在明确收尾、告别或让助手退下，并且语境是结束整段对话。',
+  '例如：「好的，没事了，你退下吧」「不用再听了，先这样」「我知道了，谢谢，再见」。',
+  '',
+  '返回 {"end":false}：普通提问、新指令、补充信息、要求继续或修改任务，',
+  '也包括用户只是拒绝一个提议/取消一个操作、或者用「好的」「嗯」「知道了」作回答但还可能要接着说。',
+  '拿不准时返回 false（继续听）。不要解释，不要读回用户的话。',
+  '只输出一行合法 JSON：{"end":true} 或 {"end":false}',
+].join('\n')
+
 // 注意：DeepSeek Messages API 不允许同一会话从 off（无 thinking）切回 thinking（400:
 // "The content[].thinking in the thinking mode must be passed back to the API"），所以
 // 语音会话始终开启 thinking，档位用 low（最低）/ high / max。这样执行中也能即时升档。
@@ -555,6 +571,8 @@ export async function apply(ctx, rawConfig) {
   // （off→low→high→max）；agent loop 每一步 preStep 都重新读 agent.model.current()，所以下一 step 即生效。
 
   let activeTurn = null
+  // Only used as context for the semantic end-of-conversation decision; not keyword matching.
+  let dialogueTail = []
   let lastCommandText = ''
   let lastCommandFile = ''
   let lastCommandTimestamps = null
@@ -621,6 +639,72 @@ export async function apply(ctx, rawConfig) {
     } catch (e) {
       log(`classifier error after ${Date.now() - t0}ms: ${e?.message || e}`)
       return null
+    } finally { clearTimeout(timer) }
+  }
+
+  // 语义续听判断：在用户指令投递后立即并行问一次 LLM；它只返回 {"end":true|false}。
+  // 不拿用户原话做关键词匹配；只把最近 3 轮对话 + 刚说的这一句交给模型综合判断。
+  // 判断失败或不确定一律按 false（继续听），避免误停。
+  async function classifyConversationEnd(userText, history) {
+    const said = String(userText ?? '').trim()
+    if (!said) return { end: false, ok: false }
+    const llm = ctx.get('llm')
+    if (!llm || typeof llm.stream !== 'function') return { end: false, ok: false }
+    let sel = null
+    try { sel = ctx.agents.get(state.sessionId)?.model?.current?.() ?? null } catch { /* ignore */ }
+    if (!sel?.provider || !sel?.model) return { end: false, ok: false }
+    const ac = new AbortController()
+    const timer = setTimeout(() => { try { ac.abort() } catch { /* ignore */ } }, Math.max(1500, Number(config.endDecisionTimeoutMs) || 6000))
+    const t0 = Date.now()
+    try {
+      const previous = (history || []).slice(-3).map((h, i) =>
+        `[第${i + 1}轮]\n用户：${String(h.user || '').slice(0, 600)}\n助手：${String(h.assistant || '').slice(0, 800)}`
+      ).join('\n\n')
+      const content = (previous ? `【最近几轮对话】\n${previous}\n\n` : '') +
+        `【用户刚说】\n${said}\n\n` +
+        '【问题】助手正常回答完上面这句话后，用户是否已经明确结束整段对话、不需要自动续听？只输出 JSON。'
+      let out = ''
+      let failed = null
+      for await (const ch of llm.stream({
+        provider: sel.provider,
+        model: sel.model,
+        reasoningEffort: 'off',
+        maxTokens: 32,
+        system: END_DECIDER_SYSTEM_PROMPT,
+        messages: [{ role: 'user', content: [{ type: 'text', text: content }] }],
+        signal: ac.signal,
+      })) {
+        if (!ch) continue
+        if (ch.type === 'text-delta') out += ch.text
+        else if (ch.type === 'finish') {
+          const kind = ch.reason?.kind
+          if (kind === 'error') failed = ch.reason?.failure?.message || 'error'
+          else if (kind === 'aborted') failed = 'aborted'
+        }
+      }
+      const ms = Date.now() - t0
+      if (failed) { log(`end-decision failed in ${ms}ms: ${failed}`); return { end: false, ok: false } }
+      let end = null
+      try {
+        const a = out.indexOf('{'); const b = out.lastIndexOf('}')
+        if (a >= 0 && b > a) {
+          const parsed = JSON.parse(out.slice(a, b + 1))
+          if (typeof parsed?.end === 'boolean') end = parsed.end
+        }
+      } catch { /* parse fallback below */ }
+      if (end === null) {
+        const m = /"end"\s*:\s*(true|false)/i.exec(out)
+        if (m) end = m[1].toLowerCase() === 'true'
+      }
+      if (end === null) {
+        log(`end-decision unparsed in ${ms}ms -> continue listening :: ${JSON.stringify(out.slice(0, 160))}`)
+        return { end: false, ok: false }
+      }
+      log(`end-decision ${ms}ms -> ${end} :: ${JSON.stringify(out.slice(0, 160))}`)
+      return { end, ok: true, ms }
+    } catch (e) {
+      log('end-decision error: ' + (e?.message || e))
+      return { end: false, ok: false }
     } finally { clearTimeout(timer) }
   }
 
@@ -717,6 +801,15 @@ export async function apply(ctx, rawConfig) {
       const agent = ctx.agents.get(state.sessionId)
       let cur = null
       try { cur = agent?.model?.current?.()?.reasoningEffort ?? null } catch { /* ignore */ }
+      // Start the LLM-based end-of-conversation judgment now, in parallel with the
+      // main agent turn, so it does not add an extra round-trip after the reply.
+      let endCheck = Promise.resolve({ end: false, ok: false })
+      if (config.conversationEndCheck !== false && String(lastCommandText || '').trim()) {
+        try {
+          const prior = dialogueTail.filter((d) => d.sessionId === state.sessionId).slice(-3)
+          endCheck = classifyConversationEnd(lastCommandText, prior)
+        } catch (e) { log('end-decision not started: ' + e.message) }
+      }
       activeTurn = {
         turn: event.data?.turn ?? 0,
         effort: cur || config.reasoningEffort || 'off',
@@ -735,6 +828,7 @@ export async function apply(ctx, rawConfig) {
         streamText: '',
         streamHasTool: false,
         prefetches: [],
+        endCheck,
       }
       log(`turn ${activeTurn.turn} start (effort=${activeTurn.effort})`)
       writeWorkProgress({ state: 'working', stage: '正在思考…', detail: '已收到指令，正在理解…' })
@@ -1429,8 +1523,21 @@ export async function apply(ctx, rawConfig) {
     try {
       const parsed = stripFollowUpMarker(turnRef.lastText)
       let text = parsed.text
-      const followUp = parsed.followUp
-      const endConversation = parsed.endConversation
+      let followUp = parsed.followUp
+      let endConversation = parsed.endConversation
+      // The model's hidden marker is an optional direct signal. Independently, the LLM
+      // end-of-conversation judge (started at turn/start, in parallel with the main turn)
+      // may decide the user was clearly ending the conversation. Never use word matching.
+      if (!endConversation && turnRef.endCheck) {
+        try {
+          const verdict = await turnRef.endCheck
+          if (verdict?.end === true) {
+            endConversation = true
+            followUp = false
+            log(`end-decision applied to reply (turn ${turnRef.turn}): endConversation=true`)
+          }
+        } catch (e) { log('end-decision await failed: ' + (e?.message || e)) }
+      }
       if (!text) {
         if (endConversation) {
           // 模型只写了中止符、没写可见的收尾话时，别让 VoiceWake 卡在“工作中”。
@@ -1492,6 +1599,12 @@ export async function apply(ctx, rawConfig) {
       fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
       fs.renameSync(target + '.tmp', target)
       log(`reply -> ${JSON.stringify(text.slice(0, 120))} (turn ${turnRef.turn}, followUp=${followUp}, endConversation=${endConversation}, ${rec.durationMs}ms, e2e=${rec.endToEndMs}ms)`)
+      // Keep the last three exchanges for the *semantic* classifier's next context.
+      const said = String(turnRef.text || lastCommandText || '').trim()
+      if (said) {
+        dialogueTail.push({ sessionId: state.sessionId, user: said.slice(0, 1000), assistant: text.slice(0, 1200) })
+        if (dialogueTail.length > 8) dialogueTail = dialogueTail.slice(-8)
+      }
     } catch (e) { log('writeReply failed: ' + e.message) }
   }
 

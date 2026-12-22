@@ -60,3 +60,34 @@
 回归：`scripts/reply-marker-regression.mjs` 7/7，`speech-sanitize-regression.mjs` 13/13，
 `fast-eye-parse-regression.mjs` 15/15；`dotnet build` 0 errors；
 `VoiceWake.exe --selftest-followup` 82 passed, 0 failed；bridge 已在 15:43:48 重载并 ready。
+
+## 2026-12-22 20:30 补充：独立 LLM 语义判官（主模型漏中止符时兜底）
+
+15:44 的方案依赖主模型自觉在回复尾写 `[[END_CONVERSATION]]`。20:27 的真实语音里，
+用户说「好的，没事了，你退下吧。」，助手正常回复「好，有需要再叫我。」，
+**但主模型没有输出中止符**：bridge 日志 `endConversation=false`，VoiceWake 又开了
+FOLLOW-UP #4。用户指出这不应该是关键词/字符匹配，需要真正让大模型按语义判断。
+
+现在在 `dsh-voice-bridge/index.js` 增加独立的 **LLM 语义收尾判断**：
+
+- `END_DECIDER_SYSTEM_PROMPT` 让模型阅读「最近几轮对话 + 用户刚说的一句话」，
+  判断助手回答完后是否该结束整段对话、不再自动听；明确要求按语义和上下文，不按字眼。
+- `classifyConversationEnd(userText, history)` 用当前同一个 provider/model
+  （`reasoningEffort:'off'`、≤32 tokens、超时 6s）调用 `ctx.llm.stream`，只要求输出
+  `{"end":true}` / `{"end":false}`；失败或解析不了默认 false（继续听）。
+- 在 `turn/start` 就发起该判断（与主 agent 并行，通常 300–600ms 完成，不拖慢回复）。
+  `writeReply` 等它的结果：**主模型中止符 true 或语义判官 true** → `endConversation=true`；
+  否则继续默认续听。不再对用户原话做普通续听的停止词/关键词匹配。
+- `dialogueTail` 保存同 session 的最后几轮 user/助手文本，只作为判官的上下文，不参与硬编码判断。
+
+### 本次实测（通过 inbox 输入，等价于语音最终文本）
+
+- `好的，没事了，你退下吧。` → `end-decision 516ms -> true :: {"end":true}`；
+  主模型回复仍只有「好，有需要再叫我。」（没有中止符），但 bridge：
+  `reply ... endConversation=true`；VoiceWake：`assistant reply ... [END_CONVERSATION]`
+  → 播完 → `conversation ended by model marker -> no follow-up listening`，无 FOLLOW-UP。
+- `一加一等于几？简短回答。` → `end-decision 263ms -> false` → `endConversation=false`
+  → VoiceWake 正常开 FOLLOW-UP。
+- **非关键词反例**：`不用了，我们聊点别的吧。`（含「不用了」但明显还想继续聊）→
+  `end-decision 471ms -> false` → 模型回复「行，聊点什么？」→ 正常 FOLLOW-UP #6。
+  证明不是用「不用了/退下/停止」等字符表来判断。
