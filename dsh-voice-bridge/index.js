@@ -96,6 +96,69 @@ export function stripFollowUpMarker(raw) {
   return { text, followUp }
 }
 
+// Convert a Markdown/HTML-ish assistant reply into natural spoken words for TTS.
+// The original text still goes to the UI/transcript; only the speech path uses this.
+// Remove URLs/code instead of letting TTS pronounce "https://..." or source code.
+const MD_LINK_RE = /\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)/g
+const URL_STOP = String.raw`[^\s，。！？；：、（）【】《》〈〉「」『』“”‘’]`
+const BARE_URL_RE = new RegExp(String.raw`(?:https?|ftp):\/\/${URL_STOP}+`, 'gi')
+const WWW_URL_RE = new RegExp(String.raw`\bwww\.${URL_STOP}+`, 'gi')
+const MAILTO_RE = new RegExp(String.raw`\bmailto:${URL_STOP}+`, 'gi')
+
+/** @param {unknown} raw @returns {string} */
+export function cleanSpokenText(raw) {
+  let s = String(raw ?? '').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ')
+
+  // Code fences (including an unclosed fence while tokens are still streaming) are never spoken.
+  s = s.replace(/```[^\n]*\n?[\s\S]*?(?:```|$)/g, ' ')
+  s = s.replace(/~~~[^\n]*\n?[\s\S]*?(?:~~~|$)/g, ' ')
+  s = s.replace(/`[^`\n]*`/g, ' ')
+
+  // Images: drop entirely. Normal links: speak only their human label.
+  s = s.replace(/!\[[^\]\n]*\]\([^)\n]*\)/g, ' ')
+  s = s.replace(MD_LINK_RE, (_m, label) => {
+    const l = String(label).trim()
+    // Bare citation markers like [1] / [来源] should not be pronounced.
+    if (/^(?:\d{1,3}|来源|source|参考|ref(?:erence)?)$/i.test(l)) return ' '
+    return l
+  })
+  s = s.replace(/\[([^\]\n]+)\]\[[^\]\n]*\]/g, '$1')
+  // An unfinished Markdown link while streaming: keep its label, drop the partial target.
+  s = s.replace(/\[([^\]\n]+)\]\([^)\n]*$/gm, '$1')
+  s = s.replace(/\[\^[^\]\s]+\]|\[\d{1,3}\]/g, ' ')
+
+  // Raw HTML/autolinks and bare URLs/emails. We deliberately swallow the whole URL, not just
+  // the scheme, so TTS doesn't read "https colon slash slash www ...".
+  s = s.replace(/<[^>\n]{1,500}>/g, ' ')
+  s = s.replace(BARE_URL_RE, ' ')
+  s = s.replace(WWW_URL_RE, ' ')
+  s = s.replace(MAILTO_RE, ' ')
+  s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, ' ')
+
+  // Light Markdown structure cleanup.
+  s = s.replace(/^\s{0,3}#{1,6}\s+/gm, '')
+  s = s.replace(/\s+#+\s*$/gm, ' ')
+  s = s.replace(/^\s{0,3}>\s?/gm, '')
+  s = s.replace(/^\s*(?:[-*+•]|\d+[.)])\s+/gm, '')
+  s = s.replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*$/gm, ' ')
+  s = s.replace(/\|/g, '，')
+  s = s.replace(/\*\*|__|~~/g, '')
+  s = s.replace(/\*/g, '')
+  s = s.replace(/_/g, ' ')
+  s = s.replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"').replace(/&#39;/gi, "'")
+
+  // Collapse whitespace/punctuation artifacts left by removed links or markup.
+  s = s.replace(/[ \t]+/g, ' ')
+  s = s.replace(/\s*([，。！？；：、])\s*/g, '$1')
+  s = s.replace(/([，。！？；：、])\1+/g, '$1')
+  s = s.replace(/[，；：、]+([。！？])/g, '$1')
+  s = s.replace(/[（(]\s*[)）]/g, ' ')
+  s = s.replace(/\s+/g, ' ').trim()
+  if (!/[\p{L}\p{N}]/u.test(s)) return ''
+  return s
+}
+
 const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // 只对「语音助手」会话生效的系统提示（通过 agent.ctx.systemPrompt.section 注册，按 agent 隔离）。
@@ -125,6 +188,8 @@ const VOICE_SYSTEM_PROMPT = [
   '  不要电报体、不要公文腔（少用「已」「完毕」这类），不要 Markdown / 列表 / emoji；',
   '  不要为了短而写得四不像。例如「打开好啦，正停在搜索页。」而不是「已打开」。',
   '- 你的回复会被直接朗读（TTS），写成顺口好念的中文口语：少用括号、英文缩写和特殊符号。',
+  '- 绝对不要在回复里附带网址、Markdown 链接、原始引用编号、代码块、命令行或 JSON；用户听到的应该是顺口的人话。',
+  '  查天气等需要来源时，用「根据气象台的消息」这类自然说法带过，不要念出域名、http(s) 或链接。',
   '- 失败就直说原因（以及试了什么），同样简短自然。',
   '- 日常提问或闲聊就正常简短回答。',
   '- 这是长期连续的同一个会话：记住前面做过什么，不要重复劳动。',
@@ -1221,6 +1286,7 @@ export async function apply(ctx, rawConfig) {
         sessionId: state.sessionId || null,
         turn: null,
         text,
+        speechText: cleanSpokenText(text) || text,
         followUp: false,
         at: new Date().toISOString(),
         effort: 'local',
@@ -1236,13 +1302,6 @@ export async function apply(ctx, rawConfig) {
   // —— Reply TTS via DSH textToSpeech (DeepSeek cloud, streaming PCM). Falls back to the old
   // Edge-TTS path in VoiceWake when unavailable. A first complete sentence may be synthesized
   // while the model is still streaming, removing most of the post-reply TTS wait.
-  function cleanSpokenText(raw) {
-    return String(raw ?? '').replace(/\r/g, ' ').replace(/\n/g, ' ').trim()
-      .replace(/\*\*|__|`/g, '')
-      .replace(/(^|\s)#{1,6}\s*/g, ' ')
-      .replace(/\s+/g, ' ').trim()
-  }
-
   function wavBytes(pcm, sampleRate) {
     const h = Buffer.alloc(44)
     h.write('RIFF', 0, 'ascii')
@@ -1364,14 +1423,17 @@ export async function apply(ctx, rawConfig) {
       }
       const seq = ++replySeq
       const id = `turn-${turnRef.turn}-${Date.now()}`
+      // Separate the written reply from the spoken version: links/code stay out of TTS, but
+      // the original Markdown reply remains available to the UI. If nothing speakable is left
+      // (for example, the answer is only a code block), say a short pointer to the screen.
+      const spoken = cleanSpokenText(text) || '这部分内容已经显示在屏幕上，请查看屏幕。'
       let audioPath = ''
       let ttsInfo = null
       if (config.deepseekTts !== false) {
         try {
-          const speechText = cleanSpokenText(text)
-          if (speechText) {
+          if (spoken) {
             const ttsStart = Date.now()
-            const audio = await synthesizeReplyAudio(turnRef, speechText)
+            const audio = await synthesizeReplyAudio(turnRef, spoken)
             if (seq !== replySeq) { log(`reply turn ${turnRef.turn} superseded during TTS; dropped`); return }
             const dir = path.join(stateDir, 'tts')
             fs.mkdirSync(dir, { recursive: true })
@@ -1396,6 +1458,7 @@ export async function apply(ctx, rawConfig) {
         sessionId: state.sessionId,
         turn: turnRef.turn,
         text,
+        speechText: spoken,
         followUp,
         at: new Date().toISOString(),
         effort: turnRef.effort || null,

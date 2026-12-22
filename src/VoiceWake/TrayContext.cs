@@ -525,18 +525,25 @@ internal sealed class TrayContext : ApplicationContext
             if (text.Trim().Length == 0) return;
             bool followUp = root.TryGetProperty("followUp", out var fuEl) && fuEl.ValueKind == JsonValueKind.True;
             string audioPath = root.TryGetProperty("audioPath", out var apEl) ? (apEl.GetString() ?? "") : "";
-            OnAssistantReply(text, followUp, audioPath);
+            string? spokenText = null;
+            if (root.TryGetProperty("speechText", out var spEl) && spEl.ValueKind == JsonValueKind.String)
+                spokenText = spEl.GetString() ?? "";
+            OnAssistantReply(text, followUp, audioPath, spokenText);
         }
         catch (JsonException) { /* file could be mid-write */ }
         catch (IOException) { /* transient */ }
         catch (Exception ex) { Log.Warn("reply poll: " + ex.Message); }
     }
 
-    private void OnAssistantReply(string rawText, bool followUpFlag = false, string audioPath = "")
+    private void OnAssistantReply(string rawText, bool followUpFlag = false, string audioPath = "", string? spokenText = null)
     {
         var parsed = FollowUp.StripMarker(rawText);
         var text = CleanReply(parsed.Text);
         if (text.Length == 0) return;
+        // DSH bridge supplies a TTS-only version with links/code removed. Never fall back to
+        // speaking the raw Markdown reply when that field is present.
+        var speakText = spokenText == null ? text : spokenText.Trim();
+        if (speakText.Length == 0) speakText = "这部分内容已经显示在屏幕上，请查看屏幕。";
         if (_assistantWorking) EndWorkingState();
         bool followUp = followUpFlag || parsed.Flagged;
         CancelReplySpeech();          // a new reply always supersedes / stops the previous TTS
@@ -559,7 +566,7 @@ internal sealed class TrayContext : ApplicationContext
         var cts = new CancellationTokenSource();
         _replyCts = cts;
         var previous = _replyTask ?? Task.CompletedTask;
-        _replyTask = SpeakReplyAfterAsync(previous, text, epoch, cts, audioPath);
+        _replyTask = SpeakReplyAfterAsync(previous, speakText, epoch, cts, audioPath);
     }
 
     /// <summary>
@@ -654,9 +661,26 @@ internal sealed class TrayContext : ApplicationContext
 
     private static string CleanReply(string raw)
     {
-        var s = (raw ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
-        s = Regex.Replace(s, @"\*\*|__|`", "");
-        s = Regex.Replace(s, @"(^|\s)#{1,6}\s*", " ");
+        // Defensive display/fallback cleanup for the overlay and Edge-TTS fallback. The bridge's
+        // speechText is preferred for audio; this also keeps raw links/code out when it is absent.
+        var s = (raw ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
+        s = Regex.Replace(s, @"```[\s\S]*?(?:```|$)", " ");
+        s = Regex.Replace(s, @"`[^`\n]*`", " ");
+        s = Regex.Replace(s, @"!\[[^\]\n]*\]\([^)\n]*\)", " ");
+        s = Regex.Replace(s, @"\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)", "$1");
+        s = Regex.Replace(s, @"\[([^\]\n]+)\]\([^)\n]*$", "$1", RegexOptions.Multiline);
+        s = Regex.Replace(s, @"(?:https?|ftp)://[^\s，。！？；：、（）【】《》〈〉「」『』“”‘’]+", " ", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"\bwww\.[^\s，。！？；：、（）【】《》〈〉「」『』“”‘’]+", " ", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"<[^>\n]{1,500}>", " ");
+        s = Regex.Replace(s, @"\*\*|__|~~|`", "");
+        s = Regex.Replace(s, @"^\s{0,3}#{1,6}\s+", "", RegexOptions.Multiline);
+        s = Regex.Replace(s, @"^\s{0,3}>\s?", "", RegexOptions.Multiline);
+        s = Regex.Replace(s, @"^\s*(?:[-*+•]|\d+[.)])\s+", "", RegexOptions.Multiline);
+        s = Regex.Replace(s, @"\*", "");
+        s = Regex.Replace(s, @"[ \t]*([，。！？；：、])[ \t]*", "$1");
+        s = Regex.Replace(s, @"([，。！？；：、])\1+", "$1");
+        s = Regex.Replace(s, @"[，；：、]+([。！？])", "$1");
+        s = Regex.Replace(s, @"[（(]\s*[)）]", " ");
         s = Regex.Replace(s, @"\s+", " ");
         return s.Trim();
     }
