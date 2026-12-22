@@ -1,5 +1,9 @@
 # Opensky 复测记录（2026-12-22 晚）
 
+> **20:10 后的追加（§7）**：按用户要求打开 thinking、恢复默认审批设置，并在应用层只让它使用当前屏后，
+> 之前失败的菜单点击、Esc+输入文字、计算器三个任务都实际成功了。§5 的旧结论只适用于
+> “thinking 关 + 双屏路径”的早先轮次，不代表最终结果。
+
 ## 1. 上游现状
 
 - 仓库：https://github.com/saadkamal/opensky
@@ -104,3 +108,53 @@ GUI 的 Electron 屏幕捕获不受这个错误影响（上面的模型都拿到
 测试结束已停 OpenSky Electron、CDP 9222、本地代理 8787，并关掉测试用空白 Notepad；
 没有改系统显示设置，没动我们自己的 VoiceWake。测试脚本、profile、proxy.jsonl、截图仍在
 `opensky-tests`，源码仍在 `opensky`，可供复查。
+
+## 7. 单屏 + thinking ON 的成功复测（20:10–20:16）
+
+按用户“把思考之类的设置打开、不改系统显示设置、只让它在当前屏幕工作”的要求：
+
+- **不改 Windows 显示设置**。`DisplaySwitch /internal` 与 `/clone` 试过但都没有改变当前双屏布局
+  （`DISPLAY1` 2560×1440 + `DISPLAY2` 1152×2048，仍为原布局）；之后没有再动系统显示设置。
+- 只在本地测试副本 `app/main.js` 的 `manyScreens` 加 `OPENSKY_TEST_SINGLE_SCREEN=1` 开关，
+  启动时设该 env，让它认为当前主屏是唯一屏幕并走单屏代码路径；测后 `git checkout -- app/main.js`
+  恢复原文件。
+- `reviewMode` 从为测速设的 `never` 改回默认的 **`matters`**（只在重要操作前询问）。
+- thinking **打开**：`dmx-proxy.js` 默认不再注入 `thinking: disabled`，让模型用默认思考；
+  复测请求的 usage 里看到了 reasoning_tokens（不再是 0）。
+- source checkout 没带 Whisper runtime（无 `vendor/`）；`voice:false`、`autoListen:false` 仍关着。
+  这是“这份源码模式里开不了”的设置，不是为测速故意关。
+- 用 CUA 把 Notepad 放前台后，点击 OpenSky 的输入框、键入请求并 Enter（与用户手动输入一致）。
+
+### 7.1 结果
+
+| 任务 | 模型调用 | 模型耗时合计 | UI 提交到出结果 | 结果/证据 |
+|---|---:|---:|---:|---|
+| 描述当前屏幕 | 1 | 1633 ms（reasoning 69） | 约 3.2s（含抓图） | 正常中文描述 |
+| 点击记事本的“文件”菜单，菜单展开就停 | 2 | 1692+1553 = **3245 ms**（reasoning 102） | **约 3.9s** | 成功，独立截图确认菜单真的展开（`single-thinking-after-file-click.jpg`） |
+| 按 Esc 关菜单，然后在记事本输入 `Opensky 新版测试 2026` | 9（含两次重试） | **17.091s** | 有人工点“重试”的间隔，不可直接算端到端 | **最终文字确实输入成功**，见 `after-esc-type-error.jpg`。过程：第一次模型写 `press:{key:"esc"}` 报了 `Invalid text`；点重试后成功 Esc→点击→type，但模型随后给了错误的 `zoom` 参数报 `Invalid region`；再点重试，模型看到第一行已有文字，没有重复输入，并如实说明 |
+| 打开计算器计算 123+456 | 3 | 1172+2505+950 = **4627 ms**（reasoning 245） | **约 5.5s** | 成功，独立截图显示计算器 **123 + 456 = 579**（`single-thinking-calculator-success.jpg`） |
+
+这次的花费（DMXAPI usage.cost）：问屏 ¥0.001888；点击文件菜单 ¥0.004112；
+Esc+输入（含全部重试） ¥0.020988；计算器 ¥0.006518。
+
+### 7.2 结论修正
+
+- **关键差异是双屏路径 + thinking**：在我们这台机器上，关闭 thinking 或保留双屏路径时失败；
+  打开 thinking + 用单屏代码路径后，三个之前失败的任务（菜单点击、Esc+输入、计算器计算）
+  都成功了。尤其计算器 3 次模型调用、约 5.5s 完成；文件菜单约 3.9s。
+- 但开了 thinking 也不是完美：Esc 任务两次因为模型给的 tool 字段/zoom 参数不合法报错，
+  靠手动点“重试”和模型自我纠正才完成（共 9 次调用、17s 模型时间）；没有重复输入，也没有假称成功。
+- 与“网上 demo 很快”的差别：README 明确说 33s 的购物 demo 是 Linux + ChatGPT GPT-6.3 Astra
+  Fast mode，原始 73 秒才剪成 33 秒；266ms 的“scroll down”是 Mac 本地 Whisper+本地命令，
+  从说完到像素变化的测量，不调用模型。我们用 DeepSeek-1214 + API 网关，单次模型请求
+  约 1–3 秒属正常量级；我们实测简单操作 4–5.5 秒，远没有 266ms，也不等于那个 demo 的硬件/模型。
+- 因此在“单屏 + thinking + 默认审批”条件下，OpenSky v0.9.9 **确实能完成我们的基础任务**，
+  比我们第一轮复测的结论好很多；但要更稳定，DeepSeek 的 tool-call 格式/zoom 乱写仍需重试。
+  若想达到 demo 速度，需要 ChatGPT/Gemini 同等级模型、Mac/单屏和其官方安装包的本地 Whisper，
+  这超出我们当前能复现的范围。
+
+### 7.3 收尾
+
+复测后已停 Electron、代理 8787、CDP 9222，关闭测试用 Notepad/Calculator，并恢复
+`app/main.js` 原文件；系统双屏布局保持原样，VoiceWake 未动。
+截图和 `proxy.jsonl` 留在 `opensky-tests`。
