@@ -4,10 +4,11 @@ using System.Text.RegularExpressions;
 namespace VoiceWake;
 
 /// <summary>
-/// 自动续听（follow-up）的纯文本策略：
-///  - 模型只有在确实需要用户接着说时，才在回复末尾输出 [[FOLLOW_UP]]；
-///  - 这个标记永远不进入 reply 展示文本 / TTS（插件端先剥离，这里再兜底剥离一次）；
-///  - 续听时用户可以用「不用了 / 算了 / 取消了 ...」主动结束，不投递给模型。
+/// 自动续听（follow-up）的文本策略：
+///  - 正常对话默认续听；模型判断用户明确结束对话时用隐藏的 [[END_CONVERSATION]] 中止符，
+///    bridge 解析后写 reply.endConversation，TrayContext 据此跳过自动续听；
+///  - 续听标记永远不进入 reply 展示文本 / TTS（插件端先剥离，这里再兜底剥离 FOLLOW_UP）；
+///  - Fast eye 连续模式仍保留「不用了 / 算了 / 停止」这类停止词的本地快速结束。
 /// </summary>
 internal static class FollowUp
 {

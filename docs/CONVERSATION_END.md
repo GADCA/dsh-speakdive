@@ -1,0 +1,62 @@
+# 对话结束信号（中止自动续听）
+
+## 需求
+
+正常语音对话每轮回答后继续监听，让用户可以直接说下一句。但用户明确结束对话
+（如「没事了，退下吧」「好的，你不用再说了」「先这样，谢谢」「拜拜」）时，
+助手应先正常回答，然后**不再自动续听**。是否结束由 AI 根据语境判断，不是简单匹配某个词。
+
+## 实现
+
+### 模型输出隐藏中止符
+
+`dsh-voice-bridge/index.js`
+
+- 系统提示的「自动续听」段改为由模型判断：
+  - 默认每轮回复后自动续听；
+  - 明确要结束对话时，回复自然收尾句，并在整段回复最后单独一行输出
+    `[[END_CONVERSATION]]`；
+  - 普通回答、完成操作、只说「好的/嗯/知道了」不输出；
+  - 不向用户提这个标记，也不要把标记念出来。
+- `stripFollowUpMarker()` 现在同时解析 `[[FOLLOW_UP]]` 与 `[[END_CONVERSATION]]`（含中文括号、
+  大小写和常见变体），返回 `{text, followUp, endConversation}`。两者同时出现时以结束为准。
+  标记在进入 `reply.json.text` / `speechText` / TTS 之前就会删掉。
+- `cleanSpokenText` 也额外清除 `[[...]]` / `【【...】】` 控制标记（含流式未闭合的半截标记），
+  `maybePrefetchReply` 先剥离标记再预取 TTS，避免误读 `END_CONVERSATION`。
+- `writeReply` 写入 `reply.json.endConversation` 布尔字段，并记录到 bridge 日志
+  `endConversation=true/false`。若模型只输出中止符而没写正文，会兜底显示/朗读
+  「好，有需要再叫我。」。
+
+### VoiceWake 按信号决定是否续听
+
+`src/VoiceWake/TrayContext.cs`
+
+- `PollReply` 读取 `reply.json.endConversation`。
+- `OnAssistantReply` / `FinishReply`：正常模式下若 `endConversation=true`，仍旧显示并朗读回答，
+  但 `shouldFollowUp=false`，所以播放完不会调用 `BeginFollowUp`；日志会写
+  `[END_CONVERSATION]` 和 `conversation ended by model marker -> no follow-up listening`。
+- 其他回复继续按原有 `followUpAlways=true` 默认续听。
+- Fast eye 连续模式不受这个普通对话中止符影响，仍由它的停止词/菜单逻辑退出。
+
+`src/VoiceWake/VoiceEngine.cs`
+
+- 普通续听时不再用本地停止词短路（之前「不用了/算了」等根本没发给模型）。现在这些明确结束语
+  也会正常交给模型，由模型结合上下文回答并决定是否加中止符。
+- 本地停止词快速退出只保留给 Fast eye 连续模式（同时要停屏幕 watcher）。
+
+## 验证（2026-12-22 15:44）
+
+通过向 `data/inbox` 写一条与语音同格式的指令做受控端到端测试（不动麦克风）：
+
+1. **「没事了，退下吧。」** → 模型回复「好，有需要再叫我。」，bridge 日志：
+   `reply -> "好，有需要再叫我。" (turn 75, followUp=false, endConversation=true, ...)`
+   VoiceWake：`assistant reply: 好，有需要再叫我。 [END_CONVERSATION]` → TTS 播放 →
+   `assistant reply spoken` → `conversation ended by model marker -> no follow-up listening`。
+   **没有出现 FOLLOW-UP 行**。
+2. **「一加一等于几？简短回答。」** → 模型回复「等于二。」，bridge：
+   `followUp=false, endConversation=false`；VoiceWake 正常 `FOLLOW-UP listening started`，
+   5 秒无后续语音后 timeout 回到唤醒词监听。**普通对话仍会继续听。**
+
+回归：`scripts/reply-marker-regression.mjs` 7/7，`speech-sanitize-regression.mjs` 13/13，
+`fast-eye-parse-regression.mjs` 15/15；`dotnet build` 0 errors；
+`VoiceWake.exe --selftest-followup` 82 passed, 0 failed；bridge 已在 15:43:48 重载并 ready。

@@ -669,18 +669,16 @@ public sealed class VoiceEngine : IDisposable
 
             bool fastEyeAtStop;
             lock (_gate) fastEyeAtStop = _fastEyeMode;
-            if ((wasFollowUp || fastEyeAtStop) && FollowUp.LooksLikeStopWord(clean, _s.FollowUpStopWords))
+            // Normal follow-up text is always sent to the model now. The model judges the
+            // context and appends END_CONVERSATION when the user clearly ends the conversation.
+            // The hard-coded stop-word shortcut remains only for the continuous Fast-eye mode,
+            // where "好的，停止吧" must also stop the screen watcher immediately.
+            if (fastEyeAtStop && FollowUp.LooksLikeStopWord(clean, _s.FollowUpStopWords))
             {
-                if (fastEyeAtStop)
-                {
-                    lock (_gate) _fastEyeMode = false;
-                    Log.Info($"FAST-EYE stop phrase: \"{clean}\" -> end watching/listening");
-                    CancelUtterance("好，Fast eye 模式停止了。");
-                    FastEyeStopped?.Invoke();
-                    return;
-                }
-                Log.Info($"FOLLOW-UP stop word: \"{clean}\" -> end without delivering");
-                CancelUtterance("好，那先不继续了。");
+                lock (_gate) _fastEyeMode = false;
+                Log.Info($"FAST-EYE stop phrase: \"{clean}\" -> end watching/listening");
+                CancelUtterance("好，Fast eye 模式停止了。");
+                FastEyeStopped?.Invoke();
                 return;
             }
 

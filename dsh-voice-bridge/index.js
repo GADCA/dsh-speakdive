@@ -80,20 +80,25 @@ const DEFAULTS = {
     terminal: { aliases: ['终端', 'windows终端', '命令提示符', 'cmd', 'powershell'], path: 'wt.exe', args: [], reply: '终端打开了。' },
   },
   // —— 自动续听 ——
-  // 默认 VoiceWake 会在每轮回复播完后自动开 5 秒续听（无需唤醒词）。
-  // 旧的 [[FOLLOW_UP]] 标记仍兼容剥离（绝不进 reply.text / 朗读），但不再决定是否续听。
+  // 默认 VoiceWake 会在每轮回复播完后自动开续听窗（无需唤醒词）。
+  // 模型用隐藏的 [[END_CONVERSATION]] 中止符表示对话已结束；旧的 [[FOLLOW_UP]] 仍兼容剥离。
 }
 
 // 自动续听标记解析：容错大小写、空格、全角括号和几个等价写法；正文中出现的全部剥掉。
 const FOLLOW_UP_RE = /\[\[\s*(?:FOLLOW[\s_-]?UP|FOLLOWUP|ASK[\s_-]?USER|CONTINUE[\s_-]?LISTEN|继续(?:聆听|对话))\s*\]\]|【【\s*(?:继续(?:聆听|对话)|FOLLOW[\s_-]?UP)\s*】】/gi
+// 中止符：模型判断这轮对话已经收尾时使用。它绝不能被展示或朗读，只影响是否自动续听。
+const END_CONVERSATION_RE = /\[\[\s*(?:END[\s_-]?(?:CONVERSATION|DIALOG(?:UE)?|CHAT)|(?:STOP|END)[\s_-]?(?:LISTEN(?:ING)?|FOLLOW[\s_-]?UP)|(?:NO|DISABLE)[\s_-]?FOLLOW[\s_-]?UP|结束(?:对话|聆听|续听|监听)?|中止(?:对话|聆听|续听|监听)?|停止(?:聆听|续听|监听|对话)?|不用再听(?:了)?)\s*\]\]|【【\s*(?:结束(?:对话|聆听|续听|监听)?|中止(?:对话|聆听|续听|监听)?|END[\s_-]?(?:CONVERSATION|DIALOGUE)?)\s*】】/gi
 
-/** @returns {{text: string, followUp: boolean}} */
+/** @returns {{text: string, followUp: boolean, endConversation: boolean}} */
 export function stripFollowUpMarker(raw) {
   let text = String(raw ?? '')
   let followUp = false
+  let endConversation = false
   text = text.replace(FOLLOW_UP_RE, () => { followUp = true; return '' })
+  text = text.replace(END_CONVERSATION_RE, () => { endConversation = true; return '' })
   text = text.replace(/[ \t]+\r?\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim()
-  return { text, followUp }
+  // 两个标记同时出现时以“结束”为准，避免模型写错后仍然续听。
+  return { text, followUp: followUp && !endConversation, endConversation }
 }
 
 // Convert a Markdown/HTML-ish assistant reply into natural spoken words for TTS.
@@ -108,6 +113,10 @@ const MAILTO_RE = new RegExp(String.raw`\bmailto:${URL_STOP}+`, 'gi')
 /** @param {unknown} raw @returns {string} */
 export function cleanSpokenText(raw) {
   let s = String(raw ?? '').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ')
+
+  // Hidden control markers (END_CONVERSATION / FOLLOW_UP, or a still-streaming partial one)
+  // must never reach TTS even if the final reply parser has not stripped them yet.
+  s = s.replace(/\[\[[^\]\n]*(?:\]\]|$)|【【[^】\n]*(?:】】|$)/g, ' ')
 
   // Code fences (including an unclosed fence while tokens are still streaming) are never spoken.
   s = s.replace(/```[^\n]*\n?[\s\S]*?(?:```|$)/g, ' ')
@@ -194,9 +203,10 @@ const VOICE_SYSTEM_PROMPT = [
   '- 日常提问或闲聊就正常简短回答。',
   '- 这是长期连续的同一个会话：记住前面做过什么，不要重复劳动。',
   '',
-  '[自动续听 · 每轮回复后都会开启]',
-  '- 系统会在每一轮回复播完后自动打开约 5 秒的续听窗（不需要唤醒词）：用户可以直接说下一句，5 秒没有声音就关闭。',
-  '- 你不需要输出 [[FOLLOW_UP]] 之类的标记，正常简短回复即可。用户可能一句一句地给你连续补充指令。',
+  '[自动续听 · 由你判断对话是否该结束]',
+  '- 默认情况下，你每次回复播完后，系统会自动打开约 5 秒的续听窗（不需要唤醒词），用户可以接着说下一句。普通问答、查资料、执行完一个操作，都默认继续监听。',
+  '- 如果根据用户这句话和当前上下文明确判断对话已经结束——例如「没事了，退下吧」「好的，你不用再说了」「先这样，谢谢」「拜拜」——先自然简短地回一句收尾（如「好，有需要再叫我。」），然后在整段回复的最末尾单独一行输出中止符 [[END_CONVERSATION]]。系统会隐藏它、不朗读它，并在播完你的回复后停止续听。',
+  '- 只有明确要结束对话时才输出中止符；仅仅回答完问题、完成操作，或用户只说了「好的」「嗯」「知道了」都不算结束。不要输出 [[FOLLOW_UP]]，不要解释或朗读中止符，也不要向用户提「中止符」这几个字。',
   '',
   '[速度要求] 用户对延迟很敏感，操作要快：',
   '- 先判断要不要工具：能直接答就直接答；查资料通常一次 web_search 就够，最多再 web_fetch 一个关键页面。',
@@ -1397,7 +1407,10 @@ export async function apply(ctx, rawConfig) {
 
   function maybePrefetchReply(turn) {
     if (config.deepseekTts === false || turn.streamHasTool) return
-    const parts = completeSentencePrefix(cleanSpokenText(turn.streamText))
+    // Strip control markers while streaming too; otherwise the prefetch TTS might include
+    // "END_CONVERSATION" or be keyed to a different sentence boundary than the final text.
+    const streamSpoken = stripFollowUpMarker(turn.streamText).text
+    const parts = completeSentencePrefix(cleanSpokenText(streamSpoken))
     if (!turn.prefetches) turn.prefetches = []
     for (let i = turn.prefetches.length; i < parts.length; i++) {
       const sentence = parts[i].trim()
@@ -1415,11 +1428,17 @@ export async function apply(ctx, rawConfig) {
   async function writeReply(turnRef) {
     try {
       const parsed = stripFollowUpMarker(turnRef.lastText)
-      const text = parsed.text
+      let text = parsed.text
       const followUp = parsed.followUp
+      const endConversation = parsed.endConversation
       if (!text) {
-        if (followUp) log(`reply had FOLLOW_UP marker but no visible text; ignored (turn ${turnRef.turn})`)
-        return
+        if (endConversation) {
+          // 模型只写了中止符、没写可见的收尾话时，别让 VoiceWake 卡在“工作中”。
+          text = '好，有需要再叫我。'
+        } else {
+          if (followUp) log(`reply had FOLLOW_UP marker but no visible text; ignored (turn ${turnRef.turn})`)
+          return
+        }
       }
       const seq = ++replySeq
       const id = `turn-${turnRef.turn}-${Date.now()}`
@@ -1460,6 +1479,7 @@ export async function apply(ctx, rawConfig) {
         text,
         speechText: spoken,
         followUp,
+        endConversation,
         at: new Date().toISOString(),
         effort: turnRef.effort || null,
         durationMs: now - turnRef.t0,
@@ -1471,7 +1491,7 @@ export async function apply(ctx, rawConfig) {
       const target = path.join(stateDir, 'reply.json')
       fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
       fs.renameSync(target + '.tmp', target)
-      log(`reply -> ${JSON.stringify(text.slice(0, 120))} (turn ${turnRef.turn}, followUp=${followUp}, ${rec.durationMs}ms, e2e=${rec.endToEndMs}ms)`)
+      log(`reply -> ${JSON.stringify(text.slice(0, 120))} (turn ${turnRef.turn}, followUp=${followUp}, endConversation=${endConversation}, ${rec.durationMs}ms, e2e=${rec.endToEndMs}ms)`)
     } catch (e) { log('writeReply failed: ' + e.message) }
   }
 

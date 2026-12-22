@@ -28,6 +28,7 @@ internal sealed class TrayContext : ApplicationContext
     private string _lastReplyId = "";
     private bool _replySpeaking;
     private bool _replyFollowUp;
+    private bool _replyEndConversation;
     private ReplySpeaker? _speaker;
     private CancellationTokenSource? _replyCts;
     private Task? _replyTask;
@@ -524,18 +525,19 @@ internal sealed class TrayContext : ApplicationContext
             string text = root.TryGetProperty("text", out var txEl) ? (txEl.GetString() ?? "") : "";
             if (text.Trim().Length == 0) return;
             bool followUp = root.TryGetProperty("followUp", out var fuEl) && fuEl.ValueKind == JsonValueKind.True;
+            bool endConversation = root.TryGetProperty("endConversation", out var ecEl) && ecEl.ValueKind == JsonValueKind.True;
             string audioPath = root.TryGetProperty("audioPath", out var apEl) ? (apEl.GetString() ?? "") : "";
             string? spokenText = null;
             if (root.TryGetProperty("speechText", out var spEl) && spEl.ValueKind == JsonValueKind.String)
                 spokenText = spEl.GetString() ?? "";
-            OnAssistantReply(text, followUp, audioPath, spokenText);
+            OnAssistantReply(text, followUp, endConversation, audioPath, spokenText);
         }
         catch (JsonException) { /* file could be mid-write */ }
         catch (IOException) { /* transient */ }
         catch (Exception ex) { Log.Warn("reply poll: " + ex.Message); }
     }
 
-    private void OnAssistantReply(string rawText, bool followUpFlag = false, string audioPath = "", string? spokenText = null)
+    private void OnAssistantReply(string rawText, bool followUpFlag = false, bool endConversationFlag = false, string audioPath = "", string? spokenText = null)
     {
         var parsed = FollowUp.StripMarker(rawText);
         var text = CleanReply(parsed.Text);
@@ -545,10 +547,11 @@ internal sealed class TrayContext : ApplicationContext
         var speakText = spokenText == null ? text : spokenText.Trim();
         if (speakText.Length == 0) speakText = "这部分内容已经显示在屏幕上，请查看屏幕。";
         if (_assistantWorking) EndWorkingState();
-        bool followUp = followUpFlag || parsed.Flagged;
+        bool followUp = (followUpFlag || parsed.Flagged) && !endConversationFlag;
         CancelReplySpeech();          // a new reply always supersedes / stops the previous TTS
         _replyFollowUp = followUp;
-        Log.Info("assistant reply: " + text + (followUp ? " [FOLLOW_UP]" : ""));
+        _replyEndConversation = endConversationFlag;
+        Log.Info("assistant reply: " + text + (endConversationFlag ? " [END_CONVERSATION]" : (followUp ? " [FOLLOW_UP]" : "")));
         _overlay.ShowReply(text);
         _replySpeaking = true;
         _engine.SetTtsSpeaking(true);
@@ -621,6 +624,7 @@ internal sealed class TrayContext : ApplicationContext
         {
             _replySpeaking = false;
             _replyFollowUp = false;
+            _replyEndConversation = false;
             _followUpPending = false;
             _engine.SetTtsSpeaking(false);
         }
@@ -636,8 +640,12 @@ internal sealed class TrayContext : ApplicationContext
         UpdateStatusText();
         bool followUp = _replyFollowUp;
         _replyFollowUp = false;
+        bool endConversation = _replyEndConversation;
+        _replyEndConversation = false;
         // Fast eye mode keeps the mic armed after every reply until the stop phrase (or menu off).
-        bool shouldFollowUp = _settings.FollowUpAlways || followUp || _fastEyeActive;
+        // In normal mode the model's hidden END_CONVERSATION marker overrides the default
+        // always-follow-up setting: reply is still spoken, then auto-listening is not restarted.
+        bool shouldFollowUp = _fastEyeActive || (!endConversation && (_settings.FollowUpAlways || followUp));
         _followUpPending = shouldFollowUp;
         Task.Delay(spoke ? 700 : 3500).ContinueWith(_ => Ui(() =>
         {
@@ -653,6 +661,7 @@ internal sealed class TrayContext : ApplicationContext
                 return;
             }
             if (shouldFollowUp) Log.Warn("follow-up requested but engine could not start listening");
+            else if (endConversation) Log.Info("conversation ended by model marker -> no follow-up listening");
             // The user may have already woken the mic during the short delay: do not hide that.
             if (_engine.State == EngineState.Woken || _engine.State == EngineState.Recognizing) return;
             _overlay.FadeOut();
