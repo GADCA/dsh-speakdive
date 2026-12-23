@@ -91,3 +91,44 @@ FOLLOW-UP #4。用户指出这不应该是关键词/字符匹配，需要真正�
 - **非关键词反例**：`不用了，我们聊点别的吧。`（含「不用了」但明显还想继续聊）→
   `end-decision 471ms -> false` → 模型回复「行，聊点什么？」→ 正常 FOLLOW-UP #6。
   证明不是用「不用了/退下/停止」等字符表来判断。
+
+## 2026-12-23 15:07 再次修复：`你退一下吧` 被旧的窗口快路当成“最小化前台”
+
+### 现场日志（15:05）
+
+用户在长回答之后连续说：
+
+1. `好的，你退一下吧。` → bridge 日志：
+   `fast-eye window: minimize_foreground "foreground" ... result={"ok":true,"action":"minimize-foreground","title":"语音助手 — DeepSeek Harness",...,"minimizedAfter":true}`
+   → 回 `好，收起来了。` → `FOLLOW-UP #3 listening started`。
+2. `你退一下吧。` → 又走同一条快路，这次最小化了 Edge：
+   `title":"TAC V18 理论拆解 - Google Gemini - 个人 - Microsoft​ Edge"`
+   → 回 `好，收起来了。` → `FOLLOW-UP #4 listening started`。
+3. 直到 `好的，不用跟我说话了。` 才进入 DSH，语义判官 509ms 判 `true`，
+   回复 `好，不打扰你了。 [END_CONVERSATION]`，才不再续听。
+
+**根因不是语义判官判错**：旧 `parseFastVoiceIntent` 有一条快速通道，把单独的
+「退一下/退下/退回去吧」等口语映射成 `minimize_foreground`（最小化当前前台窗口）。
+它在 DSH turn 开始之前就命中了，所以主模型和语义判官都没看到这句输入；你听到的
+“收起来了”是窗口被最小化，随后 `endConversation=false` 又触发了自动续听。
+
+### 修复
+
+- 从 `parseFastVoiceIntent` 删掉这条口语→窗口快捷操作映射。`你退一下吧 / 你退下吧 /
+  回去吧` 现在返回 null，交给 DSH 主模型与语义判官处理，由模型回复收尾并停止续听。
+- 只有明确的窗口动词才触发窗口快操作，如「最小化记事本」「把微信最小化」；
+  这些仍保留。
+- `scripts/fast-eye-parse-regression.mjs` 的旧用例 `好的，你退一下吧。 → minimize_foreground`
+  改为必须为 `null`，并新增 `你退下吧。/回去吧。` 也必须为 null；现 17/17 passed。
+
+### 修复后复测（15:07）
+
+- 重载 bridge（15:07:19Z plugin activated）。
+- inbox 输入 `好的，你退一下吧。`：
+  - **没有**再出现 `minimize_foreground` 快路
+  - 进入 DSH turn 87：`end-decision 481ms -> true :: {"end":true}`
+  - 主模型回复「好，有需要再叫我。」（未带中止符）
+  - bridge：`reply ... endConversation=true`（语义判官生效）
+  - VoiceWake：`assistant reply ... [END_CONVERSATION]` → 播完 →
+    `conversation ended by model marker -> no follow-up listening`
+  - 没有 FOLLOW-UP，也没有任何窗口被最小化。

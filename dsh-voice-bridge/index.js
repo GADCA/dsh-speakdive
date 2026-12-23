@@ -986,11 +986,10 @@ export async function apply(ctx, rawConfig) {
       m = /(?:把|将)(.+?)(?:给我)?\s*(点出来|弄出来|调出来|切出来|点开|打开)(?:一下|吧|呗)?$/.exec(t)
       if (m) { target = m[1].replace(/给我$/, ''); verb = m[2] }
     }
-    if (!verb) {
-      if (/^(?:你)?(?:先|再)?\s*(?:退一下|退下|退吧|退回去|退了吧|回去吧?|回去|返回去吧?)(?:吧|呗|了)?$/.test(t))
-        return { verb: '退一下', action: 'minimize_foreground', target: 'foreground' }
-      return null
-    }
+    // 不再把「你退一下吧 / 退下 / 回去吧」这类自然口语当作“最小化当前窗口”的快路。
+    // 用户用这些话是在口语化地让助手退下/收尾，不是把前台窗口收起来；把它们留给 DSH 主模型，
+    // 由语义判官结合上下文判断是否结束对话。要最小化请说明确的「最小化 X / 把 X 最小化」。
+    if (!verb) return null
     target = normalizeFastTarget(target)
     if (!target || target.length > 80) return null
     let action = 'click'

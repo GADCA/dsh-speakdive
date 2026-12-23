@@ -31,7 +31,10 @@ const cases = [
   ['把notepad最小化', { action: 'minimize', target: 'notepad' }],
   ['点开notepad', { action: 'open', target: 'notepad' }],
   ['很好，你再把我的deept也点开。', { action: 'open', target: 'deept' }],
-  ['好的，你退一下吧。', { action: 'minimize_foreground', target: 'foreground' }],
+  // These are conversation-closing phrases, not window commands. They must go to the LLM.
+  ['好的，你退一下吧。', null],
+  ['你退下吧。', null],
+  ['回去吧。', null],
   ['把音量调小', null],
 ];
 
