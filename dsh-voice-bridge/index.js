@@ -43,16 +43,16 @@ const DEFAULTS = {
   // —— 自适应思考档位（effort router）——
   // 每条语音指令先由一次轻量 LLM 判档（off/low/high/max），用 agent.model.select 写 session 级
   // model/selection 事件（不动全局默认）；执行中工具报错多/步数多时逐级升档。
-  effortRouter: false,           // speed: 语音指令不再额外跑一次判档 LLM
-  reasoningEffort: 'off',        // speed: 新会话固定关 thinking（不切回，避免历史不兼容）
+  effortRouter: true,            // let the lightweight router pick a thinking tier per command
+  reasoningEffort: 'low',        // do not disable thinking in the voice session (changed 2026-12-23)
   classifierTimeoutMs: 6000,
   classifierMaxTokens: 96,
   escalateAfterErrors: 2,        // 升档以来累计的 tool/result 错误数达到它就升一档
   escalateAfterSteps: 8,         // 升档以来走了这么多步还没完就升一档
   // —— 本地快路径（0 token；只处理“打开/启动某 app”这种单动作指令）——
   localFastOpen: true,
-  // FastEye：把明说的“点击 X”直接交给一帧视觉定位 + 本地点击（约0.6s vs DSH 多步循环）
-  fastEyeVoice: true,
+  // FastEye 单帧猜坐标在 2026-12-17 已被判定不稳定并禁用；默认彻底关闭普通语音快路。
+  fastEyeVoice: false,
   localApps: {
     wechat: {
       aliases: ['微信', '微信电脑版', 'wechat'],
@@ -70,7 +70,7 @@ const DEFAULTS = {
     calculator: { aliases: ['计算器', 'calculator'], path: 'calc.exe', args: [], reply: '计算器打开了。' },
     explorer: { aliases: ['资源管理器', '文件资源管理器', '此电脑', 'explorer'], path: 'explorer.exe', args: [], reply: '资源管理器打开了。' },
     edge: {
-      aliases: ['edge', 'edge浏览器', '微软edge', '微软浏览器', '浏览器', 'a浏览器', 'age浏览器', '艾吉浏览器', 'a级浏览器'],
+      aliases: ['edge', 'edge浏览器', '微软edge', '微软浏览器', '浏览器', 'a浏览器', 'ag浏览器', 'age浏览器', '艾吉浏览器', 'a级浏览器'],
       path: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', args: [], reply: '浏览器打开了。',
     },
     settings: {
@@ -170,6 +170,15 @@ export function cleanSpokenText(raw) {
 
 const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
+// DSH runs tool subprocesses with ELECTRON_RUN_AS_NODE=1 so Electron can be used as Node.
+// Launching a *GUI* Electron app (AG Browser, etc.) from the bridge inherits that env var and
+// makes the app exit immediately as a Node script. Strip it for every user-app spawn.
+function appChildEnv() {
+  const env = { ...process.env }
+  for (const k of Object.keys(env)) if (k.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete env[k]
+  return env
+}
+
 // 只对「语音助手」会话生效的系统提示（通过 agent.ctx.systemPrompt.section 注册，按 agent 隔离）。
 const VOICE_SYSTEM_PROMPT = [
   '[VoiceWake 语音助手模式]',
@@ -212,6 +221,10 @@ const VOICE_SYSTEM_PROMPT = [
   '- 先判断要不要工具：能直接答就直接答；查资料通常一次 web_search 就够，最多再 web_fetch 一个关键页面。',
   '- 真的需要操作电脑时用最少的 step：能在一个 cua_run_code program 里连续 await 的调用就合并，别拆成多轮。',
   '- 找窗口：cua.listApps() 找到目标 app → cua.getApp(app.id) → app.getWindows()（一次就够）；别对一堆 app 逐个 getApp（会逐个弹授权、很慢）。',
+  '',
+  '[浏览器称呼]',
+  '- 用户说的「AG浏览器」/「A浏览器」就是 **Microsoft Edge**（msedge.exe）。',
+  '- 要打开或使用它，直接启动 C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe（可以带 URL）。不要猜别的应用。',
   '',
   '[CUA 速查 · 少走弯路]',
   '- 找运行中的 app：const apps=await cua.listApps(); inspect(apps)；再 cua.getApp(app.id)。',
@@ -928,7 +941,7 @@ export async function apply(ctx, rawConfig) {
       for (const alias of app.aliases || []) {
         const a = String(alias).replace(/\s+/g, '')
         if (!a) continue
-        const re1 = new RegExp(`^(?:打开|启动|运行|开一下|开)(?:一下)?(?:我的)?${escapeRe(a)}(?:一下|吧|呗)?$`, 'i')
+        const re1 = new RegExp(`^(?:打开|启动|运行|开)(?:一下|一个|个)?(?:我的)?${escapeRe(a)}(?:一下|吧|呗)?$`, 'i')
         const re2 = new RegExp(`^(?:把)?${escapeRe(a)}(?:打开|启动|运行|开)(?:一下|吧|呗)?$`, 'i')
         if (re1.test(t) || re2.test(t)) return { app, id }
       }
@@ -1112,7 +1125,7 @@ export async function apply(ctx, rawConfig) {
           const app = apps[appAliasId]
           if (app?.path) {
             try {
-              const cp = spawn(app.path, app.args || [], { cwd: app.workdir || undefined, detached: true, stdio: 'ignore' })
+              const cp = spawn(app.path, app.args || [], { cwd: app.workdir || undefined, detached: true, stdio: 'ignore', env: appChildEnv() })
               cp.on('error', (e) => log('fast-eye app launch error: ' + e.message))
               cp.unref()
               log(`fast-eye app: launched ${appAliasId} for ASR target ${JSON.stringify(target)}`)
@@ -1774,6 +1787,7 @@ export async function apply(ctx, rawConfig) {
             cwd: fast.app.workdir || undefined,
             detached: true,
             stdio: 'ignore',
+            env: appChildEnv(),
           })
           child.on('error', (e) => log(`local fast open error (${fast.id}): ${e.message}`))
           child.unref()
