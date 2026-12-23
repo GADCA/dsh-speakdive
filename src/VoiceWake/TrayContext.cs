@@ -963,14 +963,13 @@ internal static class Autostart
         if (on)
         {
             // At logon start the full launcher, not VoiceWake alone: the voice bridge runs inside
-            // DSH Desktop. Starting only VoiceWake made voice commands time out after every reboot
-            // until the user manually opened DSH. The launcher also waits for the bridge to report
-            // ready before starting VoiceWake.
-            var launcher = Path.Combine(AppPaths.Root, "scripts", "start-voice-assistant.ps1");
+            // DSH Desktop. Use the wscript wrapper so no console window appears, and the PowerShell
+            // launcher hides DSH's main window to the tray once its host is ready.
+            var launcher = Path.Combine(AppPaths.Root, "scripts", "start-voice-assistant.vbs");
             if (File.Exists(launcher))
             {
-                var ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
-                k.SetValue(ValueName, $"\"{ps}\" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{launcher}\"");
+                var wscript = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "wscript.exe");
+                k.SetValue(ValueName, $"\"{wscript}\" //B //NoLogo \"{launcher}\"");
             }
             else
             {

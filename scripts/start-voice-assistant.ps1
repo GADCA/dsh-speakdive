@@ -23,24 +23,47 @@ if ($dshRunning) {
   Write-LaunchLog 'DeepSeek Harness already running'
 } elseif (Test-Path -LiteralPath $dshExe) {
   try {
-    Start-Process -FilePath $dshExe -WindowStyle Minimized
-    Write-LaunchLog 'started DeepSeek Harness (minimized)'
+    $dshProc = Start-Process -FilePath $dshExe -WindowStyle Minimized -PassThru
+    Write-LaunchLog 'started DeepSeek Harness (will hide its main window when it appears)'
     # Wait for the voice-wake-bridge plugin to report ready before starting VoiceWake.
     # Between boot and plugin activation VoiceWake used to send inbox commands that got no reply
     # ("response timeout"). Poll the bridge log instead of racing the Electron app.
     $bridgeReady = $false
-    for ($i = 0; $i -lt 120; $i++) {
-      Start-Sleep -Milliseconds 500
-      if (Test-Path -LiteralPath $bridgeLog) {
+    $windowHidden = $false
+    $hideErrorLogged = $false
+    for ($i = 0; $i -lt 600; $i++) {
+      Start-Sleep -Milliseconds 100
+      # Electron calls BrowserWindow.show() itself, so Start-Process -WindowStyle Minimized is
+      # not enough. Quickly send WM_CLOSE; DSH's own handler hides the window to the tray
+      # (the one-time confirmation marker background-close-confirmed already exists) while the
+      # backend host and voice-wake-bridge keep running. Only do this when *we* started DSH.
+      if (-not $windowHidden -and ($i % 5) -eq 0) {
+        try {
+          $p = Get-Process -Id $dshProc.Id -ErrorAction Stop
+          if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
+            $title = $p.MainWindowTitle
+            if ($p.CloseMainWindow()) {
+              $windowHidden = $true
+              Write-LaunchLog ('DSH main window hidden to tray via its close handler (title=' + $title + ')')
+            }
+          }
+        } catch {
+          if (-not $hideErrorLogged) { $hideErrorLogged = $true; Write-LaunchLog ('DSH hide attempt error: ' + $_.Exception.Message) }
+        }
+      }
+      if (-not $bridgeReady -and (Test-Path -LiteralPath $bridgeLog)) {
         $fi = Get-Item -LiteralPath $bridgeLog
         if ($fi.LastWriteTimeUtc -gt $bridgeStamp) {
           $tail = Get-Content -LiteralPath $bridgeLog -Encoding UTF8 -Tail 30 -ErrorAction SilentlyContinue
-          if ($tail -match 'voice-wake-bridge ready') { $bridgeReady = $true; break }
+          if ($tail -match 'voice-wake-bridge ready') { $bridgeReady = $true }
         }
       }
+      if ($bridgeReady -and $windowHidden) { break }
     }
     if ($bridgeReady) { Write-LaunchLog 'voice-wake-bridge is ready' }
     else { Write-LaunchLog 'voice-wake-bridge not ready after 60s; starting VoiceWake anyway' }
+    if ($windowHidden) { Write-LaunchLog 'DSH window is hidden; backend continues in tray' }
+    else { Write-LaunchLog 'WARNING: DSH window was not hidden; it may be visible' }
   }
   catch { Write-LaunchLog ('failed to start DeepSeek Harness: ' + $_.Exception.Message) }
 } else {
