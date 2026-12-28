@@ -1688,7 +1688,21 @@ export async function apply(ctx, rawConfig) {
   async function createVoiceSession() {
     let ws = null
     try {
-      ws = ctx.workspaceRegistry.list().find((w) => normalizePath(w.path) === normalizePath(config.workspacePath))
+      // DSH 0.4: Workspace.path was removed; a workspace owns an environment and the
+      // registry resolves the directory of its default environment. Keep the guarded
+      // fallback so the same bridge also runs on the previous 0.3 profile.
+      if (typeof ctx.workspaceRegistry.resolveByPath === 'function') {
+        ws = (await ctx.workspaceRegistry.resolveByPath(config.workspacePath)) ?? null
+      }
+      if (!ws) {
+        ws = ctx.workspaceRegistry.list().find((w) => {
+          try {
+            if (typeof w.path === 'string') return normalizePath(w.path) === normalizePath(config.workspacePath)
+            const main = ctx.workspaceRegistry.environments?.mainDirectory?.(w.defaultEnvironmentId)
+            return typeof main === 'string' && normalizePath(main) === normalizePath(config.workspacePath)
+          } catch { return false }
+        }) ?? null
+      }
       if (!ws) ws = await ctx.workspaceRegistry.create(config.workspacePath, config.workspaceTitle || config.sessionTitle)
     } catch (e) { log('workspace lookup/create failed (will create session without workspace): ' + e.message) }
 
