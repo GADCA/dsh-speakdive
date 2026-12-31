@@ -1,106 +1,95 @@
 # dsh-speakdive 安装与配置
 
-目标：在 **Windows 11** 上跑通「说一句『你好小yi』→ 电脑自己操作 → 晓晓语音汇报」。
+VoiceWake 在 Windows 托盘中运行，负责本地唤醒、转写、悬浮窗和播放。语音桥在 DeepSeek Harness（DSH）桌面版中运行，负责接收指令、调用工具和返回结果。**两者都要保持运行**，即使只问时间，指令也需要经过语音桥。
 
-> 想把安装交给 AI agent：直接把仓库交给它，并让它阅读 [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md)。
+本页对应 **1.3.0 稳定版**和语音桥文件协议 v2。使用其他版本时请检查 [Release](https://github.com/GADCA/dsh-speakdive/releases) 的版本说明。交给 AI 助手安装请参阅 [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md)。
 
-> 这套东西由两部分组成：
-> 1. **VoiceWake.exe**（本仓库 `src/VoiceWake`）：本地唤醒 + 本地 ASR + 悬浮窗 + 朗读；
-> 2. **DSH 插件**（`dsh-voice-bridge/`）：把语音指令送进 DeepSeek Harness 的 agent 执行，并把回复写回来。
->
-> **DeepSeek Harness 桌面版必须开着**（可以最小化）。它才是真正调用模型、看屏幕、点鼠标的那一半。
+> **请勿混用 v1 和 v2。** [仓库的自定义索引](market/index.json) 仍固定在提交 `3ba917d`，面向 DSH `^0.3.0-rc.2`。请安装当前仓库的本地语音桥。最新版预编译包也可能晚于源码更新，启动前核对下文的客户端标记和语音桥心跳。
+
+> 默认「语音助手」会话具有 `danger-full-access` 权限，自动同意该会话的电脑操作授权。语音唤醒无法判断是谁在说话。开始测试前，请确认周围环境适合使用高权限语音操作，并阅读[数据和权限说明](#6-数据和权限)。
 
 ## 1. 前置条件
 
-| 需要 | 说明 |
+| 项目 | 要求 |
 |---|---|
-| Windows 11 x64 | 实测 Windows 11（26300）；Win10 理论可但未测 |
-| .NET 8 | **默认不需要 SDK**：预编译 VoiceWake 在已有 .NET 8 Desktop Runtime 时约 9MB，没有时 `setup.ps1` 自动用自带运行时的 ~74MB self-contained 包；仅 `-FromSource` 源码构建时才需要 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) |
-| Python 3.9–3.14 | TTS 用（实测 3.13）；`scripts/setup.ps1` 会 `pip install` edge-tts |
-| [DeepSeek Harness](https://deepseek-harness.github.io/deepseek-harness/) 桌面版 | 实测 **0.3.0-rc.2**；需要有 CUA（computer use）和 `cordis` agent preset、plugin manager |
-| 可用模型 | **能看图、支持 reasoning effort**。实测 `deepseek-v4.1-flash-1214`（DeepSeek V4.1 Flash 1214，computer use 是它的重点能力）；已登录 DeepSeek 账号或模型提供方 |
-| 麦克风 + 扬声器 | 普通 USB 麦/耳麦即可；TTS 从默认输出设备播放 |
-| 网络 | 下载模型、模型 API、Edge-TTS 需要；唤醒词检测和 ASR 本地离线 |
-| 硬件 | 无 GPU 要求（实测机：i7-13700KF / 32GB / RTX 4070 Ti 12GB）。模型合计约 260MB |
+| 系统 | Windows 11 x64，麦克风及播放设备。无需独立显卡。 |
+| [DeepSeek Harness 桌面版](https://deepseek-harness.github.io/deepseek-harness/) | [插件清单](../dsh-voice-bridge/package.json) 声明 `engines.dsh: ^0.4.0-rc.1`。需要插件管理、`standard` 预设和可用的电脑操作工具。 |
+| 模型 | 在 DSH 登录并配置可用的模型。桌面操作需要看图和使用工具的能力，自动判档需要支持思考档位。 |
+| [.NET 8](https://dotnet.microsoft.com/download/dotnet/8.0) | 预编译版自动选择已有 Desktop Runtime 或自带运行时的包。源码构建需要 .NET 8 SDK。 |
+| [Python 3.9+](https://www.python.org/downloads/) | 默认安装脚本会用它安装 Edge-TTS 备用语音依赖。可用 `-Python` 指定解释器。 |
+| 网络 | 初次下载程序和本地模型约需数百 MB 流量。唤醒和语音识别在本机运行，调用模型、联网搜索和云端合成语音需要网络。 |
 
-## 2. 拉代码 + 一键准备
+## 2. 安装 VoiceWake
+
+以下 PowerShell 命令从同一个仓库根目录运行。
 
 ```powershell
-git clone https://github.com/<your-name>/dsh-speakdive.git
-cd dsh-speakdive
+git clone https://github.com/GADCA/dsh-speakdive.git
+Set-Location dsh-speakdive
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 ```
 
-`setup.ps1` 默认依次执行：① 下载模型 → ② 安装 edge-tts → ③ **下载预编译 VoiceWake**（从 latest release；不需要 .NET SDK、不需要 NuGet 还原）。等价的单步命令如下：
+[`setup.ps1`](../scripts/setup.ps1) 下载模型、用 pip 安装[固定版本的 edge-tts](../scripts/requirements-tts.txt)，再下载最新 Release 的 VoiceWake。
+
+- 已有 .NET 8 Desktop Runtime 时，选择 `VoiceWake-win-x64.zip`。
+- 否则选择 `VoiceWake-selfcontained-win-x64.zip`。也可加 `-SelfContainedPrebuilt` 强制使用自带运行时的包。
+- 默认预编译包下载或验证失败时，脚本会尝试源码构建，这一步需要 SDK 和 NuGet。可用 `-PrebuiltZip <本地压缩包路径>` 指定已下载的发布包。
+- `-SkipTts` 只跳过安装 Python 语音依赖。要停止朗读，在托盘设置里关闭「朗读回复」。
+
+### 版本检查与更新
+
+**从 1.3.0 起，右键托盘图标选择「检查更新…」。** 默认在启动约 20 秒后检查，此后每 12 小时一次。后台只检查并提示。要关闭自动检查，在这个窗口取消勾选「启动后及每 12 小时自动检查更新」。
+
+1. 检查时只从 [GADCA/dsh-speakdive 的最新稳定版](https://github.com/GADCA/dsh-speakdive/releases/latest)获取 `speakdive-update.json`。发现新版后，程序在本机比对文件的 SHA-256，显示变更数量和预计下载量。
+2. 结束语音任务、退出连续对话并关闭设置。点击「更新并重启」后，程序只下载包含变更或缺失文件的 ZIP。自带运行时版（SC）的 .NET 运行时按组打包，组内有变化时下载整组。
+3. VoiceWake 校验压缩包和解压文件，在暂存目录运行新版客户端自检，通过后替换并重启。更新前已暂停监听的，重启后仍暂停。SHA-256 用于核对文件与同一份发布清单是否一致。
+4. 更新范围包括客户端、本地 `dsh-voice-bridge` 中的程序和资源、`scripts/edge_tts_helper.py`。模型、`cordis.patch.yml`、`config/` 和 `data/settings.local.json` 保留。若自行改过插件代码或 Python 脚本，请先备份改动。
+5. 若 DSH 未自动加载新版语音桥，在插件页重新启用「语音唤醒桥」或重启 DSH。检查心跳的 `instanceId` 已变化且 `at` 持续更新。如果 DSH 安装的是独立副本，请按[插件安装步骤](#3-安装-dsh-插件)更新该副本并核对目录。
+
+**首次升级旧版或从源码构建。** 普通安装会保留已安装的可执行文件。先退出托盘里的 VoiceWake，再从仓库根目录执行下列命令之一。若缺少 `dist\VoiceWake\voicewake.protocol.json` 或其中的 `protocol` 不等于 `2`，请换用支持 v2 的发布包或从源码构建。旧版可能将新版自检参数当作普通启动，请先核对版本。
 
 ```powershell
-# ① 从官方源下载两个模型到 models\（约 260MB，不进 Git）
-powershell -ExecutionPolicy Bypass -File scripts\download-models.ps1
+# 只替换客户端为最新预编译版，语音桥需另行核对
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -Update
 
-# ② 安装 edge-tts（从固定 commit；PyPI 7.4.2 有 403 问题）
-python -m pip install -r scripts\requirements-tts.txt
-
-# ③ 下载预编译包 → dist\VoiceWake\VoiceWake.exe（快；无需 SDK/NuGet）
-#    一般直接用 setup.ps1；如只想单独做这一步，可看 release 里的 VoiceWake-win-x64.zip
-
-# 可选：从源码构建（需要 .NET 8 SDK；首次 NuGet restore 可能数分钟）
+# 准备依赖并从源码构建，也会重新构建已有程序
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -FromSource
+
+# 已有依赖，重新编译并发布本机程序
+powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 ```
 
-**安装慢在哪**：.NET 8 SDK 获取 + NuGet restore 是最容易拖到 20–30 分钟的两步；默认快路径已跳过。
-上游 `org.k2fsa.sherpa.onnx` 会拉全平台 runtime（约 330MB，实际只用 win-x64），
-所以源码构建首次还原偏慢。模型 265MB 慢时可加 `-HfBase https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main`；
-下载中断后重跑会续传。运行期 Edge-TTS 约 5–20 秒/条，属于网络延迟，不是安装卡住。
+构建脚本可用 `-Dotnet <dotnet.exe 绝对路径>` 指定 SDK。首次还原可能较慢，上游 sherpa-onnx 包包含多个平台的运行时依赖。更新应用时也要重载与之配套的语音桥。
 
-模型清单（下载脚本会自动处理）：
+**备份与回退。** 托盘更新在替换或启动失败时会尝试恢复原文件。可在本机查看 `logs/updates.log`。手动回退前先退出客户端，另存当前 `dist\VoiceWake`，再将下表中直接包含 `VoiceWake.exe` 的目录完整恢复为 `dist\VoiceWake`，避免混用不同版本的运行时。
 
-| 模型 | 大小 | 官方来源 |
+| 更新方式 | 旧程序的位置 | 语音桥和辅助脚本 |
 |---|---|---|
-| `sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20`（唤醒词） | 31MB | https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models |
-| SenseVoice-small int8（ASR） | 228MB | https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17 |
-| SenseVoice `tokens.txt` | 0.3MB | 同上 |
+| 托盘「更新并重启」 | `dist\VoiceWake-previous-<编号>\VoiceWake` | 被替换的旧文件按仓库相对路径保存在同一编号下。按原路径恢复后重载插件。 |
+| `setup.ps1 -Update` 或源码构建 | `dist\VoiceWake-previous-<编号>` | 这份备份只含客户端。跨协议回退时还须切回配套的语音桥。 |
 
-下载后目录应为：
+### 本地模型
 
-```
-models\sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20\
-  encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx   ← 默认使用 int8 + chunk-16
-  decoder-epoch-13-avg-2-chunk-16-left-64.onnx
-  joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx
-  tokens.txt
-models\sensevoice-official\
-  model.int8.onnx
-  tokens.txt
-```
+| 文件 | 来源 |
+|---|---|
+| `models\sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20\` 下的 encoder、decoder、joiner 和 `tokens.txt` | [sherpa-onnx 唤醒模型](https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models)，约 31 MB |
+| `models\sensevoice-official\model.int8.onnx` 和 `tokens.txt` | [SenseVoice-small int8](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17)，约 228 MB |
 
-> 若 GitHub/HF 下载慢：可自行用代理/镜像下载，只要文件名、相对路径与上面一致即可
-> （`config/settings.json` 里写的是相对仓库根的路径）。
+模型不随 Git 分发。下载异常、文件不完整或解压失败时，可单独运行 `powershell -ExecutionPolicy Bypass -File scripts\download-models.ps1 -Force` 重新下载。自备镜像可将 `-HfBase` 或 `-KwsUrl` 传给[模型脚本](../scripts/download-models.ps1)。
 
 ## 3. 安装 DSH 插件
 
-**方式 A（推荐，不用命令行）：在 DeepSeek Harness 里对助手说**
+在 DSH **桌面版**中，请助手执行下面这项操作，将占位符替换为本机路径。
 
-> 用 `plugin_manager` 把本地的 `<dsh-speakdive 绝对路径>\dsh-voice-bridge` 安装成 bundle，然后启用它。
+> 用 `plugin_manager` 把本地目录 `<仓库绝对路径>\dsh-voice-bridge` 安装为 bundle，启用 `include:voice-wake-bridge`，并确认没有版本兼容错误。
 
-等价于工具调用：
+也可以在插件页安装本地 bundle。使用本地目录可保证语音桥与 VoiceWake 来自同一版源码。旧版索引不适用于这套组合。
 
-```
-plugin_manager { action: "install_bundle", target: "F:\\...\\dsh-speakdive\\dsh-voice-bridge" }
-```
+1. 在插件页确认「语音唤醒桥」已启用。bundle 名为 `@local/voice-wake-bridge`。
+2. 检查 `data\voice-bridge\bridge.log` 中的 `voice-wake-bridge ready (inbox=...)`，确认地址指向此仓库。
+3. 打开 `data\voice-bridge\heartbeat.json`，确认 `version` 为 `2`，`instanceId` 非空，`at` 大约每 5 秒更新一次。DSH 退出后文件仍会保留，要看时间是否在变化。每次重载会生成新的实例 ID。
 
-装好后 DSH 的插件页会出现 **语音唤醒桥**（bundle 名 `@local/voice-wake-bridge`，行 id
-`include:voice-wake-bridge`）。确认它是**启用**状态；没有的话在插件页打开开关（或让助手调用
-`plugin_manager { action: "set_plugin", target: "include:voice-wake-bridge", enabled: true }`）。
-
-**方式 B：DSH CLI**（如果 `dsh` 在 PATH 上）
-
-```powershell
-dsh plugin --profile desktop add "F:\...\dsh-speakdive\dsh-voice-bridge"
-```
-
-**插件配置**：`dsh-voice-bridge/cordis.patch.yml`。默认路径按「插件所在仓库根」自动推导
-（`<repo>\data\inbox`、`<repo>\data\voice-bridge`、`workspacePath = <repo>`）。
-**如果 DSH 是拷贝安装、或日志里的 inbox 不是你的 dsh-speakdive 目录**，把下面三行取消注释并改成绝对路径：
+默认路径根据插件位置推导。如果安装器将插件复制到其他目录，请在 DSH 实际加载的 [`cordis.patch.yml`](../dsh-voice-bridge/cordis.patch.yml) 的 `config` 下取消以下三行的注释，改为本机绝对路径，保持与 `sessionTitle` 相同的缩进。
 
 ```yaml
 inboxDir: 'D:/dsh-speakdive/data/inbox'
@@ -108,134 +97,135 @@ stateDir: 'D:/dsh-speakdive/data/voice-bridge'
 workspacePath: 'D:/dsh-speakdive'
 ```
 
-改完让 DSH 重载插件（或重启 DSH）。安装成功的标志：`data\voice-bridge\bridge.log` 出现
-`voice-wake-bridge ready (inbox=...)`，且 `插件` 页显示「语音唤醒桥」。
+使用 `plugin_manager set_plugin` 重新启用 `include:voice-wake-bridge`，或重启 DSH，并再次核对心跳。若出现 `incompatible-version`，先核对 [DSH 0.4 迁移记录](DSH_0.4_UPGRADE_2026-12-28.md) 和实际加载的插件版本。
 
-> **装完插件后，第一次发语音指令时**，插件会自动新建一个叫「语音助手」的 DSH 会话
-> （`agentPreset: cordis`），把它设为 `danger-full-access`，并注入语音助手系统提示。
-> 这个会话就是之后所有语音指令的容器；在 DSH 侧边栏能看到它。
+## 4. 启动与验证
 
-## 4. 启动 & 第一次试
+只看蓝白胶囊时，确认是带 v2 标记的新版程序，在仓库根目录运行 `& .\dist\VoiceWake\VoiceWake.exe --preview`。预览约 8 秒，采用示例文字和模拟音量，不启动语音引擎或 DSH，也不会实际查天气。
 
-1. 先开 **DeepSeek Harness 桌面版**（登录、能正常用 `cordis` 会话）。
-2. 启动 **`dist\VoiceWake\VoiceWake.exe`**（或 `dotnet run --project src\VoiceWake\VoiceWake.csproj -c Release`）。
-   托盘出现蓝色图标 = 监听中。右键菜单可：开机自启、预览悬浮窗、打开数据/日志目录、暂停、退出。
-3. 对麦克风说：**「你好小yi」** → 底部胶囊弹出「正在聆听」→ 说指令（如「打开记事本」）→
-   停顿 0.8s 自动结束 → 胶囊显示识别文字 → `data\inbox\cmd-*.json` → 插件投递 → DSH「语音助手」执行。
-4. 干完后胶囊**再次出现**并朗读回复（默认晓晓）。
+启动 `dist\VoiceWake\VoiceWake.exe`，等待托盘显示正在监听。先关掉可能被误操作的敏感窗口，再逐项验证。
 
-排查入口：
+| 操作 | 预期结果 |
+|---|---|
+| 说「你好小yi，现在几点了」 | 蓝白胶囊出现，波形跟随实际音量，显示识别和当前时间。此项走语音桥本地路径，不能验证模型访问。 |
+| 双击托盘，直接说「请用一句话介绍月球」 | 无需唤醒词即可收音。语音桥创建或复用「语音助手」会话，返回模型回复。点回复正文查看全文。 |
+| 回复结束后直接说「再短一点」 | 在普通续听窗口内接着问，保留同一会话上下文。没有接话时默认 5 秒后回到待唤醒状态。 |
+| 收音时点停止 | 丢弃本轮输入，识别结果即使稍后返回也不应投递。 |
+| 执行或播报中重新说唤醒词 | 请求停止当前任务或中止播报，接受下一条指令。已发生的桌面操作不会自动撤销。 |
+| 开启连续对话，唤醒并完成一轮后保持安静 | 不设续听起始超时，不因长时间静默而反复提交识别。说「好的，停止吧」或从托盘关闭。 |
 
-- VoiceWake 日志：`logs\voicewake.YYYY-MM-DD.log`
-- 插件日志：`data\voice-bridge\bridge.log`
-- 最近一次投递：`data\voice-bridge\last-delivery.json`
-- 最近一条回复：`data\voice-bridge\reply.json`
-- 手动控制（可选）：写 `data\voice-bridge\control.json`，`{"action":"cancel"}` 取消当前 turn，
-  `{"action":"new-session"}` 下次指令新建会话。
+普通模式由模型结合上下文判断用户是否明确告别，支持 `[[END_CONVERSATION]]`。关闭「自动续听」后，仅在回复含 `[[FOLLOW_UP]]` 时开始续听。连续对话保留本地停止词，详见[结束语义](CONVERSATION_END.md)。
+
+### 离线自检
+
+在构建完成后运行。以下命令不使用真实麦克风，不发送语音指令，也不要求连接 DSH。Node 测试需要本机安装 Node.js。
+
+```powershell
+node --check dsh-voice-bridge/index.js
+node dsh-voice-bridge/tests/followup.test.mjs
+node dsh-voice-bridge/tests/bridge.test.mjs
+$metadata = Get-Content -Raw .\dist\VoiceWake\voicewake.protocol.json | ConvertFrom-Json
+if ($metadata.protocol -ne 2) { throw '请先安装协议 v2 客户端' }
+$build = ((Get-Item .\dist\VoiceWake\VoiceWake.exe).VersionInfo.ProductVersion -split '\+')[0]
+if ($build -notmatch '^\d+\.\d+\.\d+$' -or [version]$build -lt [version]'1.3.0') { throw '请先安装 1.3.0 或更高稳定版' }
+foreach ($flag in '--selftest-followup', '--selftest-client', '--selftest-update') {
+    $test = Start-Process -FilePath .\dist\VoiceWake\VoiceWake.exe -ArgumentList $flag -WindowStyle Hidden -Wait -PassThru
+    if ($test.ExitCode -ne 0) { throw "$flag failed" }
+}
+Get-Content .\data\followup-selftest.txt
+```
+
+三项客户端自检应以 0 退出，输入自检报告应显示 `PASS` 和 `0 failed`。`--selftest-update` 使用模拟下载和临时目录检查增量选择、校验、替换和回退。麦克风、实际播报、桌面操作与 DSH 事件仍需实机验证。不要向正在使用的语音会话投放测试指令，以免触发自动续听、接收现场谈话。
+
+若要另行**联网**验证更新源，核对上述版本后运行 `& .\dist\VoiceWake\VoiceWake.exe --check-update | Out-String`。它只读取远端清单并比较版本，不启动主界面，不下载更新包或安装。
 
 ## 5. 配置
 
-### `config\settings.json`
+### 本机偏好与默认值
 
-| 键 | 默认 | 说明 |
+右键托盘打开设置。VoiceWake 先读取 [`config/settings.json`](../config/settings.json)，再合并本机 `data/settings.local.json`。设置页只保存更改过的偏好，恢复某项默认值后会移除该项覆盖。手动编辑文件后请重启程序。若修改仓库默认值却无效，先检查个人覆盖。
+
+| 设置页 | 内容 |
+|---|---|
+| 对话与显示 | 自动续听及等待时间、跟随当前窗口所在屏幕、减少动效、自动复制指令 |
+| 声音与播报 | 提示音、聆听时静音、朗读回复、Edge 备用音色和语速 |
+| 唤醒与识别 | 首次等待时间、说话停顿、句末停顿、唤醒阈值。阈值修改需重启。 |
+
+| 参数 | 默认值 | 作用 |
 |---|---|---|
-| `wakeWord` | `你好小yi` | 显示用唤醒词（真正的匹配看 `keywordsFile` 拼音） |
-| `keywordsFile` | `config/keywords.txt` | KWS 关键词表 |
-| `kws.threshold` / `kws.score` | `0.25` / `1.0` | 阈值越小越容易唤醒（误触也↑） |
-| `kws.numThreads` | `1` | KWS 线程 |
-| `asr.model` / `asr.tokens` | 见 settings | SenseVoice 模型 + tokens |
-| `asr.numThreads` | `2` | ASR 线程 |
-| `vad.silenceMs` | `1100` | 停顿多久算说完（用户反馈截断太快，从800放宽到1100） |
-| `vad.earlySilenceMs` | `700` | partial 以句末标点结尾时提前判停的静音阈值（从350放宽到700） |
-| `vad.maxUtteranceMs` | `20000` | 最长一句 |
-| `vad.noSpeechTimeoutMs` | `5000` | 唤醒后多久没说话就取消 |
-| `followUpWaitMs` | `5000` | 每轮回复后自动续听窗的等待时长（毫秒）；超时自动关闭 |
-| `followUpAlways` | `true` | 每轮回复后都自动续听 5 秒；`false` = 只在模型输出 `[[FOLLOW_UP]]` 时续听（旧行为） |
-| `followUpStopWords` | 常见停止词列表 | 续听时额外停止词；内置识别「不用继续对话了 / 取消 / 停止 / 先这样…」等变体 |
-| `yieldToOtherMicApps` | `false` | 旧版「让路」开关；默认完全共享（任何应用占麦时 KWS 都继续监听、不抢麦、不打断） |
-| `yieldOnlyProcesses` | `[]` | 仅旧让路开关开启时才生效；默认空 |
-| `playCueSound` | `true` | 唤醒提示音（`data\wake-chime.wav`，第一次自动生成） |
-| `muteOtherSpeakersWhileListening` | `true` | 等待/识别命令期间自动静音所有活动播放端点，离开后恢复原静音状态；唤醒提示音播完约 900ms 后生效 |
-| `overlayMs` | `6000` | 「已识别」胶囊停留时长 |
-| `asrIdleMinutes` | `5` | ASR 空闲多少分钟卸载（0=不卸载） |
-| `ttsEnabled` | `true` | 是否朗读回复；`false` = 只显示文字 |
-| `ttsVoice` | `zh-CN-XiaoxiaoNeural` | Edge-TTS 音色（晓晓）。`edge-tts --list-voices` 可看别的 |
-| `ttsRate` | `+0%` | 语速，如 `+10%` |
-| `ttsPython` | `""` | 指定哪个 python（`python.exe` 绝对路径）；空=自动找 |
+| `wakeWord` / `keywordsFile` | `你好小yi` / `config/keywords.txt` | 显示名称和唤醒音频的关键词表。改名时须同步调整两者。 |
+| `kws.threshold` / `kws.score` | `0.25` / `1.0` | 降低阈值更容易唤醒，也可能增加误触。 |
+| `kws.numThreads` / `asr.numThreads` | `1` / `2` | 唤醒和识别的模型线程数。 |
+| `vad.noSpeechTimeoutMs` / `followUpWaitMs` | `5000` / `5000` | 首次唤醒后和普通续听时分别等待多久开始说话，互不影响。 |
+| `vad.silenceMs` / `vad.earlySilenceMs` | `1100` / `700` | 普通停顿和识别到完整句末后的提前判停时间。后者为 0 时关闭提前判停。 |
+| `vad.maxUtteranceMs` | `20000` | 从检测到说话开始计算的单句上限。 |
+| `vad.fastEyeSilenceMs` / `vad.fastEyeEarlySilenceMs` | `1800` / `1300` | 连续对话使用更宽松的判停值，沿用原有配置名。 |
+| `vad.fastEyeMaxUtteranceMs` / `vad.fastEyeNoSpeechTimeoutMs` | `45000` / `15000` | 连续模式单句上限和首次唤醒等待。后续静默不触发识别。 |
+| `followUpAlways` / `followUpStopWords` | `true` / [词表](../config/settings.json) | 默认每轮可接话，模型明确结束时除外。额外停止词仅供连续模式本地判断。 |
+| `copyTranscript` | `false` | 开启会用识别文字覆盖剪贴板。 |
+| `followActiveScreen` / `reduceMotion` | `true` / `false` | 默认跟随当前窗口，允许减少动画。 |
+| `yieldToOtherMicApps` / `yieldOnlyProcesses` | `false` / `[]` | 默认使用 WASAPI 共享模式。启用让路后可指定需要让路的进程。 |
+| `playCueSound` / `muteOtherSpeakersWhileListening` | `true` / `true` | 提示音和系统播放设备静音开关。收音及识别结束后恢复原静音状态。 |
+| `asrIdleMinutes` | `5` | 本地识别模型空闲后释放，0 表示不卸载。 |
+| `ttsEnabled` | `true` | 是否朗读回复。关闭后仍显示文字，随新指令通知语音桥跳过合成。 |
+| `ttsVoice` / `ttsRate` / `ttsPython` | `zh-CN-XiaoxiaoNeural` / `+0%` / 自动查找 | 仅用于 Edge 语音，无法改变 DSH 预合成音频。 |
 
-**换唤醒词**：改 `config\keywords.txt` 的拼音 token 行 + `wakeWord`。例如 `你好小yi` 是
-`n ǐ h ǎo x iǎo y ì @你好小yi`；token 表来自 KWS 模型的 `tokens.txt`。改完重启 VoiceWake。
-阈值建议按自己的麦克风实测再调（默认 0.25 是模型默认值）。
+更换唤醒词时，同时修改 `config\keywords.txt` 中的拼音 token、显示名和 `wakeWord`。现有示例为 `n ǐ h ǎo x iǎo y ì @你好小yi`。拼音 token 须在 KWS 模型的 `tokens.txt` 中，改完后重启。
 
-### `dsh-voice-bridge/cordis.patch.yml`
+### 语音桥
 
-| 字段 | 默认 | 说明 |
+修改 [`dsh-voice-bridge/cordis.patch.yml`](../dsh-voice-bridge/cordis.patch.yml) 后需要重载语音桥。参数名以插件的 [`index.js`](../dsh-voice-bridge/index.js) 为准。
+
+| 字段 | 默认值 | 说明 |
 |---|---|---|
-| `inboxDir` / `stateDir` / `workspacePath` | 自动推导 | 见上文；拷贝安装时手动指定 |
-| `sessionTitle` | `语音助手` | 会话名 |
-| `agentPreset` | `cordis` | 带 cua/pwsh/fs 工具的 preset |
-| `permissionPreset` | `danger-full-access` | 免审批 + 全访问（**要看安全说明**） |
-| `autoApproveCuaAccess` | `true` | 只对语音会话的 CUA 应用授权卡自动选「Allow for this session」 |
-| `effortRouter` | `true` | 每条指令先让轻量 LLM 判档 low/high/max |
-| `reasoningEffort` | `low` | 判档失败时的兜底档位 |
-| `escalateAfterErrors` / `escalateAfterSteps` | `2` / `8` | 执行中错误数/步数达到就升一档 |
-| `pollMs` | `250` | inbox 轮询间隔 |
+| `sessionTitle` / `agentPreset` | `语音助手` / `standard` | 语音会话名称和工具预设 |
+| `permissionPreset` / `autoApproveCuaAccess` | `danger-full-access` / `true` | 语音会话的权限和电脑操作授权 |
+| `pollMs` / `commandTtlMs` | `100` / `30000` | 轮询周期和未提交指令的有效期，已提交的长任务不受该期限限制 |
+| `maxAttempts` | `3` | 最多投递次数，含首次 |
+| `localFastOpen` / `fastEyeVoice` | `true` / `false` | 启用整句打开应用，关闭实验性单帧点击 |
+| `deepseekTts` | `true` | 优先使用 DSH 预合成，关闭后客户端仍能尝试 Edge-TTS |
+| `effortRouter` / `reasoningEffort` | `true` / `low` | 语义判档和默认档位 |
 | `classifierTimeoutMs` / `classifierMaxTokens` | `6000` / `96` | 判档调用限制 |
-| `maxAttempts` | `3` | 单条指令投递失败重试次数 |
+| `escalateAfterErrors` / `escalateAfterSteps` | `2` / `8` | 工具报错或步骤达到阈值时尝试升档 |
+| `webToolCallBudget` | `4` | 每轮搜索与读取网页合计调用上限 |
 
-## 6. 常见问题
+应用路径和别名可单独放在 `data\voice-bridge\local-apps.json`。只配置可信的程序。例子与限制见[语音桥自定义应用](../dsh-voice-bridge/README.md#自定义应用)。
 
-**唤醒没反应 / 不弹胶囊**
-- 看 `logs\voicewake.*.log` 是否在监听；默认用 WASAPI **共享模式**与其他应用共用麦克风，
-  不会因闪电说/录屏/会议占麦而让路。若麦克风被别的程序设成**独占**，共享采集会失败，请把对方改回共享模式。
-- `models\sherpa-onnx-kws-...` 是否存在、文件是否齐（`scripts\download-models.ps1 -Force`）。
-- 调低 `kws.threshold`（例如 0.15）再试；或换 `config\keywords.txt` 为一个你读得更顺的词。
+## 6. 数据和权限
 
-**闪电说 / 录屏 / 会议占用麦克风时，VoiceWake 怎么工作**
-- 默认完全共享：VoiceWake 用 WASAPI **共享模式**只监听唤醒词「你好小yi」，不抢麦、不打断对方，
-  也不因闪电说占麦而暂停 KWS（`yieldToOtherMicApps` 默认 `false`、`yieldOnlyProcesses` 默认 `[]`）。
-  听到唤醒词后才开始正常录音/识别/执行。旧版 `yield: ...` 日志默认不再出现。
-- 若录屏软件把麦克风设为「独占模式」，共享采集会失败：在录屏软件里改回共享模式，或关闭它的麦克风。
-- 闪电说录音时可能把**系统输出**静音（不是麦克风共享的问题）：这时回复可能没声音，先解除系统静音/等它结束录音。
+- 默认语音会话可自动执行很多电脑操作。需要手动审批时可以改用 `permissionPreset: workspace-write`、`autoApproveCuaAccess: false`，重载后检查会话实际权限。离开电脑前请暂停或退出助手。暂停监听会停止处理输入，若要释放麦克风，请退出 VoiceWake。
+- 唤醒和转写由本地模型完成。调用 DSH 模型时，指令、上下文、工具结果或屏幕截图可能离开设备。普通语音的 FastEye 单帧点击默认关闭，开启连续对话本身也不会持续截屏。DSH 仍可为具体电脑操作按需截图。
+- 语音合成可能将回复文本发送到 DeepSeek 或 Microsoft Edge 的语音服务。只希望显示文字时，关闭「朗读回复」。只关闭 `deepseekTts` 仍可能使用 Edge 语音。
+- `data/history.jsonl`、`data/inbox/`、语音桥的归档、回复、日志、音频，以及 `data/voice-bridge/memory/MEMORY.md` 可能包含个人信息。语音记忆按需检索，检索结果可以进入模型上下文。上述本地资料应视为明文敏感数据，勿提交到仓库或随截图公开。
 
-**说了话但没有交给 DeepSeek**
-- `data\voice-bridge\bridge.log` 有没有 `delivered cmd-...`？没有 → 插件没装好/没启用，看第 3 步。
-- `data\voice-bridge\bridge.log` 的 `inbox=` 路径是否等于你的 `dsh-speakdive\data\inbox`？不是 → 改 cordis.patch.yml 路径。
-- DeepSeek Harness 要开着；插件跑在它的 Host 里。
+## 7. 常见问题
 
-**有回复但没声音**
-- `logs\voicewake.*.log` 有 `assistant reply shown (no audio)` 或 `tts speak failed` → TTS 失败（保留文字）。
-- 先手动测：`python scripts\edge_tts_helper.py --voice zh-CN-XiaoxiaoNeural --rate +0% --text-file 某个utf8.txt --out test.mp3`。
-  若 403：`python -m pip install -r scripts\requirements-tts.txt`（必须这个 commit，PyPI 7.4.2 会 403）。
-- `ttsPython` 指到你装 edge-tts 的那个 python；`python -c "import edge_tts"` 应成功。
-- DeepSeek Harness 的回复是否为空？纯工具调用轮次不会触发朗读。
-- **整个系统都没声音**：一些语音输入软件（如「闪电说」）录音时会把默认输出设备静音（mute=true / vol=0），
-  正常结束录音会恢复；如果它卡死就会一直静音。检查系统音量/输出设备，必要时结束卡住的录音进程并取消静音。
-  **另外** VoiceWake 自己默认在等待/识别命令时主动静音所有活动播放端点（`speaker mute: listening ...`），
-  转去处理或播报时会恢复（`speaker mute: restored N/N`）；若它异常退出未恢复，可手动取消静音，或设
-  `muteOtherSpeakersWhileListening:false`。VoiceWake 仍共享麦克风、不抢麦。
+**唤醒没有反应**
 
-**弹了授权 / 没权限操作**
-- 语音会话应自动 `danger-full-access` + 自动同意 CUA 应用授权；若你改过 `permissionPreset` 或
-  `autoApproveCuaAccess`，恢复默认或到 DSH 里手动批准。
-- DSH 的 CUA 功能需要启用并能正常截图/点击。
+先双击托盘图标。如果手动收音有效，检查关键词表和阈值。若始终没有电平，检查 Windows 的默认输入设备、麦克风权限与独占模式，再检查模型文件和 `logs\voicewake.*.log`。如果启用了让路设置，检查是否有其他程序正在录音。
 
-**ASR 加载慢/占内存**
-- 首次唤醒要加载 SenseVoice（约 0.8s+）；常驻约 400MB，空闲 `asrIdleMinutes` 后卸载（≈129MB）。
-- 不要设 `asrIdleMinutes=0` 除非内存很充裕。
+**话说到一半就提交**
 
-**插件版本不兼容**
-- `package.json` 的 `engines.dsh` 是 `^0.3.0-rc.2`（开发时的 DSH 版本）。升级 DSH 后若提示不兼容，
-  改 `engines.dsh` 或在 DSH 中更新插件。
+先适当加大「句末停顿」，也可设为 0 关闭提前判停，再根据实际语速调整「说话停顿」。首次等待时间和续听等待时间只影响开始说话之前的等待。
 
-**完全卸载**
-- 插件页停用/移除「语音唤醒桥」；删掉刚建的「语音助手」会话（可选）。
-- 退出 VoiceWake；若设过开机自启，关掉托盘「开机自启」或删除
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\VoiceWake`。
-- 删除 `data\`、`logs\`、`dist\`、`models\` 即可（都是运行产物）。
+**能转写，但没有结果**
 
-## 7. 许可
+查看 `heartbeat.json` 时间和 `bridge.log` 的目录，确认 DSH 正在运行且加载了同一版本的语音桥。按指令文件名核对 `last-delivery.json`、`progress.json`、`reply.json`。已接收、已提交和已完成是不同阶段。未提交的过期指令会被跳过，请确认原操作状态后再决定是否重试。
 
-- 本仓库代码 MIT；第三方见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
-- 模型下载脚本只下载上游文件；使用/再分发请遵守各模型卡与上游仓库许可。
-- **非 DeepSeek 官方项目**；DeepSeek Harness 与 DeepSeek 模型的使用条款归各自所有方。
+停止命令时，客户端写入 `data/voice-bridge/cancel/<原指令文件名>`。手动控制仍支持在 `data/voice-bridge/control.json` 写入 `{"action":"cancel","file":"cmd-示例.json"}`，其中 `file` 要换成真实文件名。`{"action":"new-session"}` 会归档旧会话。完整协议见[语音桥说明](../dsh-voice-bridge/README.md#文件协议-v2)。
+
+**有文字但没有声音**
+
+确认「朗读回复」已打开，输出设备可用。检查 DSH 的语音合成服务和 `logs\voicewake.*.log`。Edge 备用语音可用 `python -c "import edge_tts"` 验证安装，必要时运行 `python -m pip install -r scripts\requirements-tts.txt` 并检查 `ttsPython`。本地应用启动或时间查询可以绕过对话模型，播放这些回复仍可能依赖联网语音服务。
+
+**系统也没声音**
+
+默认收音时会静音全部活动播放设备，会议声音也会受影响。异常退出后若未恢复，请检查 Windows 音量图标和对应设备。连续对话可能长时间等待，建议按需关闭「聆听时静音」。
+
+**卸载或停用**
+
+先取消托盘的「开机自启」，退出 VoiceWake，再在 DSH 插件页停用或移除「语音唤醒桥」。DSH 会话、个人记忆和本地数据各自保留。清理 `data/`、`logs/`、`dist/` 或 `models/` 前，先备份需要的偏好、记忆和历史。开机启动细节见[自启记录](AUTOSTART.md)。
+
+## 8. 许可
+
+本仓库代码使用 [MIT](../LICENSE)。模型下载脚本只下载上游文件，使用和再分发时须遵守各模型卡及上游许可。组件和模型来源见[第三方声明](../THIRD_PARTY_NOTICES.md)。本项目独立开发，与 DeepSeek 及演示中涉及的厂商无授权合作或背书关系。

@@ -14,7 +14,8 @@
 #   ... -FromSource   -> runs scripts\publish.ps1 (needs the .NET 8 SDK; NuGet restore can be slow
 #                        because upstream sherpa-onnx lists runtime packs for every platform)
 #
-# Switches: -SkipModels  -SkipTts  -SkipBuild  -FromSource  -SelfContainedPrebuilt
+# Existing install: -Update replaces the prebuilt client; -FromSource always rebuilds.
+# Switches: -SkipModels  -SkipTts  -SkipBuild  -FromSource  -Update  -SelfContainedPrebuilt
 #           -Python <python.exe>  -PrebuiltBase <url-prefix>  -PrebuiltZip <local.zip>
 # After this, install dsh-voice-bridge into DeepSeek Harness - see docs\SETUP.md.
 
@@ -25,12 +26,56 @@ param(
   [switch]$SkipTts,
   [switch]$SkipBuild,
   [switch]$FromSource,
+  [switch]$Update,
   [switch]$SelfContainedPrebuilt,
   [string]$PrebuiltBase = 'https://github.com/GADCA/dsh-speakdive/releases/latest/download',
   [string]$PrebuiltZip = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$Root = (Resolve-Path -LiteralPath $Root).ProviderPath
+$out = Join-Path $Root 'dist\VoiceWake'
+$exe = Join-Path $out 'VoiceWake.exe'
+if ($SkipBuild -and ($FromSource -or $Update)) {
+  throw 'Choose -SkipBuild or an installation option (-Update / -FromSource), not both.'
+}
+function Assert-VoiceWakeStopped {
+  $running = Get-Process -Name VoiceWake -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
+  if ($running) { throw "Exit VoiceWake from the tray before replacing the running client: $exe" }
+}
+
+function Test-VoiceWakeProtocol([string]$Json) {
+  try {
+    $marker = ConvertFrom-Json -InputObject $Json -ErrorAction Stop
+    return (($marker.protocol -is [int] -or $marker.protocol -is [long]) -and $marker.protocol -eq 2)
+  } catch { return $false }
+}
+
+function Test-InstalledVoiceWake([string]$Directory = $out) {
+  $path = Join-Path $Directory 'voicewake.protocol.json'
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+  try { return Test-VoiceWakeProtocol ([IO.File]::ReadAllText($path)) }
+  catch { return $false }
+}
+
+function Assert-VoiceWakeArchive([string]$Path) {
+  # Inspect the archive, not the old executable or marker that an update would overwrite.
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+  try {
+    $entry = $archive.GetEntry('VoiceWake.exe')
+    if (-not $entry -or $entry.Length -eq 0) { throw "VoiceWake.exe missing or empty in $Path" }
+    $marker = $archive.GetEntry('voicewake.protocol.json')
+    if ($marker -and $marker.Length -le 4096) {
+      $reader = [IO.StreamReader]::new($marker.Open())
+      try { if (Test-VoiceWakeProtocol ($reader.ReadToEnd())) { return } }
+      finally { $reader.Dispose() }
+    }
+    throw 'Incompatible VoiceWake package. This bridge needs voicewake.protocol.json with protocol 2 at the archive root. Use a matching build or -FromSource.'
+  } finally { $archive.Dispose() }
+}
+
+if (-not $SkipBuild -and ($FromSource -or $Update)) { Assert-VoiceWakeStopped }
 Write-Host '=== dsh-speakdive setup ===' -ForegroundColor Cyan
 Write-Host "repo root: $Root"
 
@@ -63,7 +108,6 @@ if (-not $SkipModels) {
   Write-Host ''
   Write-Host '--- [1/3] models ---' -ForegroundColor Cyan
   & (Join-Path $PSScriptRoot 'download-models.ps1') -Root $Root
-  if ($LASTEXITCODE -ne 0) { throw 'model download failed' }
 }
 
 if (-not $SkipTts) {
@@ -78,7 +122,7 @@ if (-not $SkipTts) {
     if ($cmd) { $Python = $cmd.Source; $pyPrefix = @('-3') }
   }
   if (-not $Python) {
-    Write-Warning 'Python not found. Install Python 3.9+ or rerun with -Python <path>, or use -SkipTts (no spoken replies).'
+    Write-Warning 'Python not found. Install Python 3.9+ or rerun with -Python <path> for Edge-TTS fallback.'
   } else {
     $req = Join-Path $PSScriptRoot 'requirements-tts.txt'
     $args2 = @()
@@ -94,43 +138,69 @@ if (-not $SkipTts) {
 if (-not $SkipBuild) {
   Write-Host ''
   Write-Host '--- [3/3] VoiceWake ---' -ForegroundColor Cyan
-  $out = Join-Path $Root 'dist\VoiceWake'
-  $exe = Join-Path $out 'VoiceWake.exe'
 
-  if (Test-Path $exe) {
-    Write-Host "[skip] VoiceWake already present: $exe"
-  } elseif ($FromSource) {
+  if ($FromSource) {
     Write-Host '[source] building VoiceWake; .NET 8 SDK + NuGet restore required...' -ForegroundColor Yellow
     & (Join-Path $PSScriptRoot 'publish.ps1') -Root $Root
+  } elseif ((Test-Path -LiteralPath $exe -PathType Leaf) -and -not $Update) {
+    Write-Host "[skip] keeping the installed VoiceWake: $exe"
+    if (-not (Test-InstalledVoiceWake)) {
+      Write-Warning 'Existing VoiceWake is missing a valid protocol 2 marker and may be incompatible with this bridge. Exit VoiceWake and rerun with -FromSource or -Update.'
+    } else {
+      Write-Host 'Protocol 2 detected. This binary may differ from this checkout. Exit VoiceWake, then use -Update for the release or -FromSource for this checkout.'
+    }
   } else {
     # Prebuilt fast path: no .NET SDK / no NuGet restore.
-    $variant = 'VoiceWake-selfcontained-win-x64.zip'
-    $why = 'no .NET 8 Desktop Runtime detected -> self-contained (nothing else to install)'
-    if ((-not $SelfContainedPrebuilt) -and (Test-DotnetDesktopRuntime8)) {
-      $variant = 'VoiceWake-win-x64.zip'
-      $why = '.NET 8 Desktop Runtime present -> lightweight framework-dependent build'
-    }
-    Write-Host "[prebuilt] $variant ($why)"
+    $zip = $PrebuiltZip
+    $download = ''
+    $stage = ''
+    $validated = $false
     try {
-      $zip = $PrebuiltZip
       if (-not $zip) {
-        $zip = Join-Path $Root 'dist\VoiceWake-prebuilt.zip'
+        $variant = 'VoiceWake-selfcontained-win-x64.zip'
+        if ((-not $SelfContainedPrebuilt) -and (Test-DotnetDesktopRuntime8)) {
+          $variant = 'VoiceWake-win-x64.zip'
+        }
+        $zip = Join-Path $Root ("dist\VoiceWake-" + [guid]::NewGuid().ToString('N') + ".zip")
+        $download = $zip
         New-Item -ItemType Directory -Force -Path (Split-Path $zip) | Out-Null
         $url = ($PrebuiltBase.TrimEnd('/')) + '/' + $variant
         Write-Host "[download] $url"
         & curl.exe -L --fail --retry 3 --retry-delay 2 --connect-timeout 20 -o $zip $url
         if ($LASTEXITCODE -ne 0) { throw "curl failed ($LASTEXITCODE)" }
       }
-      if (-not (Test-Path $zip)) { throw "prebuilt zip not found: $zip" }
-      New-Item -ItemType Directory -Force -Path $out | Out-Null
-      Expand-Archive -Path $zip -DestinationPath $out -Force
-      if (-not (Test-Path $exe)) { throw "VoiceWake.exe missing after extracting $zip" }
-      if (-not $PrebuiltZip) { Remove-Item $zip -Force -ErrorAction SilentlyContinue }
+      $zip = (Resolve-Path -LiteralPath $zip).ProviderPath
+      Assert-VoiceWakeArchive $zip
+      # Fully extract first. Invalid or truncated user-supplied archives must not
+      # partially overwrite a working client, even if their metadata checks out.
+      $dist = (New-Item -ItemType Directory -Force -Path (Join-Path $Root 'dist')).FullName
+      $stageName = 'VoiceWake-staging-' + [guid]::NewGuid().ToString('N')
+      $stage = (New-Item -ItemType Directory -Path (Join-Path $dist $stageName)).FullName
+      Expand-Archive -LiteralPath $zip -DestinationPath $stage
+      if (-not (Test-Path -LiteralPath (Join-Path $stage 'VoiceWake.exe') -PathType Leaf) -or
+          -not (Test-InstalledVoiceWake $stage)) { throw 'Incomplete VoiceWake package after extraction.' }
+      $validated = $true
+      Assert-VoiceWakeStopped
+      . (Join-Path $PSScriptRoot 'activate-voicewake.ps1')
+      Install-StagedVoiceWake -Root $Root -Stage $stage
+      if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "VoiceWake.exe missing after extracting $zip" }
+      if (-not (Test-InstalledVoiceWake)) { throw 'VoiceWake protocol marker verification failed after extraction.' }
       Write-Host "[ok] prebuilt VoiceWake extracted to $out (no .NET SDK needed)"
+      Write-Host 'Prebuilt releases may lag the source checkout. Use -FromSource to build the current code.'
     } catch {
-      Write-Warning "prebuilt download/extract failed: $($_.Exception.Message)"
+      if ($PrebuiltZip -or $validated) { throw }
+      Write-Warning "prebuilt download, validation or extraction failed: $($_.Exception.Message)"
       Write-Warning 'falling back to source build (needs .NET 8 SDK; NuGet restore can be slow)...'
       & (Join-Path $PSScriptRoot 'publish.ps1') -Root $Root
+    } finally {
+      if ($download) { Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue }
+      if ($stage) {
+        $temp = Get-Item -LiteralPath $stage -ErrorAction SilentlyContinue
+        if ($temp -and $temp.Parent.FullName -eq $dist -and $temp.Name -eq $stageName -and
+            -not ($temp.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+          Remove-Item -LiteralPath $temp.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+      }
     }
   }
 }

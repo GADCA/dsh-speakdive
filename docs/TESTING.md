@@ -1,4 +1,77 @@
-# VoiceWake 验证记录（2026-12-15）
+# VoiceWake 版本说明与验证记录
+
+## 1.3.0 · GitHub 增量更新
+
+新版本在托盘提供「检查更新…」。自动检查不替换程序，确认下载时显示需要更新的文件数及网络下载量。更新器会复用相同文件，验证压缩包、解压后每个文件的 SHA-256、版本与协议，并在现有程序仍运行时执行新版客户端自检。新进程启动失败时尝试恢复旧程序。更新来源信任 GitHub 上本仓库的正式发布，未使用独立的代码签名。
+
+本地已完成两种 win-x64 程序包的构建、解压测试及清单解析。更新测试覆盖版本比较、模拟网络与重定向、压缩包异常、文件复用、取消、安装阶段的校验与回退，以及保留个人数据。以下命令适用于 1.3.0 及更高版本，执行前请先[核对程序版本](SETUP.md#版本检查与更新)。
+
+```powershell
+$exe = (Resolve-Path '.\dist\VoiceWake\VoiceWake.exe').ProviderPath
+$p = Start-Process -FilePath $exe -ArgumentList '--selftest-update' -WindowStyle Hidden -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw 'Update self-test failed' }
+# 下列命令只读取 GitHub 正式版清单，需联网和 .NET 8 Desktop Runtime
+dotnet .\dist\VoiceWake\VoiceWake.dll --check-update
+```
+
+真实语音和宿主联调仍需按[验收清单](INSTALL_FOR_AGENTS.md#acceptance-checklist)单独核实。下面的记录属于早期版本。
+
+## 1.3.0-preview.1 · 本地预览
+
+配套语音桥为 1.1.0，文件协议为 v2。此处记录本地工作区构建，尚未公开发布。现有安装需要[配套更新客户端和本地插件](SETUP.md#版本检查与更新)，旧市场索引不能提供这一版。
+
+### 界面与操作
+
+- 蓝白胶囊在收音时显示转写和电平，执行时显示步骤和动作，回复时点正文可查看全文。托盘双击直接收音，右键进入设置。默认不覆盖剪贴板。
+- 状态提示参考 [Windows Voice Access](https://support.microsoft.com/en-us/accessibility/windows/voice-access/get-started-with-voice-access)，动效参考 [Fluent 时间与缓动](https://learn.microsoft.com/en-us/windows/apps/design/motion/timing-and-easing)。关闭动画时仍保留文字、音量反馈和操作按钮。
+- 连续对话不自动打开持续截屏。普通续听默认等待 5 秒，可在设置中调整。说唤醒词改口、点停止或暂停监听都会中断当前交互。停止不能撤销已发生的动作。
+- 每条指令独立确认和取消。未提交的指令默认 30 秒过期，投递尝试最多 3 次。已经开始的正常长任务不受该过期时间限制。宿主重载后，携带旧实例 ID 的请求会被拒绝。
+- 本地启动应用只报告系统是否接受启动请求。如果下一条话在 90 秒内提到「它」「在里面」等，语音桥会把应用名和窗口尚未核实的状态一起带给模型。
+- 工具调用前的过程文字不能充当最终回复。最后一个含工具结果的步骤出现明确错误时，胶囊与语音提示待核实，点开仍可看原回复。后续步骤有正常工具结果时恢复常规播报。该规则只使用宿主的报错信号，无法证明每项桌面操作都已生效。
+
+### 本地验证范围
+
+使用 Windows x64 和 .NET SDK 8.0.428，发布依赖 .NET 8 Desktop Runtime 的 VoiceWake 和独立的 FastEyeCapture。编译 0 警告、0 错误。通过下列 255 项离线检查。
+
+| 检查 | 数量 | 覆盖内容 |
+|---|---:|---|
+| `--selftest-followup` | 149 | 唤醒前缀、短句、连续对话、停止词、超时、旧识别结果、播报抢占、麦克风状态 |
+| `--selftest-client` | 29 | 设置持久化和错误恢复、心跳与指令匹配、取消、过期、旧回复、全文入口、100% / 125% / 150% / 200% 离屏渲染及球体变化 |
+| 语音桥模拟集成 | 22 | 模拟文件系统、进程启动、DSH 事件和 TTS，覆盖重载、失败重试、上下文、打断、迟到结果及报错保护 |
+| 其余 Node 回归 | 55 | 续听解析 18、回复标记 7、朗读清理 13、FastEye 意图 17 |
+
+另以 `--preview` 运行发布版原生分层窗口，约 8.8 秒后正常退出，未报告分层绘制失败。发布版导出的三张 PNG 与 README 所用图片逐一匹配。预览使用示例文本和模拟电平。暂存升级检查覆盖无效协议拒绝、旧目录保留和新旧运行时隔离。
+
+### 复现方式
+
+先按[贡献指南](../CONTRIBUTING.md)构建，并确认 `dist\VoiceWake\voicewake.protocol.json` 声明协议 2。旧程序可能忽略自检参数而开启真实监听。以下命令在仓库根目录执行。额外的 `--frames` 参数可让渲染器一并导出 144 张动画帧。
+
+```powershell
+$exe = (Resolve-Path '.\dist\VoiceWake\VoiceWake.exe').ProviderPath
+$scratch = Join-Path $env:TEMP ('VoiceWake-check-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $scratch | Out-Null
+$previous = $env:VOICEWAKE_ROOT
+try {
+    $env:VOICEWAKE_ROOT = $scratch
+    foreach ($arg in '--selftest-followup','--selftest-client',('--render-preview "' + $scratch + '"')) {
+        $p = Start-Process -FilePath $exe -ArgumentList $arg -WindowStyle Hidden -PassThru -Wait
+        if ($p.ExitCode -ne 0) { throw "$arg failed" }
+    }
+    Get-Content -LiteralPath "$scratch\data\followup-selftest.txt" -Tail 3
+} finally { $env:VOICEWAKE_ROOT = $previous }
+node --check dsh-voice-bridge/index.js
+node dsh-voice-bridge/tests/followup.test.mjs
+node dsh-voice-bridge/tests/bridge.test.mjs
+node scripts/reply-marker-regression.mjs
+node scripts/speech-sanitize-regression.mjs
+node scripts/fast-eye-parse-regression.mjs
+```
+
+**尚待实机验收。** 本轮没有启用真实麦克风、联网合成语音、操作现用 DSH 会话、改变开机启动或发布到插件市场。需按[启动与验证](SETUP.md#4-启动与验证)复测真人短句、外放打断、设备断开恢复、跨屏交互、真实宿主的取消与重载。以下记录属于更早版本。
+
+---
+
+## 历史验证记录（2026-12-15）
 
 环境：Windows 11 x64，屏幕 3840×2160 @150%，USB 麦克风，
 桌面扬声器，已安装 .NET 8 Desktop Runtime，使用 .NET 8 SDK 8.0.428 构建。

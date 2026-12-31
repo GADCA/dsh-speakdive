@@ -24,6 +24,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$Root = (Resolve-Path -LiteralPath $Root).ProviderPath
+$out = Join-Path $Root 'dist\VoiceWake'
+$eyeOut = Join-Path $Root 'dist\FastEyeCapture'
+$targets = @((Join-Path $out 'VoiceWake.exe'), (Join-Path $eyeOut 'FastEyeCapture.exe'))
+$running = Get-Process -Name VoiceWake,FastEyeCapture -ErrorAction SilentlyContinue |
+  Where-Object { $targets -contains $_.Path }
+if ($running) {
+  throw "Exit VoiceWake and FastEyeCapture before publishing. Running in this checkout: $($running.Path -join ', ')"
+}
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $env:DOTNET_NOLOGO = '1'
 $env:DOTNET_CLI_HOME = Join-Path $Root '.dotnet_home'
@@ -36,7 +45,7 @@ function Test-DotnetSdk([string]$exe) {
     $ErrorActionPreference = 'Continue'
     $sdks = & $exe --list-sdks 2>$null
     $ErrorActionPreference = $prev
-    return [bool]($sdks | Where-Object { $_ -match '\d+\.\d+\.\d+' })
+    return [bool]($sdks | Where-Object { $_ -match '^(?:[89]|\d{2,})\.\d+\.\d+' })
   } catch { return $false }
 }
 
@@ -60,20 +69,22 @@ if (-not $chosen) {
 }
 Write-Host "dotnet SDK: $chosen"
 
-$out = Join-Path $Root 'dist\VoiceWake'
 $project = Join-Path $Root 'src\VoiceWake\VoiceWake.csproj'
-New-Item -ItemType Directory -Force -Path $out | Out-Null
+$stage = Join-Path $Root ('dist\VoiceWake-staging-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 $self = if ($SelfContained) { 'true' } else { 'false' }
-& $chosen publish $project -c Release -r win-x64 --self-contained $self -o $out --nologo
+& $chosen publish $project -c Release -r win-x64 --self-contained $self -o $stage --nologo
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
 
-# fast-eye 10Hz read-only shadow prototype: compiled capture helper (PowerShell screen-capture scripts are AMSI-blocked here)
-$eyeOut = Join-Path $Root 'dist\FastEyeCapture'
+# Optional capture helper for FastEye experiments.
 $eyeProject = Join-Path $Root 'src\FastEyeCapture\FastEyeCapture.csproj'
 New-Item -ItemType Directory -Force -Path $eyeOut | Out-Null
 & $chosen publish $eyeProject -c Release -r win-x64 --self-contained $self -o $eyeOut --nologo
 if ($LASTEXITCODE -ne 0) { throw "FastEyeCapture publish failed ($LASTEXITCODE)" }
+if (-not (Test-Path -LiteralPath $targets[1] -PathType Leaf)) { throw 'Published FastEyeCapture executable missing.' }
+. (Join-Path $PSScriptRoot 'activate-voicewake.ps1')
+Install-StagedVoiceWake -Root $Root -Stage $stage
 
 # NOTE: do NOT copy config/ into dist: VoiceWake walks up from its own folder to the repo root
 # (the first ancestor that has both config\settings.json and models\).

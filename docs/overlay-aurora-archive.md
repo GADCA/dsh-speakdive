@@ -1,5 +1,7 @@
 # Working 胶囊外圈极光 · 存档（v18）
 
+> 以下是历史实现。1.3.0 预览版使用 [CapsuleRenderer](../src/VoiceWake/CapsuleRenderer.cs)，前一版的 OverlayForm 可以在提交 `136eba1` 中查阅。
+
 > 2026-12-17：working 展开态改成「简化胶囊 + 左侧思考球」后，**外圈流光在 Working 态停用**。
 > 这套特效没有删：它仍然在源码里（聆听 / Thinking / Final / Reply 等旧状态照常使用），
 > 完整旧版快照在 git **commit `361e8a6`** 的 `src/VoiceWake/OverlayForm.cs`。

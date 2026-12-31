@@ -13,6 +13,13 @@
         agentPreset: 'standard'
         permissionPreset: 'danger-full-access'
         pollMs: 100
+        # 已提交的长任务不受过期时间限制。失败重试共最多 3 次，含首次投递。
+        commandTtlMs: 30000
+        # 已提交但 DSH 迟迟未发出 turn/start 时请求停止，避免阻塞后续指令。
+        turnStartTimeoutMs: 30000
+        maxAttempts: 3
+        # 仅匹配整句打开应用。自定义路径和别名见 <stateDir>/local-apps.json。
+        localFastOpen: true
         clientTimeZone: 'Asia/Shanghai'
         autoApproveCuaAccess: true
         deepseekTts: true

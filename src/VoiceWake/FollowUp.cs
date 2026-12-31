@@ -8,7 +8,7 @@ namespace VoiceWake;
 ///  - 正常对话默认续听；模型判断用户明确结束对话时用隐藏的 [[END_CONVERSATION]] 中止符，
 ///    bridge 解析后写 reply.endConversation，TrayContext 据此跳过自动续听；
 ///  - 续听标记永远不进入 reply 展示文本 / TTS（插件端先剥离，这里再兜底剥离 FOLLOW_UP）；
-///  - Fast eye 连续模式仍保留「不用了 / 算了 / 停止」这类停止词的本地快速结束。
+///  - 连续对话保留「不用了 / 算了 / 停止」这类停止词的本地快速结束。
 /// </summary>
 internal static class FollowUp
 {
@@ -102,6 +102,12 @@ internal static class FollowUpSelfTest
     {
         var failures = new List<string>();
         int pass = 0;
+
+        VoiceEngine.CheckInputLogic((description, ok) =>
+        {
+            if (ok) pass++;
+            else failures.Add("voice input: " + description);
+        });
 
         void Marker(string raw, string expectedText, bool expectedFlag)
         {

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace VoiceWake;
@@ -82,10 +83,13 @@ public sealed class AppSettings
     public bool PlayCueSound { get; set; } = true;
     /// <summary>True = while actively listening to a command, mute all playback endpoints, then restore.</summary>
     public bool MuteOtherSpeakersWhileListening { get; set; } = true;
+    public bool CopyTranscript { get; set; }
+    public bool ReduceMotion { get; set; }
+    public bool FollowActiveScreen { get; set; } = true;
     public int OverlayMs { get; set; } = 6000;
     /// <summary>ASR 模型空闲多少分钟后卸载（0 = 不卸载）。下次唤醒时再懒加载。</summary>
     public double AsrIdleMinutes { get; set; } = 5;
-    /// <summary>语音助手回复后朗读（Edge-TTS 晓晓）。</summary>
+    /// <summary>是否朗读回复。下方音色和语速用于 Edge-TTS 备用语音。</summary>
     public bool TtsEnabled { get; set; } = true;
     public string TtsVoice { get; set; } = "zh-CN-XiaoxiaoNeural";
     public string TtsRate { get; set; } = "+0%";
@@ -106,19 +110,89 @@ public sealed class AppSettings
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private static string LocalFile => Path.Combine(AppPaths.DataDir, "settings.local.json");
+
+    private static JsonObject ReadObject(string path)
+    {
+        if (!File.Exists(path)) return new JsonObject(new JsonNodeOptions { PropertyNameCaseInsensitive = true });
+        return JsonNode.Parse(File.ReadAllText(path),
+            new JsonNodeOptions { PropertyNameCaseInsensitive = true },
+            new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })
+            as JsonObject ?? throw new JsonException("配置内容应为 JSON 对象。");
+    }
+
+    private static void Merge(JsonObject target, JsonObject overrides)
+    {
+        foreach (var (key, value) in overrides)
+        {
+            if (value is JsonObject nested && target[key] is JsonObject group) Merge(group, nested);
+            else target[key] = value?.DeepClone();
+        }
+    }
+
+    private static AppSettings ReadSettings(bool includeLocal)
+    {
+        var source = ReadObject(Path.Combine(AppPaths.Root, "config", "settings.json"));
+        if (includeLocal) Merge(source, ReadObject(LocalFile));
+        var result = source.Deserialize<AppSettings>(JsonOpts);
+        if (result?.Kws == null || result.Vad == null || result.Asr == null)
+            throw new JsonException("语音配置缺少必要的参数组。");
+        return result;
+    }
+
     public static AppSettings Load()
     {
-        var path = Path.Combine(AppPaths.Root, "config", "settings.json");
+        if (File.Exists(LocalFile))
+        {
+            try { return ReadSettings(true); }
+            catch (Exception ex) { Log.Warn("local settings ignored: " + ex.Message); }
+        }
+        try { return ReadSettings(false); }
+        catch (Exception ex) { Log.Warn("settings load failed: " + ex.Message); return new AppSettings(); }
+    }
+
+    // Persist only edited preferences, never the absolute model paths produced by Validate().
+    // Re-read the local document so unrelated keys (including nested keys) survive the save.
+    internal void SavePreferences(AppSettings edited)
+    {
+        var defaults = ReadSettings(false);
+        var local = ReadObject(LocalFile);
+        var apply = new List<Action>();
+        void Set<T>(string key, Func<AppSettings, T> get, Action<T> update, string? section = null)
+        {
+            T value = get(edited);
+            if (EqualityComparer<T>.Default.Equals(value, get(this))) return;
+            var group = section == null ? local : (local[section] ??= new JsonObject()).AsObject();
+            if (EqualityComparer<T>.Default.Equals(value, get(defaults))) group.Remove(key);
+            else group[key] = JsonValue.Create(value);
+            if (section != null && group.Count == 0) local.Remove(section);
+            apply.Add(() => update(value));
+        }
+        Set("followUpAlways", s => s.FollowUpAlways, v => FollowUpAlways = v);
+        Set("followUpWaitMs", s => s.FollowUpWaitMs, v => FollowUpWaitMs = v);
+        Set("playCueSound", s => s.PlayCueSound, v => PlayCueSound = v);
+        Set("muteOtherSpeakersWhileListening", s => s.MuteOtherSpeakersWhileListening, v => MuteOtherSpeakersWhileListening = v);
+        Set("copyTranscript", s => s.CopyTranscript, v => CopyTranscript = v);
+        Set("reduceMotion", s => s.ReduceMotion, v => ReduceMotion = v);
+        Set("followActiveScreen", s => s.FollowActiveScreen, v => FollowActiveScreen = v);
+        Set("ttsEnabled", s => s.TtsEnabled, v => TtsEnabled = v);
+        Set("ttsVoice", s => s.TtsVoice, v => TtsVoice = v);
+        Set("ttsRate", s => s.TtsRate, v => TtsRate = v);
+        Set("silenceMs", s => s.Vad.SilenceMs, v => Vad.SilenceMs = v, "vad");
+        Set("earlySilenceMs", s => s.Vad.EarlySilenceMs, v => Vad.EarlySilenceMs = v, "vad");
+        Set("noSpeechTimeoutMs", s => s.Vad.NoSpeechTimeoutMs, v => Vad.NoSpeechTimeoutMs = v, "vad");
+        Set("threshold", s => s.Kws.Threshold, v => Kws.Threshold = v, "kws");
+        if (apply.Count == 0) return;
+
+        Directory.CreateDirectory(AppPaths.DataDir);
+        string temp = LocalFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            if (File.Exists(path))
-                return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path), JsonOpts) ?? new AppSettings();
+            File.WriteAllText(temp, local.ToJsonString(JsonOpts));
+            File.Move(temp, LocalFile, overwrite: true);
         }
-        catch (Exception ex)
-        {
-            Log.Warn("settings load failed: " + ex.Message);
-        }
-        return new AppSettings();
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+        foreach (var update in apply) update();
     }
 
     public void Validate()

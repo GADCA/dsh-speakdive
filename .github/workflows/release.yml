@@ -1,0 +1,187 @@
+name: Release Windows client
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/VoiceWake/VoiceWake.csproj']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-speakdive-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select a stable version
+        id: version
+        shell: pwsh
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          $project = 'src/VoiceWake/VoiceWake.csproj'
+          $version = ([xml](Get-Content -Raw $project)).Project.PropertyGroup.Version
+          if ($version -cnotmatch '^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$') {
+            if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { throw 'Set a stable X.Y.Z version on main before publishing.' }
+            Write-Host 'Skipping a development version.'
+            return
+          }
+          if ($env:BEFORE -and $env:BEFORE -notmatch '^0+$') {
+            $previousFile = git ls-tree --name-only $env:BEFORE -- $project
+            if ($LASTEXITCODE) { throw 'Unable to inspect the previous main commit.' }
+            if ($previousFile) {
+              $xml = git show "$($env:BEFORE):$project" | Out-String
+              if ($LASTEXITCODE) { throw 'Unable to read the previous project version.' }
+              $previous = ([xml]$xml).Project.PropertyGroup.Version
+              if ($previous -eq $version) { Write-Host 'Version unchanged.'; return }
+            }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-dotnet@v4
+        if: steps.version.outputs.version
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Check bridge, parsers and Python helper
+        if: steps.version.outputs.version
+        shell: pwsh
+        run: |
+          node --check dsh-voice-bridge/index.js
+          if ($LASTEXITCODE) { throw 'Bridge syntax failed.' }
+          foreach ($test in 'dsh-voice-bridge/tests/followup.test.mjs', 'dsh-voice-bridge/tests/bridge.test.mjs',
+                            'scripts/reply-marker-regression.mjs', 'scripts/speech-sanitize-regression.mjs',
+                            'scripts/fast-eye-parse-regression.mjs') {
+            node $test
+            if ($LASTEXITCODE) { throw "Regression failed: $test" }
+          }
+          python -m py_compile scripts/edge_tts_helper.py
+          if ($LASTEXITCODE) { throw 'Python syntax failed.' }
+
+      - name: Build both runtime variants and verify the archives
+        if: steps.version.outputs.version
+        shell: pwsh
+        run: .\scripts\build-release.ps1 -OutputDir release-assets
+
+      - name: Test the exact binaries in both installers
+        if: steps.version.outputs.version
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $env:VOICEWAKE_ROOT = $env:GITHUB_WORKSPACE
+          foreach ($package in 'VoiceWake-win-x64', 'VoiceWake-selfcontained-win-x64') {
+            $target = Join-Path $env:RUNNER_TEMP $package
+            Expand-Archive -LiteralPath "release-assets/$package.zip" -DestinationPath $target
+            $exe = Join-Path $target 'VoiceWake.exe'
+            foreach ($flag in '--selftest-followup', '--selftest-client', '--selftest-update', '--verify-update-manifest release-assets/speakdive-update.json') {
+              $process = Start-Process -FilePath $exe -ArgumentList $flag -WindowStyle Hidden -Wait -PassThru
+              if ($process.ExitCode -ne 0) { throw "$package $flag failed with exit code $($process.ExitCode)" }
+              Write-Host "$package $flag passed"
+            }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.version
+        with:
+          name: tested-release
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    needs: build
+    if: needs.build.outputs.version
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-release
+          path: assets
+
+      - name: Stage and verify all assets before making the release public
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $tag = "v$env:VERSION"
+          $repo = "repos/$env:GH_REPO"
+          $manifest = Get-Content -LiteralPath assets/speakdive-update.json -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $env:VERSION -or $manifest.schema -ne 1 -or $manifest.protocol -ne 2 -or
+              -not $manifest.variants.fd -or -not $manifest.variants.sc) { throw 'Wrong update manifest.' }
+          $files = @(Get-ChildItem -LiteralPath assets -File)
+          $records = $manifest.variants.fd + $manifest.variants.sc
+          $expected = @('VoiceWake-win-x64.zip','VoiceWake-selfcontained-win-x64.zip','speakdive-update.json') +
+                      @($records.asset | Sort-Object -Unique)
+          if (Compare-Object $expected $files.Name -CaseSensitive) { throw 'Incomplete or unexpected release assets.' }
+          $local = @{}
+          foreach ($file in $files) {
+            $local[$file.Name] = @{ size = $file.Length; sha = (Get-FileHash -LiteralPath $file.FullName).Hash }
+          }
+          foreach ($record in $records) {
+            $part = $local[$record.asset]
+            if ($part.size -ne $record.assetSize -or $part.sha -ne $record.assetSha256) { throw "Invalid package: $($record.asset)" }
+          }
+
+          function Get-ReleaseDraft {
+            $filter = '.[] | select(.tag_name == "' + $tag + '") | {id,draft,target_commitish} | @json'
+            $matchesForTag = @(gh api --paginate "$repo/releases?per_page=100" --jq $filter)
+            if ($LASTEXITCODE -or $matchesForTag.Count -gt 1) { throw "Cannot identify a unique release for $tag." }
+            if ($matchesForTag.Count -eq 0) { return }
+            $draft = $matchesForTag[0] | ConvertFrom-Json
+            if (-not $draft.draft) { throw "Release $tag is already published. Bump the project version." }
+            if ($draft.target_commitish -ne $env:GITHUB_SHA) { throw 'Draft belongs to another commit.' }
+            return $draft
+          }
+
+          function Get-VerifiedAssets([long]$Id) {
+            $rows = @(gh api --paginate "$repo/releases/$Id/assets?per_page=100" --jq '.[] | {name,size,state,digest} | @json')
+            if ($LASTEXITCODE) { throw 'Unable to inspect draft assets.' }
+            foreach ($row in $rows) {
+              $remote = $row | ConvertFrom-Json
+              $match = $local[$remote.name]
+              if (-not $match -or $remote.state -ne 'uploaded' -or $remote.size -ne $match.size -or
+                  $remote.digest -ne "sha256:$($match.sha)") { throw "Unexpected or mismatched draft asset: $($remote.name)" }
+              $remote.name
+            }
+          }
+
+          $draft = Get-ReleaseDraft
+          $refs = @(gh api "$repo/git/matching-refs/tags/$tag" --jq ('.[] | select(.ref == "refs/tags/' + $tag + '") | .object.sha'))
+          if ($LASTEXITCODE -or ($refs.Count -gt 0 -and $refs[0] -ne $env:GITHUB_SHA)) { throw "Cannot confirm tag $tag for this commit." }
+          if (-not $draft) {
+            gh api "$repo/releases" --method POST -f "tag_name=$tag" -f "target_commitish=$env:GITHUB_SHA" -f "name=dsh-speakdive $tag" -F draft=true -F generate_release_notes=true --silent
+            if ($LASTEXITCODE) { throw 'Creating draft failed.' }
+            $draft = Get-ReleaseDraft
+            if (-not $draft) { throw 'Draft not found.' }
+          }
+          # A retry may resume this exact draft, but never replaces an asset or a published release.
+          $present = @(Get-VerifiedAssets $draft.id)
+          $upload = @($files | Where-Object { $_.Name -cnotin $present } | ForEach-Object { $_.FullName })
+          if ($upload.Count) {
+            gh release upload $tag @upload
+            if ($LASTEXITCODE) { throw 'Upload failed. The incomplete draft remains private.' }
+          }
+          $verified = @(Get-VerifiedAssets $draft.id)
+          if (Compare-Object $expected $verified -CaseSensitive) { throw 'Draft is incomplete.' }
+          if ((Get-ReleaseDraft).id -ne $draft.id) { throw 'Release changed before publication.' }
+          gh api "$repo/releases/$($draft.id)" --method PATCH -F draft=false -f make_latest=true --jq .html_url
+          if ($LASTEXITCODE) { throw 'Publishing the verified draft failed.' }

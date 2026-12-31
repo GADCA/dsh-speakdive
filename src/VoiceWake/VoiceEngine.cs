@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text.RegularExpressions;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 using NAudio.Wave;
@@ -23,22 +22,21 @@ public enum EngineState
 /// The whole always-on voice pipeline:
 /// WASAPI shared-mode capture -> streaming zipformer KWS -> (wake) -> record + energy VAD
 /// -> SenseVoice ASR -> final text.
-/// It never requests exclusive access to the microphone and yields to other apps
-/// (e.g. 闪电说) that are actively capturing.
+/// It uses a shared microphone and can optionally yield to other capture apps.
 /// </summary>
-public sealed class VoiceEngine : IDisposable
+public sealed partial class VoiceEngine : IDisposable
 {
     public event Action<EngineState, string>? StateChanged;
     public event Action<string>? PartialText;
     public event Action<string>? FinalText;
     public event Action<string>? Notice;
-    /// <summary>Fast eye mode ended by a stop phrase (TrayContext must stop the watcher/menu).</summary>
+    /// <summary>Continuous conversation ended by a stop phrase. Retain the original event name for compatibility.</summary>
     public event Action? FastEyeStopped;
 
     private readonly AppSettings _s;
-    private readonly string _root;
-
     private WasapiCapture? _capture;
+    private bool _captureOnline;
+    private EngineState _keywordState = EngineState.Starting;
     private KeywordSpotter? _kws;
     private OnlineStream? _kwsStream;
     private OfflineRecognizer? _asr;
@@ -53,7 +51,9 @@ public sealed class VoiceEngine : IDisposable
     private readonly List<float> _utt = new();
     private int _sampleRate = 48000;
     private int _ringMax;
-    private double _lastRms;
+    private volatile float _inputLevel;
+    private DateTime _playbackEndedAt;
+    private DateTime _postPlaybackSpeechAt;
     private double _noiseFloor = 0.0015;
 
     private EngineState _state = EngineState.Starting;
@@ -62,10 +62,12 @@ public sealed class VoiceEngine : IDisposable
     private volatile bool _ttsSpeaking;
     private bool _assistantWorking;
     private bool _followUp;
+    private bool _includesWake;
+    private long _listeningGeneration;
     private bool _fastEyeMode;
     private int _followUpWaitMs;
     private int _followUpCount;
-    private bool _speechSeen;
+    private DateTime _speechStartedAt;
     private DateTime _wakeAt;
     private DateTime _lastSpeechAt;
     private string _lastPartialText = "";
@@ -78,27 +80,29 @@ public sealed class VoiceEngine : IDisposable
     private readonly int _myPid = Environment.ProcessId;
     private System.Threading.Timer? _tick;
     private System.Threading.Timer? _yieldTimer;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     /// <summary>UTC ms of the last voice sample of the last finished utterance (for latency telemetry).</summary>
     public long LastSpeechEndUtcMs { get; private set; }
     public long LastUtteranceFinishedUtcMs { get; private set; }
 
     public EngineState State { get { lock (_gate) return _state; } }
+    /// <summary>Current microphone level while capturing a command, normalized to 0..1.</summary>
+    public float InputLevel => _inputLevel;
+    /// <summary>Check in queued UI callbacks to discard results invalidated since dispatch.</summary>
+    public long ListeningGeneration { get { lock (_gate) return _listeningGeneration; } }
     public bool UserPaused => _userPaused;
     public bool FollowUpActive { get { lock (_gate) return _followUp; } }
     public bool FastEyeMode { get { lock (_gate) return _fastEyeMode; } }
     public void SetFastEyeMode(bool on)
     {
         lock (_gate) _fastEyeMode = on;
-        Log.Info("voice engine: fast-eye mode -> " + (on ? "ON (longer VAD, persistent follow-up)" : "OFF"));
+        Log.Info("voice engine: continuous conversation -> " + (on ? "ON (longer VAD, persistent follow-up)" : "OFF"));
     }
 
     public VoiceEngine(AppSettings settings)
     {
         _s = settings;
-        _root = AppPaths.Root;
-        _ringMax = 0;
     }
 
     public void Start()
@@ -122,15 +126,25 @@ public sealed class VoiceEngine : IDisposable
         {
             try
             {
-                _kws = BuildKws();
-                _kwsStream = _kws.CreateStream();
-                SetState(EngineState.Listening, "监听中");
+                var kws = BuildKws();
+                lock (_gate)
+                {
+                    if (_disposed) { kws.Dispose(); return; }
+                    _kws = kws;
+                    _kwsStream = kws.CreateStream();
+                    _keywordState = EngineState.Listening;
+                    SetIdleState();
+                }
                 Log.Info($"KWS ready: {_s.Kws.Encoder}");
             }
             catch (Exception ex)
             {
                 Log.Error("KWS load failed: " + ex);
-                SetState(EngineState.Error, "唤醒模型加载失败: " + ex.Message);
+                lock (_gate)
+                {
+                    _keywordState = EngineState.Error;
+                    SetIdleState();
+                }
             }
         });
 
@@ -154,42 +168,58 @@ public sealed class VoiceEngine : IDisposable
 
     private void StartCapture()
     {
-        _capture = new WasapiCapture();
-        var wf = _capture.WaveFormat;
-        _sampleRate = wf.SampleRate;
-        _ringMax = wf.SampleRate * 5 / 2; // 2.5s pre-roll so the whole wake phrase is kept for ASR
-        Log.Info($"capture device: {wf} ({wf.SampleRate}Hz, {wf.Channels}ch, {wf.BitsPerSample}bit)");
-        _capture.DataAvailable += OnData;
-        _capture.RecordingStopped += OnCaptureStopped;
-        _capture.StartRecording();
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _capture = new WasapiCapture();
+            var wf = _capture.WaveFormat;
+            _sampleRate = wf.SampleRate;
+            _ringMax = wf.SampleRate * 5 / 2; // 2.5s pre-roll for the wake phrase
+            Log.Info($"capture device: {wf} ({wf.SampleRate}Hz, {wf.Channels}ch, {wf.BitsPerSample}bit)");
+            _capture.DataAvailable += OnData;
+            _capture.RecordingStopped += OnCaptureStopped;
+            _capture.StartRecording();
+            _captureOnline = true;
+        }
     }
 
     private void OnCaptureStopped(object? sender, StoppedEventArgs e)
     {
-        if (_disposed || _userPaused) return;
-        Log.Warn("capture stopped: " + (e.Exception?.Message ?? "(no exception)"));
-        if (e.Exception != null)
+        lock (_gate)
         {
-            SetState(EngineState.Error, "麦克风中断，正在重连…");
-            Task.Delay(2000).ContinueWith(_ =>
-            {
-                if (_disposed) return;
-                try
-                {
-                    try { _capture?.Dispose(); } catch { }
-                    StartCapture();
-                    ResetKws();
-                    Log.Info("capture restarted");
-                    if (!_yielding) SetState(EngineState.Listening, "监听中");
-                }
-                catch (Exception ex) { Log.Error("capture restart failed: " + ex.Message); SetState(EngineState.Error, ex.Message); }
-            });
+            if (_disposed || !_captureOnline || !ReferenceEquals(sender, _capture)) return;
+            MarkCaptureOffline();
         }
+        Log.Warn("capture stopped: " + (e.Exception?.Message ?? "(no exception)"));
+        Task.Delay(2000).ContinueWith(_ =>
+        {
+            if (_disposed) return;
+            try
+            {
+                try { (sender as WasapiCapture)?.Dispose(); } catch { }
+                StartCapture();
+                lock (_gate)
+                {
+                    if (_disposed || !_captureOnline) return;
+                    Log.Info("capture restarted");
+                    ResetKws();
+                    SetIdleState();
+                }
+            }
+            catch (Exception ex) { Log.Error("capture restart failed: " + ex.Message); }
+        });
+    }
+
+    private void MarkCaptureOffline()
+    {
+        _captureOnline = false;
+        SetIdleState();
     }
 
     private void OnData(object? sender, WaveInEventArgs e)
     {
-        var wf = _capture!.WaveFormat;
+        if (sender is not WasapiCapture capture || !ReferenceEquals(capture, _capture)) return;
+        var wf = capture.WaveFormat;
         int ch = wf.Channels;
         int bytes = wf.BitsPerSample / 8;
         bool isFloat = wf.Encoding == WaveFormatEncoding.IeeeFloat;
@@ -231,21 +261,37 @@ public sealed class VoiceEngine : IDisposable
             // Wake-word KWS stays alive while the assistant speaks or works: saying the wake
             // phrase then is an explicit barge-in (handled by TrayContext: stop TTS / cancel the
             // current DSH turn). The ordinary 2.5s pre-roll is only collected when truly idle.
-            bool canKws = _state == EngineState.Listening ||
-                          (_state == EngineState.Showing && (_assistantWorking || _ttsSpeaking));
-            if (canKws)
+            if (_state is EngineState.Listening or EngineState.Showing)
             {
-                if (_state == EngineState.Listening && !_ttsSpeaking && _ringMax > 0)
+                // Keep a very short post-playback tail for immediate answers. Never include
+                // audio captured during TTS or before the current reply in a follow-up.
+                var now = DateTime.UtcNow;
+                bool afterReply = (now - _playbackEndedAt).TotalMilliseconds <= 1000;
+                if (!_ttsSpeaking && (_state == EngineState.Listening || afterReply) && _ringMax > 0)
                 {
                     _ring.AddRange(mono);
                     if (_ring.Count > _ringMax) _ring.RemoveRange(0, _ring.Count - _ringMax);
+                    if (afterReply && rms > Math.Max(0.008, _noiseFloor * 3))
+                        _postPlaybackSpeechAt = now;
                 }
                 FeedKws(mono, sr);
             }
             else if (_state == EngineState.Woken)
             {
+                _inputLevel = UtterancePolicy.InputLevel(rms);
                 _utt.AddRange(mono);
-                _lastRms = rms;
+                // Check every capture block, not just the block that happens to coincide
+                // with a timer tick. Short answers such as “好” can otherwise disappear.
+                if (rms > Math.Max(0.008, _noiseFloor * 3))
+                {
+                    _lastSpeechAt = DateTime.UtcNow;
+                    if (_speechStartedAt == default) _speechStartedAt = _lastSpeechAt;
+                }
+                else if (!_includesWake && _speechStartedAt == default && _utt.Count > sr / 2)
+                {
+                    // Indefinite follow-up must use bounded memory while waiting.
+                    _utt.RemoveRange(0, _utt.Count - sr / 4);
+                }
             }
         }
     }
@@ -260,8 +306,7 @@ public sealed class VoiceEngine : IDisposable
             var r = _kws.GetResult(_kwsStream);
             if (!string.IsNullOrEmpty(r.Keyword))
             {
-                _kws.Reset(_kwsStream);
-                BeginWake();
+                BeginWake(manual: false);
             }
         }
         catch (Exception ex)
@@ -281,217 +326,119 @@ public sealed class VoiceEngine : IDisposable
 
     // ---------------- state transitions ----------------
 
-    private void BeginWake()
+    // Access only under _gate. Each input owns a generation, including a second
+    // attempt after an empty transcript. In-flight ASR may finish but cannot publish.
+    private void ClearInput()
     {
-        // called under _gate from audio thread
-        bool bargeIn = _ttsSpeaking || _assistantWorking;
-        _wakeCount++;
-        _followUp = false;
+        _listeningGeneration++;
+        _inputLevel = 0;
+        _followUp = _includesWake = false;
         _followUpWaitMs = 0;
-        _state = EngineState.Woken;
-        _wakeAt = DateTime.UtcNow;
-        _lastSpeechAt = DateTime.UtcNow;
-        _speechSeen = false;
-        _lastRms = 0;
-        _utt.Clear();
+        _speechStartedAt = default;
         _lastPartialText = "";
-        _lastPartialTextAt = DateTime.MinValue;
-        _lastPartialRequestedAt = DateTime.MinValue;
-        if (bargeIn) _ring.Clear();                  // old pre-roll may hold TTS / previous turn audio
-        else _utt.AddRange(_ring);                   // normal: include the wake phrase's pre-roll
-        _lastPartial = DateTime.MinValue;
-        Log.Info($"{(bargeIn ? "BARGE-IN WAKE" : "WAKE")} #{_wakeCount} keyword matched (noiseFloor={_noiseFloor:0.0000})");
+        _lastPartial = _lastPartialTextAt = _lastPartialRequestedAt = default;
+        _playbackEndedAt = _postPlaybackSpeechAt = default;
+        _utt.Clear();
+        _ring.Clear();
+    }
 
-        // 空闲卸载过的 ASR：趁用户说话这几秒先在后台预热回来，别等说完了再等 ~0.8s 的加载。
+    private void StartInput(bool includesWake, bool followUp, int waitMs = 0)
+    {
+        var now = DateTime.UtcNow;
+        bool postPlayback = followUp && (now - _playbackEndedAt).TotalMilliseconds <= 1000;
+        int keep = includesWake ? _ring.Count : postPlayback ? Math.Min(_ring.Count, _sampleRate / 4) : 0;
+        bool immediateAnswer = postPlayback && keep > 0 && (now - _postPlaybackSpeechAt).TotalMilliseconds <= 250;
+        var audio = keep > 0 ? _ring.GetRange(_ring.Count - keep, keep) : null;
+        ClearInput();
+        _state = EngineState.Woken;
+        _includesWake = includesWake;
+        _followUp = followUp;
+        _followUpWaitMs = waitMs;
+        _wakeAt = _lastSpeechAt = now;
+        if (audio != null) _utt.AddRange(audio);
+        if (immediateAnswer) _speechStartedAt = now;
+        ResetKws();
+    }
+
+    private void PrewarmAsr()
+    {
         Interlocked.Exchange(ref _lastAsrUseTicks, DateTime.UtcNow.Ticks);
+        if (_asrReady) return;
         _ = Task.Run(() =>
         {
             try { EnsureAsr(); }
-            catch (Exception ex) { Log.Warn("ASR prewarm on wake failed: " + ex.Message); }
+            catch (Exception ex) { Log.Warn("ASR prewarm failed: " + ex.Message); }
         });
+    }
 
+    private void BeginWake(bool manual)
+    {
+        bool bargeIn = _ttsSpeaking || _assistantWorking;
+        // No wake-phrase pre-roll on a tray click or during speech playback.
+        StartInput(includesWake: !manual && !bargeIn, followUp: false);
+        _wakeCount++;
+        Log.Info($"{(manual ? "MANUAL WAKE" : bargeIn ? "BARGE-IN WAKE" : "WAKE")} #{_wakeCount} (noiseFloor={_noiseFloor:0.0000})");
+        PrewarmAsr();
         RaiseState(EngineState.Woken, "我在听…");
     }
 
-    /// <summary>
-    /// 模型回复带续听标记、且回复播放结束后，由 TrayContext 调用：不经过唤醒词，直接把引擎切到
-    /// Woken（聆听中）。5 秒内没有语音或用户说「不用了 / 算了」等停止词就结束；说了后续指令则
-    /// 照常识别并投递给同一个语音会话。
-    /// </summary>
-    public bool BeginFollowUp(int waitMs = 0)
+    /// <summary>Start a real command from the tray without a wake phrase.</summary>
+    public bool BeginManualListening()
     {
-        var effectiveWait = waitMs > 0 ? waitMs : (_s.FollowUpWaitMs > 0 ? _s.FollowUpWaitMs : 5000);
         lock (_gate)
         {
-            if (_disposed || _userPaused || _yielding || _ttsSpeaking)
-            {
-                Log.Info($"follow-up not started: busy (paused={_userPaused}, yielding={_yielding}, tts={_ttsSpeaking})");
+            if (!CanStartInput())
                 return false;
-            }
-            if (_state != EngineState.Listening && _state != EngineState.Showing)
-            {
-                Log.Info($"follow-up not started: state={_state}");
-                return false;
-            }
-            _followUpCount++;
-            _followUp = true;
-            _followUpWaitMs = effectiveWait;
-            _state = EngineState.Woken;
-            _wakeAt = DateTime.UtcNow;
-            _lastSpeechAt = DateTime.UtcNow;
-            _speechSeen = false;
-            _lastRms = 0;
-            _utt.Clear();
-            _ring.Clear();
-            _lastPartialText = "";
-            _lastPartialTextAt = DateTime.MinValue;
-            _lastPartialRequestedAt = DateTime.MinValue;
-            _lastPartial = DateTime.MinValue;
+            BeginWake(manual: true);
+            return true;
         }
+    }
 
-        ResetKws();
-        Interlocked.Exchange(ref _lastAsrUseTicks, DateTime.UtcNow.Ticks);
-        _ = Task.Run(() =>
+    /// <summary>Discard any unsubmitted input, including a pending ASR result.</summary>
+    public void CancelListening()
+    {
+        lock (_gate)
         {
-            try { EnsureAsr(); }
-            catch (Exception ex) { Log.Warn("ASR prewarm on follow-up failed: " + ex.Message); }
-        });
-        Log.Info($"FOLLOW-UP #{_followUpCount} listening started (no wake word; wait={effectiveWait}ms)");
-        RaiseState(EngineState.Woken, "继续聆听…");
-        return true;
+            if (_disposed) return;
+            ClearInput();
+            ResetKws();
+            if (_state is not (EngineState.Woken or EngineState.Recognizing or EngineState.Showing)) return;
+            SetIdleState();
+        }
+    }
+
+    /// <summary>Start listening after a reply, without requiring another wake word.</summary>
+    public bool BeginFollowUp(int waitMs = 0)
+    {
+        lock (_gate)
+        {
+            if (!CanStartInput() || _ttsSpeaking || _assistantWorking) return false;
+
+            int wait = waitMs > 0 ? waitMs : _s.FollowUpWaitMs > 0 ? _s.FollowUpWaitMs : 5000;
+            StartInput(includesWake: false, followUp: true, wait);
+            PrewarmAsr();
+            Log.Info($"FOLLOW-UP #{++_followUpCount} listening started (no wake word; wait={wait}ms)");
+            RaiseState(EngineState.Woken, "继续聆听…");
+            return true;
+        }
     }
 
     private void OnTick(object? _)
     {
         try
         {
-            EngineState st;
-            lock (_gate) st = _state;
-
-            if (st == EngineState.Woken)
+            lock (_gate)
             {
-                DateTime now = DateTime.UtcNow;
-                double noise, rms;
-                bool speech;
-                double dur, silence;
-                bool followUp;
-                bool fastEye;
-                int followUpWait;
-                string lastPartialText;
-                bool partialFresh;
-                DateTime lastSpeechAt;
-                lock (_gate)
+                if (_disposed) return;
+                var now = DateTime.UtcNow;
+                if (_state == EngineState.Woken)
+                    TickInput(now);
+                else if (_state == EngineState.Showing && !_assistantWorking &&
+                         (now - _showAt).TotalMilliseconds > _s.OverlayMs)
                 {
-                    if (_state != EngineState.Woken) return;
-                    noise = _noiseFloor;
-                    rms = _lastRms;
-                    speech = _speechSeen;
-                    dur = (now - _wakeAt).TotalMilliseconds;
-                    silence = (now - _lastSpeechAt).TotalMilliseconds;
-                    followUp = _followUp;
-                    fastEye = _fastEyeMode;
-                    followUpWait = _followUpWaitMs > 0 ? _followUpWaitMs : 5000;
-                    lastPartialText = _lastPartialText;
-                    partialFresh = _lastPartialTextAt >= _lastSpeechAt && _lastPartialTextAt != DateTime.MinValue;
-                    lastSpeechAt = _lastSpeechAt;
-                }
-                int normalSilence = fastEye ? _s.Vad.FastEyeSilenceMs : _s.Vad.SilenceMs;
-                int earlySilence = fastEye ? _s.Vad.FastEyeEarlySilenceMs : _s.Vad.EarlySilenceMs;
-                int endpointSilence = normalSilence;
-                if (earlySilence > 0 && partialFresh && LooksLikeCompleteSentence(lastPartialText))
-                    endpointSilence = Math.Min(endpointSilence, earlySilence);
-
-                double thr = Math.Max(0.008, noise * 3.0);
-                if (rms > thr && rms > 0.006)
-                {
-                    lock (_gate)
-                    {
-                        if (!_speechSeen) Log.Info($"speech start (rms={rms:0.0000}, thr={thr:0.0000})");
-                        _speechSeen = true;
-                        _lastSpeechAt = now;
-                    }
-                    speech = true;
-                    silence = 0;
-                }
-
-                // The normal cadence is 1s. When voice just stopped, ask for one fresh partial
-                // immediately: if it ends a sentence, the early endpoint below uses EarlySilenceMs.
-                bool partialDue = (now - _lastPartial).TotalMilliseconds > 1000;
-                bool silenceProbe = silence > 130 && silence < normalSilence && _lastPartialRequestedAt < lastSpeechAt;
-                if (speech && (partialDue || silenceProbe) && _asrReady && _utt.Count > sr20ms)
-                {
-                    _lastPartial = now;
-                    TryPartial();
-                }
-
-                if (speech && silence > endpointSilence)
-                {
-                    if (!followUp && partialFresh && LooksLikeWakeOnlyText(lastPartialText))
-                    {
-                        // The user said just the wake phrase and paused before the request.
-                        // Drop that audio and keep listening; do not send "你好小yi" to the model.
-                        Log.Info("wake-only partial -> keep listening for the actual command");
-                        lock (_gate)
-                        {
-                            _speechSeen = false;
-                            _lastSpeechAt = DateTime.UtcNow;
-                            _wakeAt = DateTime.UtcNow;
-                            _utt.Clear();
-                            _lastPartialText = "";
-                            _lastPartialTextAt = DateTime.MinValue;
-                        }
-                        _lastPartial = DateTime.MinValue;
-                        return;
-                    }
-                    Log.Info($"end of utterance: silence={silence:0}ms dur={dur:0}ms endpoint={endpointSilence}ms");
-                    FinishUtterance();
-                    return;
-                }
-                int noSpeechTimeout = fastEye ? _s.Vad.FastEyeNoSpeechTimeoutMs : _s.Vad.NoSpeechTimeoutMs;
-                if (!speech && dur > noSpeechTimeout && !(followUp && fastEye))
-                {
-                    if (followUp)
-                    {
-                        Log.Info($"FOLLOW-UP timeout: no speech in {followUpWait}ms -> end");
-                        lock (_gate)
-                        {
-                            if (_state != EngineState.Woken) return;
-                            _followUp = false;
-                            _followUpWaitMs = 0;
-                            _state = EngineState.Listening;
-                        }
-                        ResetKws();
-                        RaiseState(EngineState.Listening, "监听中");
-                    }
-                    else
-                    {
-                        Log.Info("no speech after wake - cancel");
-                        CancelUtterance("没听清，再叫一次我吧");
-                    }
-                    return;
-                }
-                if (dur > (fastEye ? _s.Vad.FastEyeMaxUtteranceMs : _s.Vad.MaxUtteranceMs))
-                {
-                    Log.Info("max utterance reached - finish");
-                    FinishUtterance();
-                }
-            }
-            else if (st == EngineState.Showing)
-            {
-                DateTime now = DateTime.UtcNow;
-                bool working;
-                double elapsed;
-                lock (_gate)
-                {
-                    if (_state != EngineState.Showing) return;
-                    working = _assistantWorking;
-                    elapsed = (now - _showAt).TotalMilliseconds;
-                }
-                if (!working && elapsed > _s.OverlayMs)
-                {
-                    lock (_gate) { if (_state == EngineState.Showing) _state = EngineState.Listening; }
+                    _state = EngineState.Listening;
                     ResetKws();
-                    RaiseState(EngineState.Listening, "监听中");
+                    RaiseState(_state, "监听中");
                 }
             }
 
@@ -508,54 +455,85 @@ public sealed class VoiceEngine : IDisposable
         }
     }
 
-    private const int sr20ms = 960; // roughly 20ms @48k
-
-    // ---------------- partial / final recognition ----------------
-
-    private void TryPartial()
+    // Called by the 100 ms timer under _gate. Only the asynchronous ASR worker
+    // touches the model. A timer tick therefore never waits for transcription.
+    private void TickInput(DateTime now)
     {
-        int busy = Interlocked.CompareExchange(ref _partialBusy, 1, 0);
-        if (busy != 0) return;
-        _lastPartialRequestedAt = DateTime.UtcNow;
-        float[] snapshot;
-        int sr;
-        DateTime snapshotCapturedAt;
-        lock (_gate)
+        var vad = _s.Vad;
+        if (_speechStartedAt == default)
         {
-            if (_utt.Count < _sampleRate / 2) { Interlocked.Exchange(ref _partialBusy, 0); return; }
-            snapshot = _utt.ToArray();
-            sr = _sampleRate;
-            snapshotCapturedAt = DateTime.UtcNow;
+            if (!UtterancePolicy.WaitExpired((now - _wakeAt).TotalMilliseconds,
+                    _followUp, _fastEyeMode, _followUpWaitMs, vad)) return;
+            if (_followUp)
+            {
+                Log.Info($"FOLLOW-UP timeout: no speech in {_followUpWaitMs}ms -> end");
+                CancelListening();
+            }
+            else CancelUtterance("没听清，再叫一次我吧");
+            return;
         }
+
+        double duration = (now - _speechStartedAt).TotalMilliseconds;
+        double silence = (now - _lastSpeechAt).TotalMilliseconds;
+        int endpoint = _fastEyeMode ? vad.FastEyeSilenceMs : vad.SilenceMs;
+        int early = _fastEyeMode ? vad.FastEyeEarlySilenceMs : vad.EarlySilenceMs;
+        if (early > 0 && _lastPartialTextAt >= _lastSpeechAt &&
+            _lastPartialText.Length > 0 && _lastPartialText[^1] is '。' or '！' or '？' or '!' or '?' or '…')
+            endpoint = Math.Min(endpoint, early);
+
+        if (silence >= endpoint || duration >= (_fastEyeMode ? vad.FastEyeMaxUtteranceMs : vad.MaxUtteranceMs))
+        {
+            Log.Info($"end of utterance: silence={silence:0}ms dur={duration:0}ms endpoint={endpoint}ms");
+            FinishUtterance();
+            return;
+        }
+
+        // Probe once just after speech stops so a complete sentence can use EarlySilenceMs.
+        bool partialDue = (now - _lastPartial).TotalMilliseconds >= (duration < 3000 ? 700 : 1000);
+        bool silenceProbe = silence >= 130 && _lastPartialRequestedAt < _lastSpeechAt;
+        if (_asrReady && (partialDue || silenceProbe) && _utt.Count >= _sampleRate / 3)
+            TryPartial(now);
+    }
+
+    private bool IsCurrent(long generation, EngineState expected)
+    {
+        lock (_gate)
+            return !_disposed && !_userPaused && !_yielding && generation == _listeningGeneration && _state == expected;
+    }
+
+    private void TryPartial(DateTime capturedAt)
+    {
+        if (Interlocked.CompareExchange(ref _partialBusy, 1, 0) != 0) return;
+        _lastPartialRequestedAt = _lastPartial = capturedAt;
+        var snapshot = _utt.ToArray();
+        int sr = _sampleRate;
+        long generation = _listeningGeneration;
+        bool includesWake = _includesWake;
+
         _ = Task.Run(async () =>
         {
             try
             {
                 await _asrLock.WaitAsync();
+                string text;
                 try
                 {
-                    if (!_asrReady) return;
-                    var txt = TranscribeUnlocked(snapshot, sr);
-                    if (!string.IsNullOrEmpty(txt))
-                    {
-                        var clean = StripWakeWord(txt);
-                    if (!string.IsNullOrEmpty(clean) && State == EngineState.Woken)
-                    {
-                        lock (_gate)
-                        {
-                            // Only a partial captured after the latest voice frame may shortcut the
-                            // endpoint. Otherwise it would be old text and could cut the user off.
-                            if (State == EngineState.Woken && snapshotCapturedAt >= _lastSpeechAt)
-                            {
-                                _lastPartialText = clean;
-                                _lastPartialTextAt = DateTime.UtcNow;
-                            }
-                        }
-                        PartialText?.Invoke(clean);
-                    }
-                    }
+                    if (!_asrReady || !IsCurrent(generation, EngineState.Woken)) return;
+                    text = TranscribeUnlocked(snapshot, sr);
                 }
                 finally { _asrLock.Release(); }
+
+                string clean = UtterancePolicy.Command(text, includesWake, _s.WakeWord);
+                if (clean.Length == 0) return;
+                lock (_gate)
+                {
+                    if (!IsCurrent(generation, EngineState.Woken)) return;
+                    // A partial may be displayed while the speaker continues, but only
+                    // a snapshot covering the newest speech can shorten the silence.
+                    _lastPartialText = clean;
+                    _lastPartialTextAt = capturedAt;
+                    PartialText?.Invoke(clean);
+                }
             }
             catch (Exception ex) { Log.Warn("partial asr failed: " + ex.Message); }
             finally { Interlocked.Exchange(ref _partialBusy, 0); }
@@ -564,30 +542,27 @@ public sealed class VoiceEngine : IDisposable
 
     private void FinishUtterance()
     {
-        float[] snapshot;
-        int sr;
-        bool wasFollowUp;
-        lock (_gate)
-        {
-            if (_state != EngineState.Woken) return;
-            wasFollowUp = _followUp;
-            _state = EngineState.Recognizing;
-            snapshot = _utt.ToArray();
-            sr = _sampleRate;
-            LastSpeechEndUtcMs = new DateTimeOffset(_lastSpeechAt).ToUnixTimeMilliseconds();
-            LastUtteranceFinishedUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        }
+        long generation = _listeningGeneration;
+        _state = EngineState.Recognizing;
+        _inputLevel = 0;
+        float[] snapshot = _utt.ToArray();
+        int sr = _sampleRate;
+        LastSpeechEndUtcMs = new DateTimeOffset(_lastSpeechAt).ToUnixTimeMilliseconds();
+        LastUtteranceFinishedUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         RaiseState(EngineState.Recognizing, "正在识别…");
         Log.Info($"recognizing {snapshot.Length / (double)sr:0.0}s of audio");
         _ = Task.Run(async () =>
         {
-            string text = "";
+            string text;
             try
             {
                 await _asrLock.WaitAsync();
                 try
                 {
+                    if (!IsCurrent(generation, EngineState.Recognizing)) return;
                     EnsureAsr();
+                    if (!_asrReady) throw new InvalidOperationException("ASR model unavailable");
+                    if (!IsCurrent(generation, EngineState.Recognizing)) return;
                     text = TranscribeUnlocked(snapshot, sr);
                 }
                 finally { _asrLock.Release(); }
@@ -595,162 +570,64 @@ public sealed class VoiceEngine : IDisposable
             catch (Exception ex)
             {
                 Log.Error("final asr failed: " + ex);
-            }
-
-            var full = (text ?? "").Trim();
-            var clean = StripWakeWord(full);
-            Log.Info($"ASR raw=\"{full}\" => command=\"{clean}\"");
-
-            // Pure punctuation / noise ("。", "…") is not a command: never send it to the model.
-            if (!string.IsNullOrWhiteSpace(clean) && !Regex.IsMatch(clean, @"[\p{L}\p{N}]"))
-            {
-                Log.Info($"ASR result has no words: \"{clean}\" -> ignored");
-                clean = "";
-            }
-
-            if (!wasFollowUp && (string.IsNullOrWhiteSpace(clean) || LooksLikeWakeOnlyText(full)))
-            {
-                // Most likely the KWS fired and the user paused after saying only the wake word
-                // (possibly ASR's homophone variant). Don't send that to the model and don't make
-                // the user wake again: keep this Woken turn alive for the real request.
-                Log.Info("wake phrase only -> keep listening for the actual command");
                 lock (_gate)
                 {
-                    _followUp = false;
-                    _followUpWaitMs = 0;
-                    _state = EngineState.Woken;
-                    _wakeAt = DateTime.UtcNow;
-                    _lastSpeechAt = DateTime.UtcNow;
-                    _speechSeen = false;
-                    _lastRms = 0;
-                    _utt.Clear();
-                    _ring.Clear();
-                    _lastPartialText = "";
-                    _lastPartialTextAt = DateTime.MinValue;
-                    _lastPartialRequestedAt = DateTime.MinValue;
+                    if (IsCurrent(generation, EngineState.Recognizing))
+                        CancelUtterance("语音识别失败，请检查本地模型");
                 }
-                _lastPartial = DateTime.MinValue;
-                ResetKws();
-                RaiseState(EngineState.Woken, "我在听…");
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(clean))
-            {
-                bool fastEyeKeep;
-                lock (_gate) fastEyeKeep = _fastEyeMode;
-                if (fastEyeKeep)
-                {
-                    // Noise / a stray echo must not end the continuous Fast eye session.
-                    Log.Info("FAST-EYE empty ASR -> keep listening");
-                    lock (_gate)
-                    {
-                        _followUp = true;
-                        _followUpWaitMs = _s.FollowUpWaitMs > 0 ? _s.FollowUpWaitMs : 5000;
-                        _state = EngineState.Woken;
-                        _wakeAt = DateTime.UtcNow;
-                        _lastSpeechAt = DateTime.UtcNow;
-                        _speechSeen = false;
-                        _lastRms = 0;
-                        _utt.Clear();
-                        _ring.Clear();
-                        _lastPartialText = "";
-                        _lastPartialTextAt = DateTime.MinValue;
-                        _lastPartialRequestedAt = DateTime.MinValue;
-                    }
-                    _lastPartial = DateTime.MinValue;
-                    ResetKws();
-                    RaiseState(EngineState.Woken, "我在听…");
-                    return;
-                }
-                CancelUtterance(wasFollowUp ? "没听清，先结束续听。" : "没听清，再说一次吧");
-                return;
-            }
-
-            bool fastEyeAtStop;
-            lock (_gate) fastEyeAtStop = _fastEyeMode;
-            // Normal follow-up text is always sent to the model now. The model judges the
-            // context and appends END_CONVERSATION when the user clearly ends the conversation.
-            // The hard-coded stop-word shortcut remains only for the continuous Fast-eye mode,
-            // where "好的，停止吧" must also stop the screen watcher immediately.
-            if (fastEyeAtStop && FollowUp.LooksLikeStopWord(clean, _s.FollowUpStopWords))
-            {
-                lock (_gate) _fastEyeMode = false;
-                Log.Info($"FAST-EYE stop phrase: \"{clean}\" -> end watching/listening");
-                CancelUtterance("好，Fast eye 模式停止了。");
-                FastEyeStopped?.Invoke();
-                return;
-            }
-
-            lock (_gate)
-            {
-                _followUp = false;
-                _followUpWaitMs = 0;
-                _state = EngineState.Showing;
-                _showAt = DateTime.UtcNow;
-            }
-            FinalText?.Invoke(clean);
-            RaiseState(EngineState.Showing, clean);
+            lock (_gate) AcceptTranscript(generation, text);
         });
     }
 
-    /// <summary>True when a streaming ASR partial looks like the end of a full sentence.</summary>
-    private static bool LooksLikeCompleteSentence(string text)
+    private void AcceptTranscript(long generation, string text)
     {
-        if (string.IsNullOrWhiteSpace(text)) return false;
-        string t = text.TrimEnd();
-        if (t.Length == 0) return false;
-        char c = t[t.Length - 1];
-        if (!(c is '。' or '！' or '？' or '!' or '?' or '…')) return false;
-        // After the wake phrase, do not cut the user off during a short helping pause before
-        // the actual request. (A misheard/missed wake residue such as “你好，小米。” is common;
-        // only the real command, after StripWakeWord, may take the fast endpoint.)
-        if (LooksLikeWakeOnlyText(t)) return false;
-        return true;
-    }
+        if (!IsCurrent(generation, EngineState.Recognizing)) return;
+        string clean = UtterancePolicy.Command(text, _includesWake, _s.WakeWord);
+        if (clean.Length == 0)
+        {
+            if (_includesWake || (_followUp && _fastEyeMode))
+            {
+                // Pure wake phrase, or noise in a continuous session. The next segment
+                // contains no keyword, so preserve its beginning exactly as spoken.
+                StartInput(includesWake: false, followUp: _followUp, _followUpWaitMs);
+                RaiseState(EngineState.Woken, _followUp ? "继续聆听…" : "我在听…");
+            }
+            else CancelUtterance(_followUp ? "没听清，先结束续听。" : "没听清，再说一次吧");
+            return;
+        }
 
-    private static bool LooksLikeWakeOnlyText(string text)
-    {
-        string s = Regex.Replace(text ?? "", @"[\s，,。.!！?？、…~～]", "");
-        // Require the greeting prefix; otherwise a short command such as “小明是谁” starts with
-        // 小 and would be misclassified. A bare exact wake word is handled by StripWakeWord
-        // returning an empty command before this helper is consulted.
-        if (!s.StartsWith("你好") && !s.StartsWith("您好")) return false;
-        s = s.Substring(2);
-        if (s.Length == 0) return true;
-        // “小易17”“小明是谁”不是纯唤醒词残留；只有 小/晓 + 1~3 个汉字的短残片才算。
-        return Regex.IsMatch(s, @"^[小晓][\u4e00-\u9fff]{1,3}$");
+        // Normal conversations use the model's semantic end decision. Only a
+        // continuous conversation uses a local stop phrase.
+        if (_fastEyeMode && FollowUp.LooksLikeStopWord(clean, _s.FollowUpStopWords))
+        {
+            _fastEyeMode = false;
+            CancelUtterance("已结束连续对话");
+            FastEyeStopped?.Invoke();
+            return;
+        }
+
+        _followUp = false;
+        _followUpWaitMs = 0;
+        _utt.Clear();
+        _state = EngineState.Showing;
+        _showAt = DateTime.UtcNow;
+        FinalText?.Invoke(clean);
+        RaiseState(EngineState.Showing, clean);
     }
 
     private void CancelUtterance(string message)
     {
-        lock (_gate)
-        {
-            _followUp = false;
-            _followUpWaitMs = 0;
-            _state = EngineState.Showing;
-            _showAt = DateTime.UtcNow;
-        }
+        ClearInput();
+        _state = EngineState.Showing;
+        _showAt = DateTime.UtcNow;
         Notice?.Invoke(message);
         RaiseState(EngineState.Showing, message);
     }
 
-    // Matches the wake phrase, tolerating ASR homophones ("小yi/小易/小意/小义…" + the legacy spelling,
-    // kept as a Unicode escape so it is not used as display/brand text) and a missing leading 你
-    // (the very beginning of the wake phrase may be clipped by the streaming KWS latency).
-    private static readonly Regex WakePrefix = new(
-        @"(?:[你您]?\s*好\s*[，,。.、\s]*)?\s*(?:小yi|小易|小意|小义|小忆|小奕|\u5c0f\u827a|小毕|小碧|小币|小秘|小米|小蜜|小咪|小幂|小一|小依|小伊|小姨|小医)(?:同学)?\s*[，,。.、!！?？\s]*",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    public static string StripWakeWord(string text)
-    {
-        if (string.IsNullOrEmpty(text)) return "";
-        var t = text.Trim();
-        var m = WakePrefix.Match(t);
-        // only strip when the wake phrase is at (or very near) the beginning of the utterance
-        if (m.Success && m.Index <= 6 && m.Length > 0) t = t.Substring(m.Index + m.Length).Trim();
-        return t;
-    }
+    public static string StripWakeWord(string text) => UtterancePolicy.Command(text, includesWake: true);
 
     // ---------------- ASR helpers ----------------
 
@@ -759,7 +636,7 @@ public sealed class VoiceEngine : IDisposable
         if (_asrReady) return;
         lock (_asrInitLock)
         {
-            if (_asrReady) return;
+            if (_asrReady || _disposed) return;
             if (!File.Exists(_s.Asr.Model) || !File.Exists(_s.Asr.Tokens))
             {
                 Log.Warn("ASR model not present yet: " + _s.Asr.Model);
@@ -887,37 +764,34 @@ public sealed class VoiceEngine : IDisposable
         }
         catch { return; }
 
-        bool changed = false;
         lock (_gate)
         {
+            if (_disposed || !_s.YieldToOtherMicApps) return;
             if (other == _yielding) return;
-            if (_state == EngineState.Woken || _state == EngineState.Recognizing) return; // never interrupt active command
+            if (_state is not (EngineState.Listening or EngineState.Yielding or EngineState.Showing)) return;
             _yielding = other;
-            changed = true;
-            if (other)
-            {
-                _ring.Clear();
-            }
-        }
-        if (!changed) return;
-        if (other)
-        {
+            _ring.Clear();
             ResetKws();
-            Log.Info($"yield: another app is capturing the mic [{hits}] -> pausing KWS");
-            RaiseState(EngineState.Yielding, "别的应用正在用麦克风，我先让路");
-        }
-        else
-        {
-            ResetKws();
-            Log.Info("yield: mic is free again -> resuming KWS");
-            if (!_userPaused) RaiseState(EngineState.Listening, "监听中");
+            Log.Info(other ? $"yield: another app is capturing the mic [{hits}] -> pausing KWS"
+                           : "yield: mic is free again -> resuming KWS");
+            SetState(other ? EngineState.Yielding : EngineState.Listening,
+                     other ? "别的应用正在用麦克风，我先让路" : "监听中");
         }
     }
 
     /// <summary>旧版让路开关（默认 false = 完全共享）。保持 API 兼容；新默认下 KWS 永远继续监听。</summary>
     public void SetYieldToOtherMicApps(bool enabled)
     {
-        _s.YieldToOtherMicApps = enabled;
+        lock (_gate)
+        {
+            _s.YieldToOtherMicApps = enabled;
+            if (!enabled && _yielding)
+            {
+                _yielding = false;
+                ResetKws();
+                if (!_userPaused) SetIdleState();
+            }
+        }
         Log.Info(enabled ? "mic sharing: yield-to-other-apps re-enabled (legacy)" : "mic sharing: fully shared (never yield)");
         CheckYield();
     }
@@ -925,34 +799,28 @@ public sealed class VoiceEngine : IDisposable
     // ---------------- pause / resume ----------------
 
     /// <summary>
-    /// Flag TTS playback (KWS stays alive for explicit barge-in). If a fresh assistant reply
-    /// arrives while an auto-follow-up is Woken (e.g. an externally delivered prompt), abandon
-    /// that follow-up so the microphone does not transcribe our own TTS as a new command.
+    /// Claim playback atomically. A late reply must never override a newer wake or
+    /// recognition, even when its UI event is still queued on the desktop thread.
     /// </summary>
-    public void SetTtsSpeaking(bool speaking)
+    public bool SetTtsSpeaking(bool speaking)
     {
-        _ttsSpeaking = speaking;
         lock (_gate)
         {
-            if (speaking && _state == EngineState.Woken)
-            {
-                _state = EngineState.Showing;
-                _showAt = DateTime.UtcNow;
-                _followUp = false;
-                _followUpWaitMs = 0;
-                _speechSeen = false;
-                _lastPartialText = "";
-                _lastPartialTextAt = DateTime.MinValue;
-                _lastPartialRequestedAt = DateTime.MinValue;
-            }
+            if (_disposed || (speaking && (_userPaused || _yielding ||
+                _state is EngineState.Woken or EngineState.Recognizing or EngineState.Paused or EngineState.Yielding)))
+                return false;
+            _ttsSpeaking = speaking;
+            _playbackEndedAt = speaking ? default : DateTime.UtcNow;
+            _postPlaybackSpeechAt = default;
             _ring.Clear();
             ResetKws();
+            return true;
         }
     }
 
     /// <summary>
     /// True from the moment a command is sent until its reply arrives: keep the engine in the
-    /// Showing state (so the overlay stays alive and KWS stays quiet) instead of timing out to
+    /// Showing state (with KWS available for interruptions) instead of timing out to
     /// Listening.
     /// </summary>
     public void SetAssistantWorking(bool working)
@@ -969,44 +837,63 @@ public sealed class VoiceEngine : IDisposable
     {
         lock (_gate)
         {
-            _userPaused = paused;
-            if (paused) { _state = EngineState.Paused; _followUp = false; _followUpWaitMs = 0; }
-            else if (_yielding) _state = EngineState.Yielding;
-            else { _state = EngineState.Listening; _ring.Clear(); }
-        }
-        if (paused)
-        {
-            Log.Info("user paused listening");
-            RaiseState(EngineState.Paused, "已暂停监听");
-        }
-        else
-        {
+            if (_disposed || _userPaused == paused) return;
+            ClearInput();
             ResetKws();
-            Log.Info("user resumed listening");
-            RaiseState(_yielding ? EngineState.Yielding : EngineState.Listening,
-                       _yielding ? "别的应用正在用麦克风，我先让路" : "监听中");
+            _userPaused = paused;
+            Log.Info(paused ? "user paused listening" : "user resumed listening");
+            SetIdleState();
         }
     }
 
     // ---------------- helpers ----------------
 
+    private bool CanStartInput() => !_disposed && !_userPaused && !_yielding && _captureOnline &&
+        _keywordState == EngineState.Listening && _state is EngineState.Listening or EngineState.Showing;
+
+    // Pausing is an input policy, never evidence of a healthy device. The initial
+    // StartCapture failure also leaves the endpoint timer uninitialized.
+    private void SetIdleState()
+    {
+        if (_userPaused) SetState(EngineState.Paused, "已暂停监听");
+        else if (!_captureOnline) SetState(EngineState.Error, "麦克风不可用");
+        else if (_keywordState == EngineState.Error) SetState(EngineState.Error, "唤醒模型加载失败");
+        else if (_keywordState == EngineState.Starting) SetState(EngineState.Starting, "正在准备唤醒模型");
+        else if (_yielding) SetState(EngineState.Yielding, "别的应用正在用麦克风，我先让路");
+        else SetState(EngineState.Listening, "监听中");
+    }
+
     private void SetState(EngineState st, string detail)
     {
-        lock (_gate) _state = st;
-        RaiseState(st, detail);
+        lock (_gate)
+        {
+            if (_disposed) return;
+            if (st == EngineState.Error) ClearInput();
+            _state = st;
+            RaiseState(st, detail);
+        }
     }
 
     private void RaiseState(EngineState st, string detail) => StateChanged?.Invoke(st, detail);
 
     public void Dispose()
     {
-        _disposed = true;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            ClearInput();
+        }
         try { _tick?.Dispose(); } catch { }
         try { _yieldTimer?.Dispose(); } catch { }
         try { _capture?.StopRecording(); } catch { }
         try { _capture?.Dispose(); } catch { }
         try { _kwsStream?.Dispose(); } catch { }
         try { _kws?.Dispose(); } catch { }
-        try { _asr?.Dispose(); } catch { }
+        // Never free the native recognizer during Decode(). No UI callback waits
+        // on this semaphore while holding _gate.
+        _asrLock.Wait();
+        try { lock (_asrInitLock) _asr?.Dispose(); } catch { }
+        finally { _asrLock.Release(); }
     }
 }

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,6 +25,18 @@ jobs:
       - name: Follow-up marker parser tests
         run: node dsh-voice-bridge/tests/followup.test.mjs
 
+      - name: Bridge integration tests
+        run: node dsh-voice-bridge/tests/bridge.test.mjs
+
+      - name: Reply marker regression
+        run: node scripts/reply-marker-regression.mjs
+
+      - name: Speech sanitization regression
+        run: node scripts/speech-sanitize-regression.mjs
+
+      - name: FastEye intent regression
+        run: node scripts/fast-eye-parse-regression.mjs
+
       - name: Check Python syntax
         run: python -m py_compile scripts/edge_tts_helper.py scripts/make_market_index.py scripts/followup_e2e.py
 
@@ -39,5 +52,31 @@ jobs:
               json.loads(pathlib.Path(name).read_text(encoding="utf-8"))
           print("json ok")
 
-      - name: Build VoiceWake (win-x64)
-        run: dotnet publish src/VoiceWake/VoiceWake.csproj -c Release -r win-x64 --self-contained false -o dist/VoiceWake --nologo
+      - name: Publish VoiceWake and FastEyeCapture (win-x64)
+        shell: powershell
+        run: .\scripts\publish.ps1
+
+      - name: Run published VoiceWake self-tests
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'dist\VoiceWake\VoiceWake.exe'
+          foreach ($flag in '--selftest-followup', '--selftest-client', '--selftest-update') {
+            $process = Start-Process -FilePath $exe -ArgumentList $flag -WindowStyle Hidden -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "$flag failed with exit code $($process.ExitCode)" }
+            Write-Host "$flag passed"
+          }
+
+      - name: Upload framework-dependent VoiceWake
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceWake-win-x64
+          path: dist/VoiceWake/
+          if-no-files-found: error
+
+      - name: Upload optional capture helper
+        uses: actions/upload-artifact@v4
+        with:
+          name: FastEyeCapture-win-x64
+          path: dist/FastEyeCapture/
+          if-no-files-found: error

@@ -1,87 +1,106 @@
-# Manual launcher for the voice assistant.
-# Called by the desktop shortcut "dsh-speakdive.lnk".
-# It only starts the two pieces that must be running:
-#   1. DeepSeek Harness Desktop (hosts the voice-wake-bridge plugin)
-#   2. VoiceWake.exe (tray app: wake word, ASR, overlay, TTS)
-# Starting an already-running piece is a harmless no-op (both have single-instance guards).
-$ErrorActionPreference = 'Continue'
+# Desktop shortcut and logon launcher. No registry changes or window management.
+$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $logDir = Join-Path $root 'logs'
-try { if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null } } catch {}
+try { New-Item -ItemType Directory -Path $logDir -Force | Out-Null } catch {}
 $logFile = Join-Path $logDir 'voice-assistant-launcher.log'
-function Write-LaunchLog([string]$msg) {
-  try { Add-Content -LiteralPath $logFile -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $msg) -Encoding UTF8 } catch {}
+function Write-LaunchLog([string]$Message) {
+  try { Add-Content -LiteralPath $logFile -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $Message) -Encoding UTF8 } catch {}
+}
+
+function Find-HarnessDesktop {
+  if (-not [string]::IsNullOrWhiteSpace($env:DSH_EXE)) {
+    $explicit = [Environment]::ExpandEnvironmentVariables($env:DSH_EXE.Trim().Trim('"'))
+    if ($explicit -match '^[a-z]:[\\/].+\.exe$' -and (Test-Path -LiteralPath $explicit -PathType Leaf)) {
+      return (Resolve-Path -LiteralPath $explicit).ProviderPath
+    }
+    Write-LaunchLog 'Invalid DSH_EXE. Set it to the full path of the desktop executable.'
+    return
+  }
+
+  # Only search known installation locations. Do not run a CLI from PATH.
+  $folders = @()
+  if ($env:LOCALAPPDATA) { $folders += Join-Path $env:LOCALAPPDATA 'Programs' }
+  if ($env:ProgramFiles) { $folders += $env:ProgramFiles }
+  foreach ($folder in $folders) {
+    foreach ($subdir in 'DeepSeek Harness', 'DeepSeekHarness', 'DeepSeekHarness\Install') {
+      $candidate = Join-Path $folder "$subdir\DeepSeek Harness.exe"
+      if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+  }
+  $legacy = 'D:\DeepSeekHarness\Install\DeepSeek Harness.exe'
+  if (Test-Path -LiteralPath $legacy -PathType Leaf -ErrorAction SilentlyContinue) { return $legacy }
+  Write-LaunchLog 'DeepSeek Harness Desktop not found. Set DSH_EXE to its full path.'
+}
+
+function Test-BridgeHeartbeat([string]$Path, [long]$Since) {
+  try {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $pulse = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Path)) -ErrorAction Stop
+    # Match BridgeClient.Heartbeat. A new host must produce a post-launch pulse.
+    if (($pulse.version -isnot [int] -and $pulse.version -isnot [long]) -or $pulse.version -lt 2 -or
+        $pulse.at -isnot [long] -or $pulse.at -lt $Since -or $pulse.instanceId -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($pulse.instanceId)) { return $false }
+    $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $pulse.at
+    return ($age -ge -5000 -and $age -lt 18000)
+  } catch { return $false }
 }
 
 Write-LaunchLog '--- shortcut launch ---'
-
-$dshExe = 'D:\DeepSeekHarness\Install\DeepSeek Harness.exe'
-$bridgeLog = Join-Path $root 'data\voice-bridge\bridge.log'
-$bridgeStamp = if (Test-Path -LiteralPath $bridgeLog) { (Get-Item -LiteralPath $bridgeLog).LastWriteTimeUtc } else { [DateTime]::MinValue }
-$dshRunning = $null -ne (Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | Select-Object -First 1)
-if ($dshRunning) {
+$since = 0L
+$hostRunning = $null -ne (Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | Select-Object -First 1)
+if ($hostRunning) {
   Write-LaunchLog 'DeepSeek Harness already running'
-} elseif (Test-Path -LiteralPath $dshExe) {
-  try {
-    $dshProc = Start-Process -FilePath $dshExe -WindowStyle Minimized -PassThru
-    Write-LaunchLog 'started DeepSeek Harness (will hide its main window when it appears)'
-    # Wait for the voice-wake-bridge plugin to report ready before starting VoiceWake.
-    # Between boot and plugin activation VoiceWake used to send inbox commands that got no reply
-    # ("response timeout"). Poll the bridge log instead of racing the Electron app.
-    $bridgeReady = $false
-    $windowHidden = $false
-    $hideErrorLogged = $false
-    for ($i = 0; $i -lt 600; $i++) {
-      Start-Sleep -Milliseconds 100
-      # Electron calls BrowserWindow.show() itself, so Start-Process -WindowStyle Minimized is
-      # not enough. Quickly send WM_CLOSE; DSH's own handler hides the window to the tray
-      # (the one-time confirmation marker background-close-confirmed already exists) while the
-      # backend host and voice-wake-bridge keep running. Only do this when *we* started DSH.
-      if (-not $windowHidden -and ($i % 5) -eq 0) {
-        try {
-          $p = Get-Process -Id $dshProc.Id -ErrorAction Stop
-          if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
-            $title = $p.MainWindowTitle
-            if ($p.CloseMainWindow()) {
-              $windowHidden = $true
-              Write-LaunchLog ('DSH main window hidden to tray via its close handler (title=' + $title + ')')
-            }
-          }
-        } catch {
-          if (-not $hideErrorLogged) { $hideErrorLogged = $true; Write-LaunchLog ('DSH hide attempt error: ' + $_.Exception.Message) }
-        }
-      }
-      if (-not $bridgeReady -and (Test-Path -LiteralPath $bridgeLog)) {
-        $fi = Get-Item -LiteralPath $bridgeLog
-        if ($fi.LastWriteTimeUtc -gt $bridgeStamp) {
-          $tail = Get-Content -LiteralPath $bridgeLog -Encoding UTF8 -Tail 30 -ErrorAction SilentlyContinue
-          if ($tail -match 'voice-wake-bridge ready') { $bridgeReady = $true }
-        }
-      }
-      if ($bridgeReady -and $windowHidden) { break }
-    }
-    if ($bridgeReady) { Write-LaunchLog 'voice-wake-bridge is ready' }
-    else { Write-LaunchLog 'voice-wake-bridge not ready after 60s; starting VoiceWake anyway' }
-    if ($windowHidden) { Write-LaunchLog 'DSH window is hidden; backend continues in tray' }
-    else { Write-LaunchLog 'WARNING: DSH window was not hidden; it may be visible' }
-  }
-  catch { Write-LaunchLog ('failed to start DeepSeek Harness: ' + $_.Exception.Message) }
 } else {
-  Write-LaunchLog ('DeepSeek Harness exe not found: ' + $dshExe)
+  try {
+    $dshExe = Find-HarnessDesktop
+    if ($dshExe) {
+      $name = [IO.Path]::GetFileNameWithoutExtension($dshExe)
+      $hostRunning = $null -ne (Get-Process -Name $name -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $dshExe } | Select-Object -First 1)
+      if (-not $hostRunning) {
+        $since = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        Start-Process -FilePath $dshExe -WorkingDirectory (Split-Path -Parent $dshExe) -WindowStyle Minimized
+        $hostRunning = $true
+        Write-LaunchLog 'started DeepSeek Harness (requested minimized)'
+      }
+    }
+  } catch { Write-LaunchLog 'Failed to start DeepSeek Harness. Check the installation and DSH_EXE.' }
 }
 
 $vwExe = Join-Path $root 'dist\VoiceWake\VoiceWake.exe'
-$vwRunning = $null -ne (Get-Process -Name 'VoiceWake' -ErrorAction SilentlyContinue | Select-Object -First 1)
-if ($vwRunning) {
+if (Get-Process -Name VoiceWake -ErrorAction SilentlyContinue) {
   Write-LaunchLog 'VoiceWake already running'
-} elseif (Test-Path -LiteralPath $vwExe) {
-  try { Start-Process -FilePath $vwExe -WorkingDirectory (Split-Path -Parent $vwExe); Write-LaunchLog 'started VoiceWake' }
-  catch { Write-LaunchLog ('failed to start VoiceWake: ' + $_.Exception.Message) }
-} else {
-  Write-LaunchLog ('VoiceWake exe not found: ' + $vwExe)
+  return
+}
+if (-not (Test-Path -LiteralPath $vwExe -PathType Leaf)) {
+  Write-LaunchLog 'VoiceWake.exe not found under dist\VoiceWake'
+  return
 }
 
+if ($hostRunning) {
+  $heartbeat = Join-Path $root 'data\voice-bridge\heartbeat.json'
+  for ($i = 0; $i -lt 240; $i++) {
+    if (Test-BridgeHeartbeat $heartbeat $since) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  if ($i -lt 240) { Write-LaunchLog 'voice-wake-bridge heartbeat is ready' }
+  else { Write-LaunchLog 'No fresh v2 heartbeat after 60s. Starting VoiceWake offline.' }
+}
+
+# Another shortcut or logon task could have launched the client during the wait.
+if (Get-Process -Name VoiceWake -ErrorAction SilentlyContinue) {
+  Write-LaunchLog 'VoiceWake already running'
+  return
+}
+try {
+  Start-Process -FilePath $vwExe -WorkingDirectory (Split-Path -Parent $vwExe) -WindowStyle Hidden
+  Write-LaunchLog 'started VoiceWake'
+} catch {
+  Write-LaunchLog 'Failed to start VoiceWake. Check the client installation.'
+  return
+}
 Start-Sleep -Seconds 2
-$vwAfter = Get-Process -Name 'VoiceWake' -ErrorAction SilentlyContinue | Select-Object -First 1
+$vwAfter = Get-Process -Name VoiceWake -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($vwAfter) { Write-LaunchLog ('VoiceWake is running (pid ' + $vwAfter.Id + ')') }
 else { Write-LaunchLog 'VoiceWake is NOT running after start' }

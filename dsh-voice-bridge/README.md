@@ -1,115 +1,108 @@
-# dsh-speakdive 语音唤醒桥 · `@local/voice-wake-bridge`
+# dsh-speakdive 语音桥 · `@local/voice-wake-bridge`
 
-DeepSeek Harness（DSH）的 Host 插件（bundle）：把 **VoiceWake** 识别出的语音指令送进
-DSH 里一个固定的会话 **「语音助手」**，由该会话的 agent 用 **computer use** 执行；
-干完活后把最终文字回复写回 `reply.json`，VoiceWake 会让胶囊再次出现并用 **DeepSeek 流式 TTS** 朗读
-（失败时回退 Edge-TTS 晓晓）。
+这是 [dsh-speakdive](../README.md) 在 DeepSeek Harness Desktop 中运行的 Host 插件。它接收 VoiceWake 已经识别好的文字，在本地处理简单指令，或交给固定的 DSH「语音助手」会话。唤醒、转写、浮窗和播放由 [VoiceWake](../src/VoiceWake/) 负责。
 
-> 这是 [dsh-speakdive](../README.md) 的一部分：完整的唤醒词、本地 ASR、悬浮窗、TTS 在 `src/VoiceWake/`。
-> 本插件只做 DSH 这一侧的桥接，纯 Node ESM，**不依赖任何第三方 npm 包**。
+插件是 Node ESM，不依赖第三方 npm 包。当前 [package.json](package.json) 声明 `engines.dsh: ^0.4.0-rc.1`，工作区使用异步 `workspaceRegistry.resolveByPath()`，详情见 [DSH 0.4 迁移记录](../docs/DSH_0.4_UPGRADE_2026-12-28.md)。
 
-## 数据流
+## 日常使用
 
+- **“现在几点了”“今天几号”“今天星期几”** 直接读取电脑的本地时间、日期和星期，无需模型。
+- **“打开记事本”“把 AG 浏览器给我点开”** 只在整句匹配应用别名时启动对应程序。Windows 接受启动请求后才回复“正在启动记事本”。这不能证明窗口已出现或应用已就绪。路径错误时会报错，不会再次交给 DSH 尝试。
+- **接着说“在里面写一份周末采购清单”或“把它最大化”** 如果上一条成功发起了本地启动，90 秒内的下一条指代性请求会带上应用名称和“尚未核实窗口状态”的说明。只在内存中暂存，不写入长期记忆。
+- **“打开记事本然后输入一段话”** 等复合指令交给 DSH。语音会话使用 `standard` 预设，保留工具、联网和电脑操作能力。常规问答可直接回答，联网搜索与网页读取每轮默认合计最多 4 次。单帧 FastEye 语音点击默认关闭。
+- **打断** 时，VoiceWake 可以按文件名取消一条指令。桥接在排队、判档、提交前和生成回复时检查取消。已经提交的任务会向 DSH 请求停止。已经执行的点击、启动或文件更改无法靠取消撤回。
+
+本地指令也需要插件在运行。它们不调用对话模型，但启用朗读时 VoiceWake 仍可能通过联网语音服务播报。
+
+## 安装和重载
+
+1. 按 [安装说明](../docs/SETUP.md) 准备 VoiceWake，在 DSH 中用 `plugin_manager` 将本目录的绝对路径安装为 bundle。
+2. 启用 `include:voice-wake-bridge`。修改插件后，可通过 `plugin_manager set_plugin` 重新启用该行以触发重载。
+3. 检查 `data/voice-bridge/heartbeat.json` 中的 `version` 是否为 2，时间戳 `at` 是否持续增加。启动即写入，随后约每 5 秒更新一次。卸载或宿主退出后文件会保留，判断在线状态时需对比当前时间。
+4. 如果心跳不更新，检查 DSH 的 `list_bundles` 是否出现 `incompatible-version`，再查 `bridge.log` 中的 `voice-wake-bridge ready` 和实际 inbox 目录。插件被复制到仓库之外时，需在 [cordis.patch.yml](cordis.patch.yml) 中显式指定路径。
+
+首次启用且没有有效 `state.json` 时，插件会将 inbox 中遗留的文件移入 `skipped/`。等心跳就绪后再发送新指令。
+
+## 自定义应用
+
+可在 `<stateDir>/local-apps.json` 保存 UTF-8 JSON。该文件只放在本机，修改后下一次识别应用时读取，无需重载插件。
+
+```json
+{
+  "edge": { "aliases": ["AG"] },
+  "editor": {
+    "aliases": ["我的编辑器", "文本编辑器"],
+    "path": "D:\\Apps\\Editor.exe"
+  }
+}
 ```
-你说话 → 你好小yi (本地 KWS) → SenseVoice 本地转写 → VoiceWake 写 data\inbox\cmd-*.json
-       → 本插件（每 100ms 扫 inbox）→ 本地快路径（开 app 整句：0 模型）或送固定语音会话
-       → ctx.sessionController.prompt() 到固定会话「语音助手」(standard preset，全工具) → 直接回答 / web_search / 必要时的 cua_run_code / pwsh
-       → step/tool 事件 → data\voice-bridge\progress.json（最新一步 stage/detail）→ VoiceWake 工作态流光球
-       → 模型流式文本（agent/assistant-stream）→ 完整句先做 TTS 预取
-       → turn/end → 取最后一段 assistant 文字 → DeepSeek TTS 合成 PCM→WAV → reply.json 带 audioPath
-       → VoiceWake：胶囊再现 + 播放 WAV（无 audioPath 时回退 Edge-TTS）
-```
 
-## 它做什么
+- 同名应用追加别名。内置标识有 `wechat`、`genshin`、`notepad`、`calculator`、`explorer`、`edge`、`settings`、`taskmgr`、`terminal`。微信、游戏和浏览器路径可能与本机不同。
+- 新应用要同时提供别名数组和本机盘符开头的绝对 `.exe` 路径。别名冲突时按应用顺序取首个命中，建议使用唯一名称。
+- 覆盖层不接受自定义参数、工作目录或命令。替换路径时原有参数和工作目录也会清除。格式无效的条目跳过。请只配置自己信任的可执行文件。
+- `localFastOpen: false` 可关闭整句启动应用的快捷路径，日期与时间查询仍在本地处理。
 
-- **固定会话**：第一次来指令时 `sessionController.create({ workspaceId, agentPreset: 'standard' })`，
-  改名「语音助手」，之后所有语音指令都进同一个会话（上下文连续）；会话被删会自动重建。
-- **免手权限**：给「语音助手」会话切 `permissionPreset: danger-full-access`；
-  在 `user-questions/request`（`prepend: true`）里只对**该会话**的 CUA `cua-app-access` 授权卡
-  自动选「Allow for this session」（不选 Always allow，不影响别的会话）。
-- **语音助手系统提示**：`agent.ctx.systemPrompt.section` 注册为 `deployment:persona-prefix`（`complete:true`，同名覆盖 preset 的 persona；否则会 `multiple complete prompt sections`），只给该会话注入：语音转写可能有错字、直接执行别反问、**先判断用不用工具**（能凭大模型知识答就直接答；要查资料走 web_search / web_fetch；只有真的必须操作电脑才用 computer use）、**简短自然口语回复（会被朗读）**、速度要求、**CUA 速查**（listApps→getApp→getWindows→getScreenshot→click([x,y])→typeText→pressKey、app.show、pwsh Start-Process 开新应用；不要猜 API）。
-- **全能力（默认）**：2026-12-17 晚按用户要求，`agentPreset` 从 6 工具的 `voice-fast` 实验版改为 shipped **`standard`**：该会话实际拿到 **35 个标准工具**（cua_run_code / pwsh / read_image / web_search / web_fetch / 文件读写与搜索 / jobs / skills / 子 agent / workflow / plugin_manager 等），再加上只在语音会话注册的 **`voice_memory`**，共 **36 个**（2026-12-17 16:51 清会话实测 request/header）。保留全部智能体和大模型能力。提示词仍强制先分派「直接答 / 联网查 / 才操作电脑」；普通知识不调工具（实测「17 乘 23」719ms），查天气 1 次 web_search 4.1s。`effortRouter:false` + `reasoningEffort:'off'` 保留；旧的 minimal 速度基线见 [docs/SPEED_TEARDOWN.md](../docs/SPEED_TEARDOWN.md) 和 [docs/TESTING.md §11.11](../docs/TESTING.md)。
-- **联网查资料预算**：每轮语音最多执行 `webToolCallBudget`（默认 4）次 web_search/web_fetch；工具 pre-execute 硬闸会在用完后拒绝继续搜，要求模型立刻作答。另在系统提示里要求把不同说法合并到同一次 `queries`，摘要片段够用就别再 fetch；并优先采信期刊官网/出版社指南。实测从旧 118.7s / 21 步（CUA+pwsh）降到 17.6s / 4 步（web_search）。
-- **本地快路径**：整句「打开/启动 微信/原神/记事本/计算器/资源管理器/Edge浏览器/设置/任务管理器/终端」→ 不发模型、0 token，直接 `spawn` 对应 app，再写 `reply.json`（inbox→reply 旧实测 203ms）。配置 `localFastOpen`（默认 true）/ `localApps`；只匹配整句，带后续任务的指令仍进 DSH。**未做微信测试**；微信/原神默认 path 仅按本机配置。
-- **FastEye 语音点击快车道（默认开，`fastEyeVoice:true`）**：解析明确点击命令（点击/点一下/点开/按一下/选择 + 目标）。`FastEyeCapture.exe` 取当前最新一屏（1280×720）→ `deepseek-flash` 返回 `{action:"click",x,y,label}`（或 wait）→ 本地用 Win32 按真实屏幕比例换算坐标并点击 → 写带 TTS 的 `reply.json`（「好，点好了。」）；不经过 DSH agent/tool。**安全回退**：解析不匹配/拿不准/模型 wait/label 与目标不重叠/坐标越界/任何错误 → 原 `handleFile` 继续走 DSH。实测「点击阅读」：`tFinal→click 911ms`（模型首 token364ms、单步合计555ms），`tFinal→spoken 4.04s`；前一次「点击目标按钮」模型返回 wait 时回退 DSH，12.75s/7步。关闭：`fastEyeVoice:false`。
-- **DeepSeek TTS + 流式预取（2026-12-17 16:xx 提速）**：启用了官方 `dsh-read-aloud-bundle` 后 `ctx.get('textToSpeech')` 提供 `deepseek-tts`（24kHz PCM 流）。`agent/assistant-stream` 的 `text-delta` 到达时，完整句（。！？!?…）且该 attempt 还没有 tool-call，就立刻并行合成这句；`writeReply` 时把预取 PCM 按顺序拼接、补 WAV 头写进 `data\voice-bridge\tts\<turn>-<ms>.wav`，`reply.json` 带 `audioPath` 与 `tts` 数据（`waitMs/totalMs/prefetched`）。VoiceWake 的 `ReplySpeaker.PlayAudioFileAsync` 直接播 WAV，失败/无 audioPath 时仍走旧的逐句 Edge-TTS。实测同一句 DeepSeek TTS 1.0–1.2s 全出（Edge 首包 2.7s）；两句话并行预取总等待 **2.30s→1.20s**。
-- **计时**：VoiceWake 的 `CommandRecord` 加 `tFinal` / `speechEndAt` / `utteranceDoneAt`；bridge 用 `turn/start`/`agent/assistant-stream`/`turn/end` 记录 `turnStart→firstText→end` 和 `final→turnStart`（日志 `latency turn …`），`reply.json` 加 `modelMs` / `endToEndMs` / `tts`；VoiceWake 日志写 `tts: playing pre-synthesized audio …` → `assistant reply spoken`。`end-of-utterance` 日志现在带 `endpoint=350|800ms`。
-- **可选慢档（判档/思考）**：仍保留 `classifyEffort`，要开启时设 `effortRouter:true` + `reasoningEffort:'low'`（`low/high/max`，步数 ≥8 或错误 ≥2 自动升档）。默认关掉，因为每条指令省一次 0.3–0.6s 的判档 LLM 往返，且 Opensky 的 DeepSeek 路线本来也关 thinking。
-- **长期记忆「小本本」→ 按需 `voice_memory` 工具**：`data\voice-bridge\memory\MEMORY.md`。只有用户明确说「记…」时才允许写（`tools/pre-execute` 硬闸）。**不再每轮把 MEMORY.md 条目自动注入 user message**；改为在语音 agent 的 `agent.ctx.get('tools')` 上注册专属 `voice_memory` 工具（不是全局，名字 36 个之一）：`query` 传 1~3 个关键词 → 本地按 2-gram 匹配 `MEMORY.md` 的小本本条目，只返回最高分命中（最多 6 条）；`query:"*"` 只在用户明确问「你记得我什么」时列全部（最多 30 条）。系统提示明确说闲聊 / 通用知识 / 操作电脑 / 查资料不要调；搜不到照实说。实测「你记得我女朋友的生日吗？」→ 模型调用 `voice_memory {"query":"女朋友 生日"}` → 返回**仅** `[人物] 女朋友的生日：12 月 3 日` → 两句话答对（2 steps，1.3s）；「17 乘 23 等于多少？」→ **1 step、无记忆注入、无 voice_memory 调用**。新会话 user message 已无旧 `[长期记忆 · 按需召回]` 前缀。
-- **回复回传**：`assistant/message` 记本轮最后一段文字，`turn/end` 且 `reason.kind==='completed'` 时
-  写 `data\voice-bridge\reply.json`（`id`, `text`, `turn`, `effort`, `durationMs`, `at`）。
-- **工作进度**：`turn/start` / `step/start` / `assistant/message`（tool-call）/ `tool/result` / `turn/end` 更新
-  `data\voice-bridge\progress.json`，字段有 `file` / `turn` / `step` / `state`(`working`/`done`/`error`) /
-  `stage` / `detail` / `startedAt`。`detail` 只取工具名 + 参数里的 `description` / `command` 摘要（不含模型思考）。
-  VoiceWake 轮询它驱动工作态流光球；鼠标悬停时显示「第 N 步 · stage」+ detail；`turn/end` 后写 reply 并恢复胶囊。
-- **投递可靠性**：`requestId = "voice-wake:<文件名>"`（session-controller 内去重）；成功移
-  `delivered\`、失败移 `failed\`、首次启用把 inbox 遗留旧指令移到 `skipped\`（不重放）。
-- **可选控制**：`data\voice-bridge\control.json`，`{"action":"cancel"}` 取消当前 turn，
-  `{"action":"new-session"}` 下次指令换新会话。`{"action":"fast-eye"}` 是 **只读 shadow 原型**：10Hz 抓当前屏、只取最新帧、`deepseek-flash` 返回一个建议 JSON（不执行输入，最多4步，约3s）；状态/报告见 `fast-eye-report.json`。详见 [docs/FAST_EYE_PROTOTYPE.md](../docs/FAST_EYE_PROTOTYPE.md)。
+## 文件协议 v2
 
-## 配置（`cordis.patch.yml` 的 `config`）
+默认 `inboxDir` 为仓库下的 `data/inbox`，`stateDir` 为 `data/voice-bridge`。下表其余文件均相对于 `stateDir`。时间戳 `tFinal`、`speechEndAt`、`utteranceDoneAt`、心跳 `at` 使用 Unix 毫秒。回执和回复的 `at` 使用 ISO 8601。
 
-默认值来自 `index.js` 的 `DEFAULTS`；也可以用 `cordis.patch.yml` 覆盖：
-
-| 字段 | 默认 | 说明 |
-|---|---|---|
-| `inboxDir` | `<repo>\data\inbox` | VoiceWake 输出目录（`cmd-*.json`） |
-| `stateDir` | `<repo>\data\voice-bridge` | 状态、日志、归档、回复、记忆 |
-| `workspacePath` | `<repo>` | 语音会话所属 workspace |
-| `sessionTitle` / `workspaceTitle` | `语音助手` | 会话名 |
-| `agentPreset` | `standard` | 用 shipped `standard`（35 工具全开）；早期 `minimal`/`voice-fast` 实验仅作历史基线 |
-| `permissionPreset` | `danger-full-access` | 免审批 + 全访问（见「安全」） |
-| `pollMs` | `100` | 扫 inbox 间隔（同时 VoiceWake 的 reply/progress 轮询 400→100ms） |
-| `deepseekTts` | `true` | 用 DSH `textToSpeech` 的 DeepSeek PCM 流先合成回复 WAV（需启用 read-aloud-bundle）；失败回退 VoiceWake 的 Edge-TTS |
-| `autoApproveCuaAccess` | `true` | 自动同意语音会话的 CUA 应用授权卡 |
-| `effortRouter` | `false` | 是否需要每条先跑一次轻量 LLM 判档；默认关（speed）。开时配合 `reasoningEffort: 'low'` |
-| `reasoningEffort` | `off` | 语音会话固定思考档；默认 off（最快）；退路 `low/high/max` |
-| `classifierTimeoutMs` / `classifierMaxTokens` | `6000` / `96` | 仅 `effortRouter:true` 时的一次判档限制 |
-| `escalateAfterErrors` / `escalateAfterSteps` | `2` / `8` | 仅判档开启时的升档阈值（off 不会升档） |
-| `webToolCallBudget` | `4` | 每轮语音最多 web_search/web_fetch 调用次数；超出由 tools/pre-execute 拒绝并要求立即回答 |
-| `localFastOpen` | `true` | 启用零模型「打开/启动 app」本地快路径 |
-| `localApps` | 微信/原神/记事本/计算器/资源管理器/Edge/设置/任务管理器/终端 | 别名、exe/lnk 目标、args、workdir、TTS 回复；可按机器改 |
-| `maxAttempts` | `3` | 单条指令投递失败重试次数 |
-| `clientTimeZone` | `Asia/Shanghai` | 传给 prompt 的时区 |
-| `memoryDir` | `''`（= `<stateDir>\memory`） | 记忆文件目录 |
-
-**路径**：默认 `REPO_ROOT` 由插件文件位置推出（`<repo>/dsh-voice-bridge/index.js` 的上一级）。
-如果你把插件拷贝到别处安装，或日志里 `inbox=` 不是你的仓库路径，请在 `cordis.patch.yml` 的
-`config` 里显式写 `inboxDir` / `stateDir` / `workspacePath`（示例见该文件注释）。
-
-## 状态文件（`data\voice-bridge\`）
-
-| 文件 | 内容 |
+| 文件 | 用途 |
 |---|---|
-| `state.json` | `sessionId` / `workspaceId` / `processed[]` / `skipped[]` |
-| `session.json` | 当前语音会话 |
-| `last-delivery.json` | 最近投递回执（`status`, `text`, `recalled`, `effort`...） |
-| `reply.json` | 最近一条 assistant 回复（VoiceWake 读这个 + TTS）；有 `audioPath` 时直接播 DeepSeek TTS WAV |
-| `progress.json` | 最近一轮工作中的最新一步（`step` / `stage` / `detail` / `state`；VoiceWake 轮询显示流光球） |
-| `bridge.log` | 插件日志 |
-| `delivered\ failed\ skipped\` | inbox 归档 |
-| `memory\MEMORY.md` | 长期记忆（首次自动创建空模板） |
-| `tts-cache\` | VoiceWake 的 TTS 缓存（由 VoiceWake 管理） |
-| `tts\` | bridge 预合成的 DeepSeek TTS WAV（`turn-…wav`，VoiceWake 播放） |
+| `<inboxDir>/cmd-*.json` | 每条指令用唯一文件名。必填 `text`，建议带 `tFinal` 和当前心跳的 `instanceId`，可带 `ts`、`speechEndAt`、`utteranceDoneAt`、`ttsEnabled`。建议先写临时文件再原子改名。 |
+| `heartbeat.json` | `{"at":<Unix 毫秒>,"version":2,"instanceId":"…"}`。每次加载生成新 ID。客户端把 ID 写入指令，语音桥重载后拒绝执行旧实例遗留的指令。 |
+| `last-delivery.json` | 最新回执。含 `file`、`requestId`、`status`、`error`、`attempts`。收到有效指令即写 `accepted`，后续更新为 `delivered`、`error` 或 `cancelled`。 |
+| `progress.json` | 最新进度。按 `file` 匹配，`state` 取 `working`、`done`、`error` 或 `cancelled`。工具进度使用简短动作说明，省略原始命令和参数。 |
+| `reply.json` | 最新回复。含 `file`、`requestId`、`id`、`text`、`speechText`、`endConversation` 等，合成成功时有 `audioPath`。先按 `file` 匹配当前指令，再按 `id` 去重。若最后一个含工具结果的步骤中有明确报错，会标记 `resultUnconfirmed: true`，保留原回复并只朗读待核实提示。 |
+| `cancel/<原指令文件名>` | 每条指令各写一个空文件，可连续取消多条。桥接处理后清除标志。 |
+| `control.json` | 兼容 `{"action":"cancel","file":"cmd-001.json"}`。省略 `file` 取消当前任务。`{"action":"new-session"}` 归档旧会话，下一次需要模型时再创建。 |
+| `state.json`、`session.json` | 持久会话标识、最近回执、已处理与已跳过文件记录。 |
+| `delivered/`、`failed/`、`skipped/` | 已提交、失败、取消或过期指令归档。已提交后再取消，原投递归档可能仍在 `delivered/`。 |
+| `memory/MEMORY.md` | 长期记忆。语音会话使用 `voice_memory` 按需检索，默认不逐轮注入全部内容。 |
+| `tts/`、`tts-cache/` | 桥接预合成 WAV 和 VoiceWake 备用语音缓存。 |
+| `bridge.log` | 插件诊断及分段耗时。 |
 
-## 安装 / 重载
+这些回执、进度和回复是最新值快照，允许跳过中间状态。例如快速启动可能直接读到 `delivered`。这表示指令已提交，操作结果以最终回复或错误进度为准。请求 ID 固定为 `voice-wake:<文件名>`。桥接本地串行排队，在前一条任务提交期间仍接收新文件和取消请求。
 
-1. 在 DSH 里对助手说：用 `plugin_manager` 把本目录（绝对路径）安装为 bundle；
-2. 启用 **语音唤醒桥**（行 id `include:voice-wake-bridge`）；
-3. 看 `data\voice-bridge\bridge.log` 出现 `voice-wake-bridge ready (inbox=...)`。
+## 配置和恢复
 
-改完 `index.js` 后：`plugin_manager set_plugin { target: "include:voice-wake-bridge", enabled: true }`
-会触发 HMR 重载（等价的可以在 DSH 里让助手重载）。
+[cordis.patch.yml](cordis.patch.yml) 中的配置覆盖 [index.js](index.js) 默认值。
 
-## 安全 / 限制
+| 参数 | 默认值 | 作用 |
+|---|---|---|
+| `workspacePath` | 仓库根目录 | 固定语音会话所属工作区 |
+| `sessionTitle` / `agentPreset` | `语音助手` / `standard` | 会话名称和工具预设 |
+| `permissionPreset` / `autoApproveCuaAccess` | `danger-full-access` / `true` | 语音会话权限与 CUA 应用授权，风险说明见下文 |
+| `pollMs` | 100 | 扫描周期，最短 50 毫秒 |
+| `commandTtlMs` | 30000 | 尚未提交的指令有效期，按转写完成时间和文件修改时间中较早者计算。已提交的长任务不受此限制。 |
+| `turnStartTimeoutMs` | 30000 | 提交后等待 DSH 发出 `turn/start` 的最长毫秒数。超时会请求停止，不自动重新提交。已开始执行的任务不限时。 |
+| `maxAttempts` | 3 | 同一指令最多尝试投递的次数，含首次。失败后逐步延长间隔，超过限制移至 `failed/`。 |
+| `effortRouter` / `reasoningEffort` | `true` / `low` | 有可用会话模型时先判定 low、high、max，失败时使用默认档位 |
+| `classifierTimeoutMs` / `classifierMaxTokens` | 6000 / 96 | 判档模型调用限制 |
+| `escalateAfterErrors` / `escalateAfterSteps` | 2 / 8 | 执行中累计工具错误或步骤达到阈值后尝试升档 |
+| `webToolCallBudget` | 4 | 每轮 `web_search` 与 `web_fetch` 共享额度 |
+| `localFastOpen` / `fastEyeVoice` | `true` / `false` | 整句启动应用开启，实验性单帧点击关闭 |
+| `deepseekTts` | `true` | 使用 DSH `textToSpeech` 合成音频，需启用 read-aloud-bundle |
+| `conversationEndCheck` | `true` | 并行判断用户是否明确结束对话 |
+| `clientTimeZone` | `Asia/Shanghai` | DSH 请求时区 |
+| `memoryDir` | `<stateDir>/memory` | 长期记忆目录 |
 
-- 「语音助手」会话是 **danger-full-access + 免审批**，并自动同意 CUA 的应用访问卡。它能做的
-  ≈ 你本人能做的。想收回：`permissionPreset: workspace-write`、`autoApproveCuaAccess: false`。
-- 需要用户自己在 DSH 里配置一个能看图、支持 reasoning effort 的模型（实测 `deepseek-v4.1-flash-1214`）。
-- 依赖于 DSH 0.3.0-rc.2 的 Host API（`sessionController`, `agents`, `workspaceRegistry`,
-  `ctx.llm.stream`, `agent.model.select`, `user-questions/request`, `tools/pre-execute`）。
-  `package.json` 里声明了 `engines.dsh: "^0.3.0-rc.2"`；DSH 升级后若 API 有变需适配。
-- 语音识别文本与截图会发给模型提供方；不配置 TTS 时不会有回复朗读（文字仍显示）。
-- 新 DeepSeek TTS 走账号的 `textToSpeech`，官方说明按提交字符计费（中文一字按两字符）；如不想用：关 `deepseekTts:false`，即回退原来的 Edge-TTS。`dsh-read-aloud-bundle` 还顺带在对话列表启用了 Read aloud 按钮。
-- 日志、记忆、转写均为明文，位于 `data\`（已 .gitignore），不要提交。
-- 更完整的设计记录见 [../docs/DESIGN-NOTES.md](../docs/DESIGN-NOTES.md)。
+若 DSH 会话已被删除，桥接会重新创建并在剩余次数内用原请求 ID 重试。应用启动失败不会自动换路径或转给 DSH。不要将历史归档直接复制回 inbox 重放。
+
+## 回复与隐私
+
+- 主模型可以返回隐藏标记 `[[END_CONVERSATION]]`。另有独立语言模型结合最近三轮上下文判断是否结束，默认继续监听。旧 `[[FOLLOW_UP]]` 标记仍会清理。具体流程见 [自动续听](../docs/CONVERSATION_END.md)。
+- 正文和朗读文本分开，链接、代码等会从朗读文本中去除。完整句可在模型生成期间预取语音。关闭 `deepseekTts` 只停用桥接预合成，客户端仍可尝试 Edge-TTS。单条 `ttsEnabled: false` 会同时阻止预取和常规合成，客户端也应关闭播放。
+- 默认权限很高。该语音会话自动允许 CUA 的应用访问请求，其他会话不受影响。需要收紧时，可改为 `permissionPreset: workspace-write` 和 `autoApproveCuaAccess: false`。这会使部分操作需要手动批准。
+- 语音转写、上下文、工具结果和截图可能发送给模型服务。朗读服务可能单独计费。归档、日志、记忆和音频可能含私人信息，不应提交到版本库或公开分享。
+
+## 离线验证
+
+在仓库根目录运行以下命令。集成测试使用内存文件系统和模拟的宿主、进程启动、模型、语音合成服务，不会操作真实桌面。
+
+```powershell
+node --check dsh-voice-bridge/index.js
+node dsh-voice-bridge/tests/followup.test.mjs
+node dsh-voice-bridge/tests/bridge.test.mjs
+```
+
+真实环境仍需核验 DSH 事件、麦克风唤醒、语音打断和播放。历史性能记录可查 [测试记录](../docs/TESTING.md) 与 [延迟分析](../docs/SPEED_TEARDOWN.md)。

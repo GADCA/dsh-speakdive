@@ -1,7 +1,7 @@
 // VoiceWake → DSH 语音桥。
 //
-// [speed-trial] 监听 VoiceWake 写入的 data\inbox\cmd-*.json（{ ts, text }），每出现一条新指令就把它
-// 作为 user message 投进一个固定的「语音助手」会话（同一个 sessionId，上下文连续）。
+// 接收 VoiceWake 写入的 data\inbox\cmd-*.json，按文件名关联回执、进度、取消与回复。
+// 整句启动应用和日期时间在本地处理，其余指令投进固定的「语音助手」会话。
 // 该会话首次创建时：改名为「语音助手」、切换到免审批的权限预设、注入语音助手系统提示。
 //
 // 数据流：VoiceWake.exe → data\inbox\cmd-*.json → 本插件 → ctx.sessionController.prompt()
@@ -36,12 +36,14 @@ const DEFAULTS = {
   pollMs: 100,
   clientTimeZone: 'Asia/Shanghai',
   maxAttempts: 3,
+  commandTtlMs: 30000,          // 尚未提交的旧指令不能在恢复连接后突然执行
+  turnStartTimeoutMs: 30000,    // 提交后只限制等待 turn/start 的时间，不限制执行时长
   webToolCallBudget: 4,          // per voice turn: one web_search + up to three follow-up web calls
   autoApproveCuaAccess: true,
   deepseekTts: true,             // use DSH textToSpeech (DeepSeek cloud, PCM stream) before writing reply.json
   memoryDir: '',                // 默认 <stateDir>\memory（MEMORY.md）
   // —— 自适应思考档位（effort router）——
-  // 每条语音指令先由一次轻量 LLM 判档（off/low/high/max），用 agent.model.select 写 session 级
+  // 每条语音指令先由一次轻量 LLM 判档（low/high/max），用 agent.model.select 写 session 级
   // model/selection 事件（不动全局默认）；执行中工具报错多/步数多时逐级升档。
   effortRouter: true,            // let the lightweight router pick a thinking tier per command
   reasoningEffort: 'low',        // do not disable thinking in the voice session (changed 2026-12-23)
@@ -57,27 +59,26 @@ const DEFAULTS = {
     wechat: {
       aliases: ['微信', '微信电脑版', 'wechat'],
       path: 'D:\\WeChat\\Weixin\\Weixin.exe',
-      args: [], workdir: 'D:\\WeChat\\Weixin', reply: '微信打开了。',
+      args: [], workdir: 'D:\\WeChat\\Weixin',
     },
     genshin: {
       aliases: ['原神', '元神', 'genshin', 'genshinimpact'],
       path: 'E:\\software\\Yuanshen\\Install\\Genshin Impact bilibili\\launcher.exe',
       args: ['--game=hk4e_cn'],
       workdir: 'E:\\software\\Yuanshen\\Install\\Genshin Impact bilibili',
-      reply: '原神启动了。',
     },
-    notepad: { aliases: ['记事本', 'notepad'], path: 'notepad.exe', args: [], reply: '记事本打开了。' },
-    calculator: { aliases: ['计算器', 'calculator'], path: 'calc.exe', args: [], reply: '计算器打开了。' },
-    explorer: { aliases: ['资源管理器', '文件资源管理器', '此电脑', 'explorer'], path: 'explorer.exe', args: [], reply: '资源管理器打开了。' },
+    notepad: { aliases: ['记事本', 'notepad'], path: 'notepad.exe', args: [] },
+    calculator: { aliases: ['计算器', 'calculator'], path: 'calc.exe', args: [] },
+    explorer: { aliases: ['资源管理器', '文件资源管理器', '此电脑', 'explorer'], path: 'explorer.exe', args: [] },
     edge: {
       aliases: ['edge', 'edge浏览器', '微软edge', '微软浏览器', '浏览器', 'a浏览器', 'ag浏览器', 'age浏览器', '艾吉浏览器', 'a级浏览器'],
-      path: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', args: [], reply: '浏览器打开了。',
+      path: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', args: [],
     },
     settings: {
-      aliases: ['设置', '系统设置', 'windows设置'], path: 'explorer.exe', args: ['ms-settings:'], reply: '设置打开了。',
+      aliases: ['设置', '系统设置', 'windows设置'], path: 'explorer.exe', args: ['ms-settings:'],
     },
-    taskmgr: { aliases: ['任务管理器', '任务管理', 'task manager'], path: 'taskmgr.exe', args: [], reply: '任务管理器打开了。' },
-    terminal: { aliases: ['终端', 'windows终端', '命令提示符', 'cmd', 'powershell'], path: 'wt.exe', args: [], reply: '终端打开了。' },
+    taskmgr: { aliases: ['任务管理器', '任务管理', 'task manager'], path: 'taskmgr.exe', args: [] },
+    terminal: { aliases: ['终端', 'windows终端', '命令提示符', 'cmd', 'powershell'], path: 'wt.exe', args: [] },
   },
   // —— 自动续听 ——
   // 默认 VoiceWake 会在每轮回复播完后自动开续听窗（无需唤醒词）。
@@ -202,6 +203,8 @@ const VOICE_SYSTEM_PROMPT = [
   '- 你的推理、写作、解释和总结能力照常发挥，别只盯着电脑操作。',
   '- 需要操作这台电脑时，优先用 computer use 工具（如 cua_run_code）看屏幕、点击、输入、打开应用；',
   '  查本机文件、运行命令可用 PowerShell / 文件工具。',
+  '- 报告操作结果前，核对目标窗口、页面回执或实际文件。启动进程、点击按钮或送出请求只能证明尝试过。',
+  '  没有看到结果时说清哪一步还没确认。发送、提交等有副作用的动作先检查是否已生效，避免重复执行。',
   '- 做完后，用一句自然、口语化的中文告诉用户结果（一般 10~30 字，最多两句）：像真人朋友那样完整顺口，',
   '  不要电报体、不要公文腔（少用「已」「完毕」这类），不要 Markdown / 列表 / emoji；',
   '  不要为了短而写得四不像。例如「打开好啦，正停在搜索页。」而不是「已打开」。',
@@ -326,6 +329,7 @@ function normalizePath(p) {
 
 export async function apply(ctx, rawConfig) {
   const config = { ...DEFAULTS, ...(rawConfig || {}) }
+  const instanceId = randomUUID()
   const inboxDir = config.inboxDir
   const stateDir = config.stateDir
   const stateFile = path.join(stateDir, 'state.json')
@@ -334,6 +338,7 @@ export async function apply(ctx, rawConfig) {
   const deliveredDir = path.join(stateDir, 'delivered')
   const failedDir = path.join(stateDir, 'failed')
   const skippedDir = path.join(stateDir, 'skipped')
+  const cancelDir = path.join(stateDir, 'cancel')
   const memoryDir = config.memoryDir || path.join(stateDir, 'memory')
   const memoryFile = path.join(memoryDir, 'MEMORY.md')
 
@@ -342,6 +347,7 @@ export async function apply(ctx, rawConfig) {
   fs.mkdirSync(deliveredDir, { recursive: true })
   fs.mkdirSync(failedDir, { recursive: true })
   fs.mkdirSync(skippedDir, { recursive: true })
+  fs.mkdirSync(cancelDir, { recursive: true })
   fs.mkdirSync(memoryDir, { recursive: true })
   if (!fs.existsSync(memoryFile)) {
     try { fs.writeFileSync(memoryFile, MEMORY_TEMPLATE, 'utf8') } catch { /* logged later */ }
@@ -357,10 +363,10 @@ export async function apply(ctx, rawConfig) {
   }
 
   // 给 VoiceWake 的「AI 正在工作」进度：最新一步在做什么（不包含模型思考内容，
-  // 只从工具调用的 name / arguments.description / command 里提炼一句人话）。
+  // 只使用筛选过的简短描述或工具对应的动作名称）。
   const writeProgress = (obj) => {
     try {
-      const rec = { version: 1, updatedAt: Date.now(), ...obj }
+      const rec = { version: 2, instanceId, updatedAt: Date.now(), ...obj }
       const target = progressFile
       fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
       fs.renameSync(target + '.tmp', target)
@@ -579,17 +585,24 @@ export async function apply(ctx, rawConfig) {
   // ---------------------------------------------------------------- 自适应思考档位（effort router）
   //
   // 每条指令投递前：用一次轻量 ctx.llm.stream（同一个 provider/model，reasoning off，≤64 tokens）
-  // 判断这一单属于 off/low/high/max 哪档 → agent.model.select(...) 写一条 session 级
+  // 判断这一单属于 low/high/max 哪档 → agent.model.select(...) 写一条 session 级
   // model/selection 事件 → 再 prompt。执行中若工具连续报错、或半天走不完，就自动升一档
-  // （off→low→high→max）；agent loop 每一步 preStep 都重新读 agent.model.current()，所以下一 step 即生效。
+  // （low→high→max）；agent loop 每一步 preStep 都重新读 agent.model.current()，所以下一 step 即生效。
 
   let activeTurn = null
+  let cancelledTurn = null
   // Only used as context for the semantic end-of-conversation decision; not keyword matching.
   let dialogueTail = []
-  let lastCommandText = ''
-  let lastCommandFile = ''
-  let lastCommandTimestamps = null
-  let replySeq = 0
+  // Keep the queue here, not in the host. Only one voice prompt can own an
+  // unlabelled turn/start at a time, including on hosts without event.rpcId.
+  const jobs = new Map()
+  let current = null
+  let recentApp = null
+  let stopped = false
+  let resetting = false
+  let cancellingHost = false
+  let heartbeatAt = 0
+  const live = (job) => !stopped && !!job && jobs.get(job.file) === job && !job.signal.aborted
   const escalation = {
     errors: Math.max(1, Number(config.escalateAfterErrors) || 2),
     steps: Math.max(1, Number(config.escalateAfterSteps) || 8),
@@ -607,7 +620,7 @@ export async function apply(ctx, rawConfig) {
     } catch (e) { log('selectEffort failed: ' + e.message); return false }
   }
 
-  async function classifyEffort(text, sel) {
+  async function classifyEffort(text, sel, signal) {
     const llm = ctx.get('llm')
     if (!llm || typeof llm.stream !== 'function') return null
     const ac = new AbortController()
@@ -624,7 +637,7 @@ export async function apply(ctx, rawConfig) {
         maxTokens: Math.max(16, Number(config.classifierMaxTokens) || 64),
         system: CLASSIFIER_SYSTEM_PROMPT,
         messages: [{ role: 'user', content: [{ type: 'text', text: userContent }] }],
-        signal: ac.signal,
+        signal: AbortSignal.any([ac.signal, signal]),
       })) {
         if (!ch) continue
         if (ch.type === 'text-delta') out += ch.text
@@ -658,7 +671,7 @@ export async function apply(ctx, rawConfig) {
   // 语义续听判断：在用户指令投递后立即并行问一次 LLM；它只返回 {"end":true|false}。
   // 不拿用户原话做关键词匹配；只把最近 3 轮对话 + 刚说的这一句交给模型综合判断。
   // 判断失败或不确定一律按 false（继续听），避免误停。
-  async function classifyConversationEnd(userText, history) {
+  async function classifyConversationEnd(userText, history, signal) {
     const said = String(userText ?? '').trim()
     if (!said) return { end: false, ok: false }
     const llm = ctx.get('llm')
@@ -685,7 +698,7 @@ export async function apply(ctx, rawConfig) {
         maxTokens: 32,
         system: END_DECIDER_SYSTEM_PROMPT,
         messages: [{ role: 'user', content: [{ type: 'text', text: content }] }],
-        signal: ac.signal,
+        signal: AbortSignal.any([ac.signal, signal]),
       })) {
         if (!ch) continue
         if (ch.type === 'text-delta') out += ch.text
@@ -734,7 +747,7 @@ export async function apply(ctx, rawConfig) {
     queueMicrotask(() => {
       try {
         turnRef.escalatePending = false
-        if (activeTurn !== turnRef) return
+        if (activeTurn !== turnRef || !live(turnRef.job)) return
         const agent = ctx.agents.get(state.sessionId)
         const cur = agent?.model?.current?.()
         if (!cur) { log('escalateEffort: no current selection'); return }
@@ -749,38 +762,23 @@ export async function apply(ctx, rawConfig) {
     })
   }
 
-  const clipProgressText = (s, n = 64) => {
-    const t = String(s ?? '').replace(/\s+/g, ' ').trim()
-    return t.length > n ? t.slice(0, n - 1) + '…' : t
-  }
-
-  // 从工具调用的参数里提炼一句给人看的话；不采集/不展示模型的思考内容。
+  // The overlay is visible to bystanders. Never copy arbitrary tool arguments,
+  // paths, raw commands, URLs or private query strings into it.
   function summarizeToolArguments(name, rawArgs) {
-    let a = rawArgs
-    if (typeof a === 'string') {
-      try { a = JSON.parse(a) } catch { a = null }
+    let args = rawArgs
+    if (typeof args === 'string') {
+      try { args = JSON.parse(args) } catch { args = null }
     }
-    if (!a || typeof a !== 'object') a = {}
-    const desc = typeof a.description === 'string' ? clipProgressText(a.description, 64) : ''
-    if (name === 'cua_run_code') {
-      if (desc) return desc
-      const line = String(a.code ?? '').split(/\r?\n/).map((x) => x.trim()).find(Boolean) || '操作电脑'
-      return clipProgressText(line, 64)
+    const desc = args?.description
+    if (typeof desc === 'string' && /^[\p{Script=Han}a-zA-Z0-9 ，。、：？！“”《》（）·-]{2,64}$/u.test(desc)
+        && /\p{Script=Han}/u.test(desc) && !/[a-z]-[a-z]/i.test(desc)) return desc
+    const actions = {
+      cua_run_code: '在当前窗口操作', pwsh: '执行本地操作', bash: '执行本地操作',
+      web_search: '搜索相关资料', web_fetch: '阅读网页内容', read_image: '查看图片内容',
+      read: '读取文件', write: '保存文件', edit: '修改文件', apply_patch: '修改文件',
+      voice_memory: '查找你让我记住的内容', load_workspace_dependencies: '检查工作区依赖',
     }
-    if (name === 'pwsh') {
-      if (desc) return desc
-      return clipProgressText(a.command ?? '', 64) || '执行命令'
-    }
-    if (name === 'read_image') {
-      return clipProgressText(a.file_path ?? a.path ?? a.image_path ?? a.filePath ?? a.source ?? '查看图片', 64)
-    }
-    if (name === 'load_workspace_dependencies') return '检查工作区依赖'
-    if (name === 'web_search') {
-      const qs = Array.isArray(a.queries) ? a.queries.join(' · ') : (a.query ?? '')
-      return clipProgressText(desc || qs || '搜索网页', 64)
-    }
-    if (name === 'web_fetch') return clipProgressText(desc || a.url || '读取网页', 64)
-    return clipProgressText(JSON.stringify(a), 64) || name
+    return Object.hasOwn(actions, name) ? actions[name] : '正在处理你的请求'
   }
 
   function stageForTool(name) {
@@ -794,11 +792,11 @@ export async function apply(ctx, rawConfig) {
   }
 
   const writeWorkProgress = (fields) => {
-    if (!activeTurn) return
+    if (!live(activeTurn?.job)) return
     const pstate = fields.state || 'working'
     log(`progress: ${pstate} step=${activeTurn.steps} ${fields.stage || ''}${fields.detail ? ' :: ' + fields.detail : ''}`)
     writeProgress({
-      file: activeTurn.file || lastCommandFile || '',
+      file: activeTurn.job.file,
       sessionId: state.sessionId,
       turn: activeTurn.turn,
       step: activeTurn.steps,
@@ -810,32 +808,46 @@ export async function apply(ctx, rawConfig) {
 
   function onVoiceSessionEvent(event) {
     const type = event?.type
+    const job = current
+    if (!live(job) || job.phase !== 'submitted') return
+    const data = event.data || {}
+    const rpcId = data.rpcId || data.source?.rpcId || data.requestId || data.source?.requestId
+    if (rpcId && rpcId !== job.requestId && (type === 'user/message' || String(rpcId).startsWith('voice-wake:'))) {
+      // DSH versions that only tag user/message can emit an unlabelled
+      // turn/start first. Do not attach its later assistant messages to us.
+      if (type === 'user/message' && activeTurn && (data.turn == null || data.turn === activeTurn.turn)) activeTurn = null
+      return
+    }
+    if (type !== 'turn/start' && (!activeTurn || activeTurn.job !== job
+        || (data.turn != null && data.turn !== activeTurn.turn))) return
     if (type === 'turn/start') {
+      if (activeTurn) return
       const agent = ctx.agents.get(state.sessionId)
       let cur = null
       try { cur = agent?.model?.current?.()?.reasoningEffort ?? null } catch { /* ignore */ }
       // Start the LLM-based end-of-conversation judgment now, in parallel with the
       // main agent turn, so it does not add an extra round-trip after the reply.
       let endCheck = Promise.resolve({ end: false, ok: false })
-      if (config.conversationEndCheck !== false && String(lastCommandText || '').trim()) {
+      if (config.conversationEndCheck !== false) {
         try {
           const prior = dialogueTail.filter((d) => d.sessionId === state.sessionId).slice(-3)
-          endCheck = classifyConversationEnd(lastCommandText, prior)
+          endCheck = classifyConversationEnd(job.text, prior, job.signal)
         } catch (e) { log('end-decision not started: ' + e.message) }
       }
       activeTurn = {
         turn: event.data?.turn ?? 0,
         effort: cur || config.reasoningEffort || 'off',
-        text: lastCommandText,
-        file: lastCommandFile,
+        job,
+        text: job.text,
         lastText: '',
         lastTool: '',
         lastAction: '',
+        failedToolStep: null,
         steps: 0, errors: 0, stepsSince: 0, errorsSince: 0, escalations: 0, escalatePending: false, t0: Date.now(),
         webCalls: 0,
         tEnd: 0,
-        finalAt: lastCommandTimestamps?.tFinal || 0,
-        speechEndAt: lastCommandTimestamps?.speechEndAt || 0,
+        finalAt: job.finalAt,
+        speechEndAt: job.rec.speechEndAt || 0,
         firstTextAt: 0,
         streamAttemptId: '',
         streamText: '',
@@ -846,10 +858,12 @@ export async function apply(ctx, rawConfig) {
       log(`turn ${activeTurn.turn} start (effort=${activeTurn.effort})`)
       writeWorkProgress({ state: 'working', stage: '正在思考…', detail: '已收到指令，正在理解…' })
     } else if (type === 'user/message') {
-      if (activeTurn && event.data?.source?.kind === 'user') {
+      if (activeTurn && !rpcId && event.data?.source?.kind === 'user') {
         try {
           const tx = (event.data.content || []).filter((x) => x?.type === 'text').map((x) => x.text).join('\n')
-          if (tx) activeTurn.text = tx
+          // A typed message in the same session is not a voice reply. A later
+          // turn/start can still consume the real prompt queued behind it.
+          if (tx && tx.trim() !== job.prompt && tx.trim() !== job.text) activeTurn = null
         } catch { /* ignore */ }
       }
     } else if (type === 'assistant/message') {
@@ -860,13 +874,16 @@ export async function apply(ctx, rawConfig) {
           if (texts.length) activeTurn.lastText = texts.join('\n')
           const calls = blocks.filter((c) => c?.type === 'tool-call' && c.name)
           if (calls.length) {
+            // Narration before/during a tool call is not a final answer. Only a
+            // subsequent assistant message can report the result of that call.
+            activeTurn.lastText = ''
             activeTurn.streamHasTool = true
             const call = calls[calls.length - 1]
             const name = String(call.name)
             const action = summarizeToolArguments(name, call.arguments)
             activeTurn.lastTool = name
             activeTurn.lastAction = action
-            writeWorkProgress({ stage: stageForTool(name), detail: `${name} · ${action}`, tool: name, action })
+            writeWorkProgress({ stage: stageForTool(name), detail: action, tool: name, action })
           } else if (texts.length) {
             writeWorkProgress({ stage: '正在整理回复…', detail: '快说完了…' })
           }
@@ -887,6 +904,10 @@ export async function apply(ctx, rawConfig) {
     } else if (type === 'tool/result') {
       if (!activeTurn) return
       const isHard = event.data?.message?.isError === true || !!event.data?.error
+      // A parallel sibling completing successfully cannot repair a failed step.
+      // A successful result from a later step can, e.g. after a corrected retry.
+      if (isHard) activeTurn.failedToolStep = activeTurn.steps
+      else if (activeTurn.failedToolStep !== activeTurn.steps) activeTurn.failedToolStep = null
       let isSoft = false
       if (!isHard) {
         try { isSoft = SOFT_ERROR_RE.test(JSON.stringify(event.data?.message?.content ?? '')) } catch { /* ignore */ }
@@ -898,7 +919,7 @@ export async function apply(ctx, rawConfig) {
       }
       writeWorkProgress({
         stage: '正在查看结果…',
-        detail: activeTurn.lastTool ? `${activeTurn.lastTool} · ${activeTurn.lastAction}` : '正在查看结果…',
+        detail: activeTurn.lastAction || '正在查看结果…',
       })
     } else if (type === 'turn/end') {
       const turnRef = activeTurn
@@ -912,16 +933,26 @@ export async function apply(ctx, rawConfig) {
           log(`latency turn ${turnRef.turn}: final->turnStart=${turnRef.t0 - turnRef.finalAt}ms ` +
               `turnStart->firstText=${firstTextMs ?? '-'}ms turnStart->end=${turnRef.tEnd - turnRef.t0}ms`)
         }
-        if (kind === 'completed' && turnRef.lastText) void writeReply(turnRef)
+        // prompt() can deliver events synchronously, before its promise resolves.
+        if (!job.delivered) deliver(job)
+        job.phase = 'replying'
         if (kind === 'completed' && turnRef.lastText) {
-          writeWorkProgress({ state: 'done', stage: '已完成', detail: '' })
-        } else if (kind === 'completed') {
-          writeWorkProgress({ state: 'error', stage: '这一轮没有回复', detail: '模型没有给出文字回复', error: 'empty reply' })
+          writeWorkProgress({ stage: '正在准备回复…', detail: '即将显示结果' })
+          void writeReply(turnRef).then((ok) => {
+            if (!live(job)) return
+            writeProgress({ file: job.file, turn: turnRef.turn, state: ok ? 'done' : 'error',
+              stage: ok ? (turnRef.failedToolStep != null ? '结果待核实' : '已回复') : '这次没能显示回复', detail: '' })
+            finish(job)
+          })
+        } else if (kind === 'aborted') {
+          acknowledge(job, 'cancelled')
+          writeWorkProgress({ state: 'cancelled', stage: '已取消', detail: '' })
+          finish(job)
         } else {
-          const errMsg = kind === 'aborted'
-            ? '这一轮被取消了'
-            : String(event.data?.reason?.error?.message || event.data?.reason?.error || kind)
-          writeWorkProgress({ state: 'error', stage: '这一轮没有完成', detail: clipProgressText(errMsg, 64), error: errMsg })
+          const error = kind !== 'completed' ? '未能完成这条指令，请检查 DSH 会话。'
+            : turnRef.lastTool ? '没有收到操作结果，请检查 DSH。' : '模型没有给出文字回复。'
+          writeWorkProgress({ state: 'error', stage: '这一轮没有完成', detail: error, error })
+          finish(job)
         }
       }
       activeTurn = null
@@ -929,20 +960,40 @@ export async function apply(ctx, rawConfig) {
   }
 
   // —— 本地快路径：仅“打开/启动 X”这种单动作指令，0 模型/0 token，直接开 app 并回话 ——
+  function localApps() {
+    const base = config.localApps && typeof config.localApps === 'object' ? config.localApps : DEFAULTS.localApps
+    const apps = { ...base }
+    try {
+      const custom = JSON.parse(fs.readFileSync(path.join(stateDir, 'local-apps.json'), 'utf8').replace(/^\uFEFF/, ''))
+      for (const [id, entry] of Object.entries(custom)) {
+        if (!/^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/.test(id) || !entry || typeof entry !== 'object') continue
+        const original = Object.hasOwn(base, id) ? base[id] : null
+        const aliases = Array.isArray(entry.aliases) ? entry.aliases
+          .filter((a) => typeof a === 'string' && a.trim() && a.length <= 48).map((a) => a.trim()) : []
+        const exe = entry.path
+        if (exe != null && (typeof exe !== 'string' || !/^[A-Za-z]:[\\/][^<>:"|?*\x00-\x1f]+\.exe$/i.test(exe))) continue
+        if (!original && (!exe || !aliases.length)) continue
+        // A replacement executable must not inherit arguments/cwd from a different app.
+        apps[id] = { ...(exe ? { path: exe } : original), aliases: [...new Set([...(original?.aliases || []), ...aliases])] }
+      }
+    } catch (e) { if (e?.code !== 'ENOENT') log('local-apps.json unavailable or invalid; using defaults') }
+    return apps
+  }
+
   function tryLocalFastOpen(text) {
     if (config.localFastOpen === false) return null
     let t = String(text || '').trim()
     t = t.replace(/^[\s“”"'「」]+|[\s。.!！?？~～]+$/g, '')
-    t = t.replace(/^(?:请|麻烦你?|帮我|给我|能不能|可以)?\s*/, '')
+    t = t.replace(/^(?:请|麻烦你?|能不能|可以)?\s*(?:帮我|给我)?\s*/, '')
     t = t.replace(/^(?:你好)?小[yi一姨艺医][，,。\s]*/i, '')
     t = t.replace(/\s+/g, '')
-    const apps = config.localApps && typeof config.localApps === 'object' ? config.localApps : DEFAULTS.localApps
+    const apps = localApps()
     for (const [id, app] of Object.entries(apps)) {
       for (const alias of app.aliases || []) {
         const a = String(alias).replace(/\s+/g, '')
         if (!a) continue
-        const re1 = new RegExp(`^(?:打开|启动|运行|开)(?:一下|一个|个)?(?:我的)?${escapeRe(a)}(?:一下|吧|呗)?$`, 'i')
-        const re2 = new RegExp(`^(?:把)?${escapeRe(a)}(?:打开|启动|运行|开)(?:一下|吧|呗)?$`, 'i')
+        const re1 = new RegExp(`^(?:打开|点开|启动|运行|开)(?:一下|一个|个)?(?:我的)?${escapeRe(a)}(?:一下|吧|呗)?$`, 'i')
+        const re2 = new RegExp(`^(?:把)?${escapeRe(a)}(?:给我|帮我)?(?:打开|点开|启动|运行|开)(?:一下|吧|呗)?$`, 'i')
         if (re1.test(t) || re2.test(t)) return { app, id }
       }
     }
@@ -1072,7 +1123,7 @@ export async function apply(ctx, rawConfig) {
     })
   }
 
-  async function handleFastEyeVoiceClick(text, rec) {
+  async function handleFastEyeVoiceClick(text, rec, job) {
     if (config.fastEyeVoice === false || !state.sessionId) return false
     const intent = parseFastVoiceIntent(text)
     if (!intent) return false
@@ -1106,7 +1157,7 @@ export async function apply(ctx, rawConfig) {
         log(`fast-eye window: ${intent.action} ${JSON.stringify(target)} elapsed=${tEnd - t0}ms result=${JSON.stringify(wr)}`)
         const ack = intent.action === 'minimize' ? '好，最小化了。' : intent.action === 'maximize' ? '好，最大化了。'
           : intent.action === 'minimize_foreground' ? '好，收起来了。' : '好，切到那个窗口了。'
-        await writeReply({ turn: 'fast-window', effort: 'fast-eye', lastText: ack, t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+        await writeReply({ job, turn: 'fast-window', effort: 'fast-eye', lastText: ack, t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
         return true
       }
 
@@ -1114,10 +1165,11 @@ export async function apply(ctx, rawConfig) {
       if (intent.action === 'open') {
         const t0 = Date.now()
         const wr = await runFastWindowHelper(captureExe, 'activate', appAliasId || target)
+        if (!canSubmit(job)) return false
         if (wr.ok) {
           const tEnd = Date.now()
           log(`fast-eye window: activate ${JSON.stringify(target)} elapsed=${tEnd - t0}ms result=${JSON.stringify(wr)}`)
-          await writeReply({ turn: 'fast-window', effort: 'fast-eye', lastText: '好，打开了。', t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+          await writeReply({ job, turn: 'fast-window', effort: 'fast-eye', lastText: '好，打开了。', t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
           return true
         }
         if (appAliasId) {
@@ -1125,11 +1177,9 @@ export async function apply(ctx, rawConfig) {
           const app = apps[appAliasId]
           if (app?.path) {
             try {
-              const cp = spawn(app.path, app.args || [], { cwd: app.workdir || undefined, detached: true, stdio: 'ignore', env: appChildEnv() })
-              cp.on('error', (e) => log('fast-eye app launch error: ' + e.message))
-              cp.unref()
+              await launchApp(app)
               log(`fast-eye app: launched ${appAliasId} for ASR target ${JSON.stringify(target)}`)
-              await writeReply({ turn: 'fast-window', effort: 'fast-eye', lastText: app.reply || '好，打开了。', t0, tEnd: Date.now(), finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+              await writeReply({ job, turn: 'fast-window', effort: 'fast-eye', lastText: '正在启动。', t0, tEnd: Date.now(), finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
               return true
             } catch (e) { log('fast-eye app launch failed: ' + (e?.message || e)) }
           }
@@ -1197,7 +1247,7 @@ export async function apply(ctx, rawConfig) {
           { type: 'text', text: `用户要求点击屏幕上的「${target}」。只看这张截图：只有目标明确可见且你确定中心坐标时才返回 {"action":"click","x":整数,"y":整数,"label":"目标原文"}；找不到、目标多个或不确定，返回 {"action":"wait"}。坐标相对于提供的截图，不要建议输入、删除或发送。` },
           { type: 'image', attachment: ref },
         ] }],
-        signal: new AbortController().signal,
+        signal: job.signal,
       })) {
         if (ch?.type === 'text-delta') { if (!first) first = Date.now() - t0; textOut += ch.text }
         else if (ch?.type === 'usage') usage = ch.usage
@@ -1224,6 +1274,7 @@ export async function apply(ctx, rawConfig) {
       }
       let beforeMtime = 0
       try { beforeMtime = fs.statSync(latestPath).mtimeMs } catch { }
+      if (!canSubmit(job)) return false
       await new Promise((resolve, reject) => {
         const cp = spawn(captureExe, ['--click', String(sx), String(sy)], { windowsHide: true })
         const timer = setTimeout(() => { try { cp.kill() } catch { } reject(new Error('click helper timeout')) }, 3000)
@@ -1261,6 +1312,7 @@ export async function apply(ctx, rawConfig) {
           // Still unchanged after the paint/recheck window: the click may only have focused a window.
           // Try exactly one more click at the same validated target before falling back to DSH.
           log(`fast-eye voice: VERIFY unchanged after recheck -> retry same click once target=${JSON.stringify(target)}`)
+          if (!canSubmit(job)) return false
           await new Promise((resolve, reject) => {
             const cp = spawn(captureExe, ['--click', String(sx), String(sy)], { windowsHide: true })
             const timer = setTimeout(() => { try { cp.kill() } catch { } reject(new Error('click retry timeout')) }, 3000)
@@ -1285,7 +1337,7 @@ export async function apply(ctx, rawConfig) {
       }
       log(`fast-eye voice: CLICKED target=${JSON.stringify(target)} label=${JSON.stringify(action.label)} screen=(${sx},${sy}) total=${tEnd - t0}ms (shadow pre-check: ${first}ms first token)`)
       await writeReply({
-        turn: 'fast-click', effort: 'fast-eye', lastText: '好，点好了。',
+        job, turn: 'fast-click', effort: 'fast-eye', lastText: '好，点好了。',
         t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [],
       })
       return true
@@ -1307,7 +1359,7 @@ export async function apply(ctx, rawConfig) {
 
   // Fast 模式兜底：语法解析没命中的语音，也要全程留在 FastEye 一侧。
   // 一帧 + deepseek-flash 直接返回 click / reply / wait，成功执行直接鼠标点击；绝不进入 DSH。
-  async function handleFastModeVoice(text, rec) {
+  async function handleFastModeVoice(text, rec, job) {
     if (fastEyeRunning) { log('fast-mode: busy with another fast action'); return false }
     fastEyeRunning = true
     try {
@@ -1352,7 +1404,7 @@ export async function apply(ctx, rawConfig) {
           { type: 'text', text: `用户说：「${text}」。请给出这一个最直接的动作 JSON。` },
           { type: 'image', attachment: ref },
         ] }],
-        signal: new AbortController().signal,
+        signal: job.signal,
       })) {
         if (ch?.type === 'text-delta') { if (!first) first = Date.now() - t0; textOut += ch.text }
         else if (ch?.type === 'usage') usage = ch.usage
@@ -1364,13 +1416,14 @@ export async function apply(ctx, rawConfig) {
       } catch { /* malformed -> reply fallback below */ }
       log(`fast-mode voice: text=${JSON.stringify(text)} first=${first}ms total=${Date.now() - t0}ms usage=${JSON.stringify(usage)} reply=${JSON.stringify(textOut.trim().slice(0, 220))}`)
       if (obj?.action === 'reply' && String(obj.text || '').trim()) {
-        await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: String(obj.text).trim().slice(0, 200), t0, tEnd: Date.now(), finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+        await writeReply({ job, turn: 'fast-mode', effort: 'fast-mode', lastText: String(obj.text).trim().slice(0, 200), t0, tEnd: Date.now(), finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
         return true
       }
       if (obj?.action === 'click' && Number.isFinite(Number(obj.x)) && Number.isFinite(Number(obj.y)) &&
           Number(obj.x) >= 0 && Number(obj.x) < Number(meta.frameWidth) && Number(obj.y) >= 0 && Number(obj.y) < Number(meta.frameHeight)) {
         const sx = Math.round(Number(meta.screenX || 0) + Number(obj.x) * Number(meta.screenWidth) / Number(meta.frameWidth))
         const sy = Math.round(Number(meta.screenY || 0) + Number(obj.y) * Number(meta.screenHeight) / Number(meta.frameHeight))
+        if (!canSubmit(job)) return false
         await new Promise((resolve, reject) => {
           const cp = spawn(captureExe, ['--click', String(sx), String(sy)], { windowsHide: true })
           const timer = setTimeout(() => { try { cp.kill() } catch { } reject(new Error('click helper timeout')) }, 3000)
@@ -1379,40 +1432,45 @@ export async function apply(ctx, rawConfig) {
         })
         const tEnd = Date.now()
         log(`fast-mode voice: CLICKED x=${sx} y=${sy} label=${JSON.stringify(String(obj.label || ''))} total=${tEnd - t0}ms`)
-        await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: '好，点好了。', t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+        await writeReply({ job, turn: 'fast-mode', effort: 'fast-mode', lastText: '好，点好了。', t0, tEnd, finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
         return true
       }
-      await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: '我没看清要点的东西，再说一次吧。', t0, tEnd: Date.now(), finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
+      await writeReply({ job, turn: 'fast-mode', effort: 'fast-mode', lastText: '我没看清要点的东西，再说一次吧。', t0, tEnd: Date.now(), finalAt: Number(rec?.tFinal) || t0, prefetches: [] })
       return true
     } catch (e) {
       log('fast-mode voice failed: ' + (e?.stack || e))
       try {
         const t = Date.now()
-        await writeReply({ turn: 'fast-mode', effort: 'fast-mode', lastText: 'Fast 模式这次没看清，再说一次吧。', t0: t, tEnd: t, finalAt: Number(rec?.tFinal) || t, prefetches: [] })
+        await writeReply({ job, turn: 'fast-mode', effort: 'fast-mode', lastText: 'Fast 模式这次没看清，再说一次吧。', t0: t, tEnd: t, finalAt: Number(rec?.tFinal) || t, prefetches: [] })
       } catch { /* ignore */ }
       return true
     } finally { fastEyeRunning = false }
   }
 
-  function localReply(text, durationMs) {
-    try {
-      replySeq++
-      const rec = {
-        id: `local-${Date.now()}-${randomUUID().slice(0, 8)}`,
-        sessionId: state.sessionId || null,
-        turn: null,
-        text,
-        speechText: cleanSpokenText(text) || text,
-        followUp: false,
-        at: new Date().toISOString(),
-        effort: 'local',
-        durationMs: durationMs || null,
-      }
-      const target = path.join(stateDir, 'reply.json')
-      fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
-      fs.renameSync(target + '.tmp', target)
-      log(`local reply -> ${JSON.stringify(text)} (local fast path ${durationMs || 0}ms)`)
-    } catch (e) { log('localReply failed: ' + e.message) }
+  function launchApp(app) {
+    // spawn() returning a ChildProcess does not mean Windows accepted the request.
+    // ENOENT/EACCES normally arrive asynchronously on its error event.
+    return new Promise((resolve, reject) => {
+      const child = spawn(app.path, app.args || [], {
+        cwd: app.workdir || undefined, detached: true, stdio: 'ignore', env: appChildEnv(),
+      })
+      child.once('error', reject)
+      child.once('spawn', () => { child.unref(); resolve() })
+    })
+  }
+
+  function localClockAnswer(text) {
+    const t = text.replace(/[\s，。？!！?]/g, '').replace(/^(?:请问|告诉我)/, '')
+    const now = new Date()
+    if (/^(?:现在)?(?:几点(?:钟|了)?|什么时间了?|时间是几点)$/.test(t)) {
+      return '现在是' + now.getHours() + '点' + (now.getMinutes() ? now.getMinutes() + '分' : '整') + '。'
+    }
+    const weekday = '星期' + '日一二三四五六'[now.getDay()]
+    if (/^(?:今天)?(?:是)?(?:星期几|周几|礼拜几)$/.test(t)) return '今天是' + weekday + '。'
+    if (/^(?:今天)?(?:是)?(?:几号|几月几[号日]|什么日期)$/.test(t)) {
+      return '今天是' + (now.getMonth() + 1) + '月' + now.getDate() + '日，' + weekday + '。'
+    }
+    return ''
   }
 
   // —— Reply TTS via DSH textToSpeech (DeepSeek cloud, streaming PCM). Falls back to the old
@@ -1436,7 +1494,8 @@ export async function apply(ctx, rawConfig) {
     return Buffer.concat([h, pcm])
   }
 
-  async function synthesizeSpeechPcm(text) {
+  async function synthesizeSpeechPcm(text, signal) {
+    signal.throwIfAborted()
     const tts = ctx.get('textToSpeech')
     if (!tts) throw new Error('textToSpeech service not available')
     const spec = tts.resolve({ text })
@@ -1447,7 +1506,8 @@ export async function apply(ctx, rawConfig) {
     let firstMs = 0
     let bytes = 0
     try {
-      for await (const b of tts.synthesize(spec, ac.signal)) {
+      for await (const b of tts.synthesize(spec, AbortSignal.any([ac.signal, signal]))) {
+        signal.throwIfAborted()
         if (!firstMs) firstMs = Date.now() - t0
         const buf = Buffer.from(b)
         chunks.push(buf)
@@ -1497,7 +1557,7 @@ export async function apply(ctx, rawConfig) {
     }
     const rest = speechText.slice(consumed).trim()
     if (rest) {
-      const one = await synthesizeSpeechPcm(rest)
+      const one = await synthesizeSpeechPcm(rest, turnRef.job.signal)
       chunks.push(one.pcm)
       sampleRate = one.sampleRate || sampleRate
     }
@@ -1512,7 +1572,7 @@ export async function apply(ctx, rawConfig) {
   }
 
   function maybePrefetchReply(turn) {
-    if (config.deepseekTts === false || turn.streamHasTool) return
+    if (!live(turn.job) || turn.job.rec.ttsEnabled === false || config.deepseekTts === false || turn.streamHasTool || turn.failedToolStep != null) return
     // Strip control markers while streaming too; otherwise the prefetch TTS might include
     // "END_CONVERSATION" or be keyed to a different sentence boundary than the final text.
     const streamSpoken = stripFollowUpMarker(turn.streamText).text
@@ -1521,9 +1581,10 @@ export async function apply(ctx, rawConfig) {
     for (let i = turn.prefetches.length; i < parts.length; i++) {
       const sentence = parts[i].trim()
       if (!sentence) continue
-      const promise = synthesizeSpeechPcm(sentence)
+      if (!canPublish(turn.job)) return
+      const promise = synthesizeSpeechPcm(sentence, turn.job.signal)
       turn.prefetches.push({ text: parts[i], promise })
-      log(`tts prefetch: "${sentence.slice(0, 40)}" while model is streaming`)
+      log(`tts prefetch: ${sentence.length} characters while model is streaming`)
       promise.then((r) => log(`tts prefetch done: ${Math.round(r.totalMs)}ms first=${Math.round(r.firstMs)}ms`))
         .catch((e) => log('tts prefetch error: ' + (e?.message || e)))
     }
@@ -1532,6 +1593,8 @@ export async function apply(ctx, rawConfig) {
   // 把这一轮最后一个 assistant 文字回复写到 data\voice-bridge\reply.json，VoiceWake 轮询到后会
   // 让胶囊再出来并朗读。先用 DeepSeek TTS 合成 PCM→WAV；合成失败则 VoiceWake 走原 Edge-TTS。
   async function writeReply(turnRef) {
+    const { job } = turnRef
+    if (!canPublish(job)) return false
     try {
       const parsed = stripFollowUpMarker(turnRef.lastText)
       let text = parsed.text
@@ -1559,20 +1622,23 @@ export async function apply(ctx, rawConfig) {
           return
         }
       }
-      const seq = ++replySeq
-      const id = `turn-${turnRef.turn}-${Date.now()}`
+      if (!canPublish(job)) return false
+      const id = `turn-${turnRef.turn ?? 'local'}-${Date.now()}-${randomUUID().slice(0, 8)}`
       // Separate the written reply from the spoken version: links/code stay out of TTS, but
       // the original Markdown reply remains available to the UI. If nothing speakable is left
       // (for example, the answer is only a code block), say a short pointer to the screen.
-      const spoken = cleanSpokenText(text) || '这部分内容已经显示在屏幕上，请查看屏幕。'
+      const unconfirmed = turnRef.failedToolStep != null
+      const spoken = unconfirmed ? '最后一步有报错，结果还没确认。点开可以查看回复。'
+        : cleanSpokenText(text) || '这部分内容已经显示在屏幕上，请查看屏幕。'
+      if (unconfirmed) text = '最后一步有报错，结果待核实。\n\n助手原回复\n' + text
       let audioPath = ''
       let ttsInfo = null
-      if (config.deepseekTts !== false) {
+      if (job.rec.ttsEnabled !== false && config.deepseekTts !== false && turnRef.effort !== 'local') {
         try {
           if (spoken) {
             const ttsStart = Date.now()
             const audio = await synthesizeReplyAudio(turnRef, spoken)
-            if (seq !== replySeq) { log(`reply turn ${turnRef.turn} superseded during TTS; dropped`); return }
+            if (!canPublish(job)) return false
             const dir = path.join(stateDir, 'tts')
             fs.mkdirSync(dir, { recursive: true })
             const wavPath = path.join(dir, id + '.wav')
@@ -1589,14 +1655,17 @@ export async function apply(ctx, rawConfig) {
           log('deepseek TTS failed; VoiceWake will use Edge-TTS: ' + (e?.message || e))
         }
       }
-      if (seq !== replySeq) { log(`reply turn ${turnRef.turn} superseded; dropped`); return }
+      if (!canPublish(job)) return false
       const now = Date.now()
       const rec = {
-        id,
-        sessionId: state.sessionId,
+        id, instanceId,
+        file: job.file,
+        requestId: job.requestId,
+        sessionId: job.sessionId || state.sessionId,
         turn: turnRef.turn,
         text,
         speechText: spoken,
+        ...(unconfirmed ? { resultUnconfirmed: true } : {}),
         followUp,
         endConversation,
         at: new Date().toISOString(),
@@ -1610,19 +1679,37 @@ export async function apply(ctx, rawConfig) {
       const target = path.join(stateDir, 'reply.json')
       fs.writeFileSync(target + '.tmp', JSON.stringify(rec, null, 2), 'utf8')
       fs.renameSync(target + '.tmp', target)
-      log(`reply -> ${JSON.stringify(text.slice(0, 120))} (turn ${turnRef.turn}, followUp=${followUp}, endConversation=${endConversation}, ${rec.durationMs}ms, e2e=${rec.endToEndMs}ms)`)
+      log(`reply -> ${job.file} (turn ${turnRef.turn}, followUp=${followUp}, endConversation=${endConversation}, ${rec.durationMs}ms, e2e=${rec.endToEndMs}ms)`)
       // Keep the last three exchanges for the *semantic* classifier's next context.
-      const said = String(turnRef.text || lastCommandText || '').trim()
+      const said = job.text
       if (said) {
         dialogueTail.push({ sessionId: state.sessionId, user: said.slice(0, 1000), assistant: text.slice(0, 1200) })
         if (dialogueTail.length > 8) dialogueTail = dialogueTail.slice(-8)
       }
-    } catch (e) { log('writeReply failed: ' + e.message) }
+      return true
+    } catch (e) { log('writeReply failed: ' + e.message); return false }
   }
 
   ctx.on('session/event', (session, event) => {
     try {
-      if (session && session.id === state.sessionId) onVoiceSessionEvent(event)
+      if (!session || session.id !== state.sessionId) return
+      if (event?.type === 'turn/start') cancelledTurn = null
+      const data = event?.data
+      if (event?.type === 'turn/start' || event?.type === 'user/message') {
+        const rpc = data?.rpcId || data?.source?.rpcId || data?.requestId || data?.source?.requestId
+        if (typeof rpc === 'string' && rpc.startsWith('voice-wake:') && state.skipped.includes(rpc.slice('voice-wake:'.length))) {
+          // A prompt already queued by the host can surface after client cancellation.
+          // Never allow tools or TTS for this stale turn.
+          cancelledTurn = { sessionId: session.id, turn: data.turn ?? activeTurn?.turn }
+          if (data.turn == null || data.turn === activeTurn?.turn) activeTurn = null
+          return
+        }
+      }
+      if (cancelledTurn?.sessionId === session.id && (data?.turn == null || data.turn === cancelledTurn.turn)) {
+        if (event?.type === 'turn/end') cancelledTurn = null
+        return
+      }
+      onVoiceSessionEvent(event)
     } catch (e) { log('session/event handler error: ' + (e?.message || e)) }
   })
 
@@ -1630,7 +1717,7 @@ export async function apply(ctx, rawConfig) {
   // The durable assistant/message event still decides the final reply text.
   ctx.on('agent/assistant-stream', (payload) => {
     try {
-      if (!activeTurn || payload?.agent?.id !== state.sessionId) return
+      if (!live(activeTurn?.job) || payload?.agent?.id !== state.sessionId) return
       const f = payload.frame
       if (!f) return
       if (f.type === 'start') {
@@ -1657,6 +1744,9 @@ export async function apply(ctx, rawConfig) {
   // 才允许该会话的工具去写记忆文件；读类工具不受影响。被拦下时给模型一句可执行的提示。
   ctx.on('tools/pre-execute', async (exec, next) => {
     try {
+      if (exec?.agent?.id === state.sessionId && (cancelledTurn?.sessionId === state.sessionId
+          || (activeTurn && !canPublish(activeTurn.job))))
+        return { kind: 'deny', reason: '用户已经取消这条指令，请停止操作。' }
       if (exec?.agent?.id === state.sessionId && activeTurn &&
           (exec.name === 'web_search' || exec.name === 'web_fetch')) {
         const budget = Math.max(1, Number(config.webToolCallBudget) || 2)
@@ -1674,7 +1764,7 @@ export async function apply(ctx, rawConfig) {
         const memFlat = memoryFile.replace(/\\/g, '/').toLowerCase()
         const touchesMemory = flat.includes(memFlat) || flat.includes('memory.md')
         if (touchesMemory) {
-          const cmd = activeTurn?.text || lastCommandText || ''
+          const cmd = activeTurn?.text || ''
           if (!REMEMBER_CUE_RE.test(cmd)) {
             log(`memory guard: blocked ${exec.name} touching memory (no explicit remember cue)`)
             return { kind: 'deny', reason: '用户这一句没有明确要求记东西，不能写长期记忆文件。如果觉得值得记，先用一句话问用户要不要记。' }
@@ -1710,7 +1800,9 @@ export async function apply(ctx, rawConfig) {
       ? { workspaceId: ws.id, agentPreset: config.agentPreset }
       : { cwd: config.workspacePath, agentPreset: config.agentPreset }
     log('creating voice assistant session... ' + JSON.stringify(req))
+    if (stopped) throw new Error('bridge disposed')
     const created = await ctx.sessionController.create(req)
+    if (stopped) throw new Error('bridge disposed')
     const sessionId = created.sessionId
     state.sessionId = sessionId
     state.workspaceId = ws?.id ?? null
@@ -1723,276 +1815,301 @@ export async function apply(ctx, rawConfig) {
       log('renamed voice session -> ' + config.sessionTitle)
     } catch (e) { log('rename failed: ' + e.message) }
 
+    if (stopped) throw new Error('bridge disposed')
     await applyPermissionPreset(sessionId)
+    if (stopped) throw new Error('bridge disposed')
     installVoicePrompt(ctx.agents.get(sessionId))
     return sessionId
   }
 
+  let creatingSession = null
   async function ensureVoiceSession() {
-    if (!state.sessionId) return createVoiceSession()
-    return state.sessionId
+    // An interruption can arrive while create/rename is still in flight.
+    // Reuse that initialization instead of creating a competing voice session.
+    if (creatingSession) return creatingSession
+    if (state.sessionId) return state.sessionId
+    creatingSession = createVoiceSession().finally(() => { creatingSession = null })
+    return creatingSession
   }
 
-  const promptOnce = async (sessionId, requestId, text) => {
-    const ac = new AbortController()
-    await ctx.sessionController.prompt({
-      requestId,
-      sessionId,
-      mode: 'queue',
-      content: [{ type: 'text', text }],
-      clientTimeZone: config.clientTimeZone,
-    }, ac.signal)
-  }
+  // Every inbox file owns its controller until the final reply has been published.
+  // The scanner never awaits a classifier, host call or speech synthesis.
+  const attemptLimit = Math.max(1, Math.floor(Number(config.maxAttempts) || 3))
+  const ttl = Math.max(1000, Number(config.commandTtlMs) || 30000)
+  const startLimit = Math.max(1000, Number(config.turnStartTimeoutMs) || 30000)
+  const invalidReads = new Map()
+  const validName = (name) => typeof name === 'string' && /^cmd-[^\\/:]+\.json$/i.test(name)
 
-  const looksMissing = (err) => {
-    const code = String(err?.code ?? '')
-    const msg = String(err?.message ?? err ?? '')
-    return /not-found|not found|unknown session|no such session|does not exist/i.test(code + ' ' + msg)
-  }
-
-  const deliveryOut = (obj) => {
-    try { fs.writeFileSync(path.join(stateDir, 'last-delivery.json'), JSON.stringify(obj, null, 2), 'utf8') } catch { /* ignore */ }
-  }
-
-  // ---------------------------------------------------------------- inbox processing
-
-  const failCounts = new Map()
-  let busy = false
-  let stopped = false
-
-  async function handleFile(fileName) {
-    if (stopped) return
-    const full = path.join(inboxDir, fileName)
-    if (!fs.existsSync(full)) return
-    let rec
+  function acknowledge(job, status, error = null) {
+    const out = {
+      file: job.file, requestId: job.requestId, instanceId, at: new Date().toISOString(), status, error,
+      sessionId: job.sessionId || state.sessionId, text: job.text, ts: job.rec.ts ?? null,
+      effort: job.effort || null, recalled: [], attempts: job.attempts,
+      ...(job.localFast ? { localFast: job.localFast } : {}),
+    }
+    state.lastDelivery = out
     try {
-      rec = JSON.parse(fs.readFileSync(full, 'utf8'))
+      const target = path.join(stateDir, 'last-delivery.json')
+      fs.writeFileSync(target + '.tmp', JSON.stringify(out, null, 2), 'utf8')
+      fs.renameSync(target + '.tmp', target)
+    } catch (e) { log('ack write failed: ' + e.message) }
+  }
+
+  function archive(file, dir) {
+    const source = path.join(inboxDir, file)
+    if (!fs.existsSync(source)) return
+    try { fs.renameSync(source, path.join(dir, file)) }
+    catch (e) { log('archive failed for ' + file + ': ' + e.message) }
+  }
+
+  function recordOutcome(job, status, dir, error = null) {
+    acknowledge(job, status, error)
+    // Persist tombstones first. A failed rename must not resurrect a launch or
+    // a cancelled command on the next scan or plugin reload.
+    const key = status === 'delivered' ? 'processed' : 'skipped'
+    state[key].push(job.file)
+    if (state[key].length > 1000) state[key] = state[key].slice(-500)
+    saveState()
+    archive(job.file, dir)
+  }
+
+  function deliver(job) {
+    if (!live(job) || job.delivered) return
+    job.delivered = true
+    recordOutcome(job, 'delivered', deliveredDir)
+    log('delivered ' + job.file + ' (' + (job.effort || 'voice') + ')')
+  }
+
+  function finish(job) {
+    if (activeTurn?.job === job) activeTurn = null
+    if (current === job) current = null
+    jobs.delete(job.file)
+    job.controller.abort()
+  }
+
+  function rejectJob(job, error, dir = failedDir) {
+    if (!live(job)) return
+    recordOutcome(job, 'error', dir, error)
+    writeProgress({ file: job.file, state: 'error', stage: error, detail: '', error })
+    finish(job)
+  }
+
+  async function cancelHost(sessionId) {
+    if (!sessionId || cancellingHost) return
+    cancellingHost = true
+    // Keep the next prompt out of the session until this cancellation returns.
+    try { await ctx.sessionController.cancel({ sessionId }) }
+    catch (e) { log('host cancellation failed: ' + e.message) }
+    finally { cancellingHost = false }
+  }
+
+  function cancelFile(file) {
+    if (!validName(file)) return
+    const job = jobs.get(file)
+    if (job) {
+      const inHost = job.phase === 'submitted'
+      if (activeTurn?.job === job) cancelledTurn = { sessionId: job.sessionId, turn: activeTurn.turn }
+      finish(job)
+      recordOutcome(job, 'cancelled', skippedDir)
+      if (inHost) cancelHost(job.sessionId)
+    } else if (!state.skipped.includes(file) && !state.processed.includes(file)) {
+      // The cancellation may arrive before the writer finishes publishing the file.
+      recordOutcome({ file, requestId: 'voice-wake:' + file, rec: {} }, 'cancelled', skippedDir)
+    } else return
+    invalidReads.delete(file)
+    writeProgress({ file, state: 'cancelled', stage: '已取消', detail: '' })
+  }
+
+  function consumeCancelFlag(file) {
+    const marker = path.join(cancelDir, file)
+    if (!fs.existsSync(marker)) return
+    cancelFile(file)
+    try { fs.unlinkSync(marker) } catch (e) { if (e.code !== 'ENOENT') log('cancel marker cleanup failed') }
+  }
+
+  function canPublish(job) {
+    if (!live(job)) return false
+    // Also check the filesystem at the point of use, between timer ticks.
+    consumeCancelFlag(job.file)
+    handleControl()
+    return live(job)
+  }
+
+  function canSubmit(job) {
+    if (!canPublish(job)) return false
+    if (Date.now() < job.expiresAt) return true
+    rejectJob(job, '这条指令已过期，请重新说一次。', skippedDir)
+    return false
+  }
+
+  function accept(file) {
+    if (jobs.has(file)) return
+    if (state.skipped.includes(file)) return archive(file, skippedDir)
+    if (state.processed.includes(file)) return archive(file, deliveredDir)
+    const source = path.join(inboxDir, file)
+    let rec, modified
+    try {
+      modified = fs.statSync(source).mtimeMs
+      rec = JSON.parse(fs.readFileSync(source, 'utf8').replace(/^\uFEFF/, ''))
     } catch (e) {
-      const n = (failCounts.get(fileName) || 0) + 1
-      failCounts.set(fileName, n)
-      log(`inbox ${fileName} is not valid JSON yet (attempt ${n}): ${e.message}`)
-      if (n >= Math.max(3, config.maxAttempts)) {
-        try { fs.renameSync(full, path.join(failedDir, fileName)) } catch { /* ignore */ }
-        failCounts.delete(fileName)
-        state.lastDelivery = { at: new Date().toISOString(), file: fileName, status: 'error', error: 'invalid JSON', sessionId: state.sessionId }
-        saveState(); deliveryOut(state.lastDelivery)
-      }
-      return
+      if (e.code === 'ENOENT') return
+      // A writer may still be closing the file. Do not mix parse failures with
+      // the count of actual delivery attempts.
+      const n = (invalidReads.get(file) || 0) + 1
+      invalidReads.set(file, n)
+      if (n < 3) return
     }
-    failCounts.delete(fileName)
-
+    invalidReads.delete(file)
     const text = typeof rec?.text === 'string' ? rec.text.trim() : ''
-    if (!text) {
-      log(`inbox ${fileName}: empty text, moving to failed/`)
-      try { fs.renameSync(full, path.join(failedDir, fileName)) } catch { /* ignore */ }
-      state.lastDelivery = { at: new Date().toISOString(), file: fileName, status: 'error', error: 'empty text', sessionId: state.sessionId }
-      saveState(); deliveryOut(state.lastDelivery)
-      return
+    const finalAt = Number(rec?.tFinal) || modified
+    const controller = new AbortController()
+    const job = {
+      file, requestId: 'voice-wake:' + file, rec: rec || {}, text, finalAt,
+      expiresAt: Math.min(finalAt, modified) + ttl, controller, signal: controller.signal,
+      phase: 'queued', attempts: 0, retryAt: 0,
     }
+    jobs.set(file, job)
+    // Optional on older clients. A file published during a crash/restart must
+    // not run in a different instance after its owner has stopped waiting.
+    if (rec?.instanceId && rec.instanceId !== instanceId) return cancelFile(file)
+    if (!text) return rejectJob(job, rec ? '这条指令没有文字。' : '指令文件无法读取。')
+    if (!canSubmit(job)) return
+    acknowledge(job, 'accepted')
+    writeProgress({ file, state: 'working', stage: current ? '等待上一条结束…' : '已收到指令', detail: '' })
+  }
 
-    // —— 本地快路径：只接“打开/启动 微信/原神/记事本/计算器/资源管理器”整句 ——
-    // 不进 DSH、不跑分类器/模型，0 token；回复走同一条 reply.json → VoiceWake TTS。
-    if (config.localFastOpen !== false) {
-      const fast = tryLocalFastOpen(text)
-      if (fast) {
-        const t0 = Date.now()
-        try {
-          const child = spawn(fast.app.path, fast.app.args || [], {
-            cwd: fast.app.workdir || undefined,
-            detached: true,
-            stdio: 'ignore',
-            env: appChildEnv(),
-          })
-          child.on('error', (e) => log(`local fast open error (${fast.id}): ${e.message}`))
-          child.unref()
-          log(`local fast open: "${text}" -> ${fast.id}`)
-          state.processed.push(fileName)
-          if (state.processed.length > 1000) state.processed = state.processed.slice(-500)
-          const out = {
-            at: new Date().toISOString(),
-            file: fileName,
-            text,
-            status: 'delivered',
-            error: null,
-            sessionId: state.sessionId || null,
-            requestId: 'voice-wake:' + fileName,
-            ts: rec?.ts ?? null,
-            effort: 'local',
-            recalled: [],
-            localFast: fast.id,
-          }
-          state.lastDelivery = out
-          saveState()
-          deliveryOut(out)
-          try { fs.renameSync(full, path.join(deliveredDir, fileName)) } catch (e) { log('archive delivered file failed: ' + e.message) }
-          localReply(fast.app.reply || '打开了。', Date.now() - t0)
-          return
-        } catch (e) {
-          log(`local fast open failed: ${e.message}`)
-        }
-      }
-    }
-
-    // —— FastEye 快车道：明说“点击 X”时用一帧视觉定位 + Win32 点击，直接回话 ——
-    const fastEyeMode = readFastEyeModeState()
-    if (fastEyeMode === 'fast' || (fastEyeMode !== 'daily' && config.fastEyeVoice !== false)) {
-      const fastHandled = await handleFastEyeVoiceClick(text, rec)
-      if (fastHandled) {
-        state.processed.push(fileName)
-        if (state.processed.length > 1000) state.processed = state.processed.slice(-500)
-        const out = {
-          at: new Date().toISOString(),
-          file: fileName,
-          text,
-          status: 'delivered',
-          error: null,
-          sessionId: state.sessionId || null,
-          requestId: 'voice-wake:' + fileName,
-          ts: rec?.ts ?? null,
-          effort: 'fast-eye',
-          recalled: [],
-          fastEye: true,
-        }
-        state.lastDelivery = out
-        saveState()
-        deliveryOut(out)
-        try { fs.renameSync(full, path.join(deliveredDir, fileName)) } catch (e) { log('archive delivered file failed: ' + e.message) }
+  async function deliverLocal(job, fast, answer) {
+    job.effort = 'local'
+    job.localFast = fast?.id || 'clock'
+    const t0 = Date.now()
+    if (fast) {
+      if (!canSubmit(job)) return
+      const label = fast.app.aliases[0] || fast.id
+      recentApp = null
+      try { await launchApp(fast.app) }
+      catch (e) {
+        log('launch failed: ' + fast.id + ' ' + (e?.code || 'unknown'))
+        if (canPublish(job)) rejectJob(job, '没能启动' + label + '，请检查安装路径和访问权限。')
         return
       }
-    }
+      if (!canPublish(job)) return
+      // The OS accepted a launch request. We have not verified a foreground window.
+      answer = '正在启动' + label + '。'
+      recentApp = { label, at: Date.now() }
+    } else recentApp = null
+    deliver(job)
+    job.phase = 'replying'
+    const ok = await writeReply({ job, turn: null, effort: 'local', lastText: answer, t0, tEnd: Date.now(), finalAt: job.finalAt })
+    if (!live(job)) return
+    const stage = fast ? '已提交启动请求' : '已完成'
+    writeProgress({ file: job.file, state: ok ? 'done' : 'error', stage: ok ? stage : '回复显示失败', detail: '' })
+    finish(job)
+  }
 
-    // —— Fast 模式：上面语法快路没命中的，也全程留在 FastEye（单帧模型 → 直接鼠标），
-    // 绝不进入 DSH computer use。做不到就回一句没看清，让用户再说，不让 DSH 接管。 ——
-    if (fastEyeMode === 'fast') {
-      // 2026-12-17 晚重做：单帧猜坐标的尝试失败/没把握时，不再直接回“没看清”后卡死，
-      // 而是回退到 DSH 的正式 1214 CUA 回路（带截图反馈/Accessibility/多步）。
-      log('fast mode: fast path did not verify; fallback to DSH 1214 CUA (no fake success)')
-    }
+  async function dispatch(job) {
+    if (!canSubmit(job)) return
+    current = job
+    job.phase = 'preparing'
+    if (job.attempts === 0) {
+      const fast = tryLocalFastOpen(job.text)
+      const clock = fast ? '' : localClockAnswer(job.text)
+      if (fast || clock) return deliverLocal(job, fast, clock)
+      const app = recentApp
+      recentApp = null
+      const refersBack = app && Date.now() - app.at < 90000 &&
+        /它|刚才|刚刚|刚开|这个(?:程序|窗口|应用)|上一个|在(?:里面|里边|上面|其中)/.test(job.text)
+      job.prompt = refersBack
+        ? '【上一条本地操作：已请求启动' + app.label + '，尚未核实窗口状态。】\n' + job.text
+        : job.text
 
-    // 同一个 inbox 文件 → 同一个 requestId：即使重试/崩溃重启，session-controller 也会按
-    // requestId 去重（hasPromptRequest），不会重复投递。
-    const requestId = 'voice-wake:' + fileName
-    let delivered = false
-    let lastErr = null
-    let routedEffort = null
-
-    for (let attempt = 0; attempt < 2 && !delivered; attempt++) {
-      try {
-        const sessionId = await ensureVoiceSession()
-        try {
-          // —— 思考档位路由：投递前先用一次轻量 LLM 判档，写 session 级 model/selection ——
-          const ag = ctx.agents.get(sessionId)
-          if (ag) {
-            let chosen = null
-            if (config.effortRouter !== false) {
-              const sel = ag.model?.current?.()
-              if (sel) {
-                const cls = await classifyEffort(text, sel)
-                if (cls) chosen = cls.effort
-              }
-            }
-            if (!chosen || !EFFORT_LADDER.includes(chosen)) chosen = ['off', ...EFFORT_LADDER].includes(config.reasoningEffort) ? config.reasoningEffort : 'low'
-            selectEffort(ag, chosen, 'router')
-            routedEffort = chosen
-          }
-          // 长期记忆不再自动按每轮注入。只有模型认为需要时，才通过 agent 作用域的
-          // voice_memory 工具按关键词检索（见 installVoicePrompt）。
-          const promptText = text
-          lastCommandText = text
-          lastCommandFile = fileName
-          let cmdMtime = 0
-          try { cmdMtime = Math.round(fs.statSync(full).mtimeMs) } catch { /* ignore */ }
-          lastCommandTimestamps = {
-            tFinal: Number(rec?.tFinal) || cmdMtime,
-            speechEndAt: Number(rec?.speechEndAt) || 0,
-            utteranceDoneAt: Number(rec?.utteranceDoneAt) || 0,
-          }
-          await promptOnce(sessionId, requestId, promptText)
-          delivered = true
-          log(`delivered ${fileName} -> ${sessionId}: "${text.slice(0, 80)}"`)
-          state.sessionId = sessionId
-        } catch (e) {
-          lastErr = e
-          log(`prompt failed for ${fileName} (attempt ${attempt + 1}): ${e?.code || ''} ${e?.message || e}`)
-          if (attempt === 0 && looksMissing(e)) {
-            log('stored voice session looks gone; creating a fresh one and retrying')
-            state.sessionId = null
-            state.workspaceId = null
-            saveState()
-            continue
-          }
-          throw e
+      if (config.fastEyeVoice === true && readFastEyeModeState() !== 'daily') {
+        const handled = await handleFastEyeVoiceClick(job.text, job.rec, job)
+        if (!live(job)) return
+        if (handled) {
+          job.effort = 'fast-eye'
+          deliver(job)
+          finish(job)
+          return
         }
-      } catch (e) {
-        lastErr = e
-        log(`delivery error for ${fileName}: ${e?.stack || e}`)
       }
     }
-
-    if (delivered) {
-      const sessionId = state.sessionId
-      state.processed.push(fileName)
-      if (state.processed.length > 1000) state.processed = state.processed.slice(-500)
-      const out = {
-        at: new Date().toISOString(),
-        file: fileName,
-        text,
-        status: 'delivered',
-        error: null,
-        sessionId,
-        requestId,
-        ts: rec?.ts ?? null,
-        effort: routedEffort,
-        recalled: [],
+    if (!canSubmit(job)) return
+    job.attempts++
+    try {
+      job.sessionId = await ensureVoiceSession()
+      if (!canSubmit(job)) return
+      const agent = ctx.agents.get(job.sessionId)
+      if (agent) {
+        if (!job.effort) {
+          const sel = agent.model?.current?.()
+          const route = config.effortRouter !== false && sel ? await classifyEffort(job.text, sel, job.signal) : null
+          if (!canSubmit(job)) return
+          job.effort = route?.effort || (['off', ...EFFORT_LADDER].includes(config.reasoningEffort) ? config.reasoningEffort : 'low')
+        }
+        selectEffort(agent, job.effort, 'router')
       }
-      state.lastDelivery = out
-      saveState()
-      deliveryOut(out)
-      try { fs.renameSync(full, path.join(deliveredDir, fileName)) } catch (e) { log('archive delivered file failed: ' + e.message) }
-    } else {
-      const n = (failCounts.get(fileName) || 0) + 1
-      failCounts.set(fileName, n)
-      const out = {
-        at: new Date().toISOString(),
-        file: fileName,
-        text,
-        status: 'error',
-        error: String(lastErr?.message || lastErr || 'unknown'),
-        sessionId: state.sessionId,
-        requestId,
-        ts: rec?.ts ?? null,
+      if (!canSubmit(job)) return
+      job.phase = 'submitted'
+      job.submittedAt = Date.now()
+      await ctx.sessionController.prompt({
+        sessionId: job.sessionId, requestId: job.requestId, mode: 'queue',
+        content: [{ type: 'text', text: job.prompt }], clientTimeZone: config.clientTimeZone,
+      }, job.signal)
+      if (canPublish(job)) deliver(job)
+    } catch (e) {
+      if (!canPublish(job) || job.delivered) return
+      // Receiving turn/start is a stronger acknowledgement than a transport error.
+      if (activeTurn?.job === job) { deliver(job); return }
+      if (!canSubmit(job)) return
+      log('delivery attempt ' + job.attempts + ' failed for ' + job.file + ': ' + (e.code || e.message))
+      if (job.attempts >= attemptLimit) return rejectJob(job, '无法连接语音会话，请检查 DSH 和语音桥。')
+      if (/not-found|not found|unknown session|no such session|does not exist/i.test((e.code || '') + ' ' + e.message)) {
+        state.sessionId = null
+        state.workspaceId = null
+        saveState()
       }
-      state.lastDelivery = out
-      saveState()
-      deliveryOut(out)
-      if (n >= Math.max(1, config.maxAttempts)) {
-        log(`giving up on ${fileName} after ${n} attempts; moving to failed/`)
-        try { fs.renameSync(full, path.join(failedDir, fileName)) } catch { /* ignore */ }
-        failCounts.delete(fileName)
-      }
+      job.retryAt = Date.now() + Math.min(4000, 250 * 2 ** (job.attempts - 1))
+      job.phase = 'queued'
+      current = null
     }
   }
 
-  async function scan() {
-    if (busy || stopped) return
-    busy = true
+  function heartbeat() {
+    const at = Date.now()
+    if (heartbeatAt && at >= heartbeatAt && at - heartbeatAt < 5000) return
+    const target = path.join(stateDir, 'heartbeat.json')
     try {
-      await handleControl()
-      const files = listCmdFiles()
-      for (const f of files) {
-        if (stopped) break
-        if (state.processed.includes(f)) {
-          // 之前已经成功投递但没来得及归档（例如崩溃）：补归档，不重复投递（requestId 也会去重）。
-          try { fs.renameSync(path.join(inboxDir, f), path.join(deliveredDir, f)) } catch { /* ignore */ }
-          continue
+      fs.writeFileSync(target + '.tmp', JSON.stringify({ at, version: 2, instanceId }), 'utf8')
+      fs.renameSync(target + '.tmp', target)
+      heartbeatAt = at
+    } catch { /* retry next tick, without delaying commands */ }
+  }
+
+  function scan() {
+    if (stopped) return
+    heartbeat()
+    try {
+      for (const file of fs.readdirSync(cancelDir)) if (validName(file)) consumeCancelFlag(file)
+      handleControl()
+      for (const file of listCmdFiles()) accept(file)
+      for (const job of jobs.values()) {
+        if ((job.phase === 'queued' || job.phase === 'preparing') && Date.now() >= job.expiresAt) {
+          rejectJob(job, '这条指令已过期，请重新说一次。', skippedDir)
+        } else if (job.phase === 'submitted' && !activeTurn && Date.now() - job.submittedAt >= startLimit) {
+          // The plugin may be alive even though the host never starts this turn.
+          // Never automatically resubmit an accepted prompt in this state.
+          cancelHost(job.sessionId)
+          rejectJob(job, '未收到会话开始信号，已请求停止，请检查 DSH。')
         }
-        await handleFile(f)
       }
-    } catch (e) {
-      log('scan error: ' + (e?.stack || e))
-    } finally {
-      busy = false
-    }
+      if (current || resetting || cancellingHost || !jobs.size) return
+      const next = jobs.values().next().value
+      if (Date.now() < next.retryAt) return
+      void dispatch(next).catch((e) => {
+        log('dispatch failed: ' + e.message)
+        rejectJob(next, '指令处理失败，请重试。')
+      })
+    } catch (e) { log('scan error: ' + (e?.message || e)) }
   }
 
   // ---- fast-eye shadow prototype (read-only): 10Hz latest-frame + direct deepseek-flash action ----
@@ -2116,40 +2233,57 @@ export async function apply(ctx, rawConfig) {
 
   // 手动控制通道（可选）：往 data\voice-bridge\control.json 写 {"action":"cancel"} 可取消
   // 语音会话当前卡住的那一轮；写 {"action":"new-session"} 则下次指令时新建一个「语音助手」会话。
-  async function handleControl() {
+  function handleControl() {
     const cf = path.join(stateDir, 'control.json')
     if (!fs.existsSync(cf)) return
     let rec
-    try { rec = JSON.parse(fs.readFileSync(cf, 'utf8')) } catch { return }
-    try { fs.renameSync(cf, path.join(stateDir, `control.done.${Date.now()}.json`)) } catch { /* ignore */ }
-    if (rec?.action === 'cancel' && state.sessionId) {
-      try {
-        await ctx.sessionController.cancel({ sessionId: state.sessionId })
-        log('control: cancel requested for ' + state.sessionId)
-      } catch (e) { log('control cancel failed: ' + e.message) }
+    try {
+      rec = JSON.parse(fs.readFileSync(cf, 'utf8').replace(/^\uFEFF/, ''))
+      fs.renameSync(cf, path.join(stateDir, `control.done.${Date.now()}.${randomUUID()}.json`))
+    } catch { return } // partial write or already claimed
+    if (rec?.action === 'cancel') {
+      if (rec.file != null) cancelFile(rec.file)
+      else if (current) cancelFile(current.file)
+      else if (jobs.size) cancelFile(jobs.keys().next().value)
+      else {
+        const pending = listCmdFiles().find((name) => !state.processed.includes(name) && !state.skipped.includes(name))
+        if (pending) cancelFile(pending)
+        else cancelHost(state.sessionId)
+      }
     } else if (rec?.action === 'new-session') {
-      const oldId = state.sessionId
-      log('control: forgot sessionId ' + state.sessionId + ' (next command creates a fresh one)')
-      state.sessionId = null
-      state.workspaceId = null
-      saveState()
-      if (oldId) {
-        try {
-          await ctx.workspaceRegistry.archiveSession(oldId, { stopActivity: true })
-          log('control: archived old voice session ' + oldId)
-        } catch (e) { log('control: archive old session failed: ' + e.message) }
+      if (current) cancelFile(current.file)
+      recentApp = null
+      if (!resetting) {
+        resetting = true
+        Promise.resolve(creatingSession).catch(() => {}).then(async () => {
+          if (stopped) return
+          const oldId = state.sessionId
+          state.sessionId = null
+          state.workspaceId = null
+          cancelledTurn = null
+          saveState()
+          if (oldId) await ctx.workspaceRegistry.archiveSession(oldId, { stopActivity: true })
+        })
+          .catch((e) => log('control: archive old session failed: ' + e.message))
+          .finally(() => { resetting = false })
       }
     } else if (rec?.action === 'fast-eye') {
-      await runFastEyeShadow(rec)
+      void runFastEyeShadow(rec).catch((e) => log('fast-eye shadow failed: ' + e.message))
     }
   }
 
   ctx.effect(() => {
-    const timer = setInterval(() => { scan().catch((e) => log('scan threw: ' + e)) }, Math.max(200, Number(config.pollMs) || 800))
-    return () => { stopped = true; clearInterval(timer) }
+    const timer = setInterval(scan, Math.max(50, Number(config.pollMs) || 100))
+    return () => {
+      stopped = true
+      clearInterval(timer)
+      // HMR can start the next apply() immediately. Seal queued and preparing
+      // files synchronously, before that instance has a chance to scan them.
+      for (const file of [...jobs.keys()]) cancelFile(file)
+    }
   }, 'voice-bridge: inbox poll timer')
 
   log('voice-wake-bridge ready (inbox=' + inboxDir + ')')
   // 立即扫一次，不用等第一个 poll 周期。
-  scan().catch((e) => log('initial scan threw: ' + e))
+  scan()
 }

@@ -18,7 +18,7 @@ internal sealed class ReplySpeaker
     private readonly string _rate;
     private readonly string _helper;
     private readonly string _cacheDir;
-    private readonly string _python;
+    private string _python;
 
     public ReplySpeaker(string voice, string rate, string helper, string cacheDir, string python)
     {
@@ -78,6 +78,10 @@ internal sealed class ReplySpeaker
     {
         var sentences = SplitSentences(text);
         if (sentences.Count == 0) return;
+        // No Python probe at startup or when the bridge supplies a ready-to-play WAV.
+        _python = await Task.Run(() => FindPython(_python), ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (_python.Length == 0) throw new InvalidOperationException("Edge 备用语音不可用");
 
         Task<string>? pending = SynthAsync(sentences[0], ct);
         for (int i = 0; i < sentences.Count; i++)
@@ -116,7 +120,8 @@ internal sealed class ReplySpeaker
         };
         psi.ArgumentList.Add(_helper);
         psi.ArgumentList.Add("--voice"); psi.ArgumentList.Add(_voice);
-        psi.ArgumentList.Add("--rate"); psi.ArgumentList.Add(_rate);
+        // argparse otherwise treats a slower rate such as -10% as another flag.
+        psi.ArgumentList.Add("--rate=" + _rate);
         psi.ArgumentList.Add("--text-file"); psi.ArgumentList.Add(txt);
         psi.ArgumentList.Add("--out"); psi.ArgumentList.Add(mp3);
 
@@ -151,7 +156,11 @@ internal sealed class ReplySpeaker
         using (var reader = new AudioFileReader(mp3))
         using (var output = new WaveOutEvent())
         {
-            output.PlaybackStopped += (_, e) => tcs.TrySetResult(e.Exception == null);
+            output.PlaybackStopped += (_, e) =>
+            {
+                if (e.Exception != null) tcs.TrySetException(e.Exception);
+                else tcs.TrySetResult(true);
+            };
             output.Init(reader);
             using (ct.Register(() => { try { output.Stop(); } catch { } tcs.TrySetCanceled(); }))
             {
