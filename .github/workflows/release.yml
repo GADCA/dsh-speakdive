@@ -3,7 +3,7 @@ name: Release Windows client
 on:
   push:
     branches: [main]
-    paths: ['src/VoiceWake/VoiceWake.csproj']
+    paths: ['src/VoiceWake/VoiceWake.csproj', '.github/workflows/release.yml']
   workflow_dispatch:
 
 permissions:
@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
+      source: ${{ steps.version.outputs.source }}
+      recovery: ${{ steps.version.outputs.recovery }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,6 +34,7 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
         run: |
+          $source = $env:GITHUB_SHA
           $project = 'src/VoiceWake/VoiceWake.csproj'
           $version = ([xml](Get-Content -Raw $project)).Project.PropertyGroup.Version
           if ($version -cnotmatch '^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$') {
@@ -46,9 +49,19 @@ jobs:
               $xml = git show "$($env:BEFORE):$project" | Out-String
               if ($LASTEXITCODE) { throw 'Unable to read the previous project version.' }
               $previous = ([xml]$xml).Project.PropertyGroup.Version
-              if ($previous -eq $version) { Write-Host 'Version unchanged.'; return }
+              if ($previous -eq $version) {
+                # A workflow-only fix can resume the previous main commit's draft.
+                $paths = @(git diff --name-only $env:BEFORE $env:GITHUB_SHA)
+                if ($LASTEXITCODE -or $paths.Count -ne 1 -or $paths[0] -ne '.github/workflows/release.yml') { return }
+                $source = git log -1 --format=%H $env:BEFORE -- . ':(exclude).github/workflows/release.yml'
+                if ($LASTEXITCODE -or $source -notmatch '^[a-f0-9]{40}$') { throw 'Missing release commit.' }
+                "recovery=true" >> $env:GITHUB_OUTPUT
+                git checkout --detach $source
+                if ($LASTEXITCODE) { throw 'Cannot restore the exact source of the draft.' }
+              }
             }
           }
+          "source=$source" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - uses: actions/setup-dotnet@v4
@@ -121,6 +134,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
+          SOURCE: ${{ needs.build.outputs.source }}
+          RECOVERY: ${{ needs.build.outputs.recovery }}
         run: |
           $tag = "v$env:VERSION"
           $repo = "repos/$env:GH_REPO"
@@ -141,47 +156,46 @@ jobs:
             if ($part.size -ne $record.assetSize -or $part.sha -ne $record.assetSha256) { throw "Invalid package: $($record.asset)" }
           }
 
-          function Get-ReleaseDraft {
-            $filter = '.[] | select(.tag_name == "' + $tag + '") | {id,draft,target_commitish} | @json'
-            $matchesForTag = @(gh api --paginate "$repo/releases?per_page=100" --jq $filter)
-            if ($LASTEXITCODE -or $matchesForTag.Count -gt 1) { throw "Cannot identify a unique release for $tag." }
-            if ($matchesForTag.Count -eq 0) { return }
-            $draft = $matchesForTag[0] | ConvertFrom-Json
-            if (-not $draft.draft) { throw "Release $tag is already published. Bump the project version." }
-            if ($draft.target_commitish -ne $env:GITHUB_SHA) { throw 'Draft belongs to another commit.' }
-            return $draft
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'User-Agent' = 'speakdive-release' }
+          $api = "https://api.github.com/$repo"
+          $all = Invoke-RestMethod -Uri "$api/releases?per_page=100" -Headers $headers
+          $list = @($all | Where-Object { $_.tag_name -ceq $tag })
+          if ($list.Count -gt 1) { throw 'More than one matching release.' }
+          $draft = $list | Select-Object -First 1
+          if ($env:RECOVERY -and (!$draft -or !$draft.draft)) { Write-Host 'No pending draft to recover.'; return }
+          if ($draft -and (!$draft.draft -or $draft.target_commitish -ne $env:SOURCE)) { throw 'Already published or a different source commit.' }
+          $refs = Invoke-RestMethod -Uri "$api/git/matching-refs/tags/$tag" -Headers $headers
+          if ($refs | Where-Object { $_.ref -ceq "refs/tags/$tag" -and $_.object.sha -ne $env:SOURCE }) { throw 'Tag belongs to a different commit.' }
+          if (!$draft) {
+            $body = @{ tag_name = $tag; target_commitish = $env:SOURCE; name = "dsh-speakdive $tag"; draft = $true; generate_release_notes = $true }
+            $draft = Invoke-RestMethod -Method Post -Uri "$api/releases" -Headers $headers -ContentType application/json -Body ($body | ConvertTo-Json)
           }
-
-          function Get-VerifiedAssets([long]$Id) {
-            $rows = @(gh api --paginate "$repo/releases/$Id/assets?per_page=100" --jq '.[] | {name,size,state,digest} | @json')
-            if ($LASTEXITCODE) { throw 'Unable to inspect draft assets.' }
-            foreach ($row in $rows) {
-              $remote = $row | ConvertFrom-Json
-              $match = $local[$remote.name]
-              if (-not $match -or $remote.state -ne 'uploaded' -or $remote.size -ne $match.size -or
-                  $remote.digest -ne "sha256:$($match.sha)") { throw "Unexpected or mismatched draft asset: $($remote.name)" }
-              $remote.name
-            }
+          if (!$draft.id -or !$draft.draft -or $draft.tag_name -cne $tag -or $draft.target_commitish -ne $env:SOURCE) { throw 'Unexpected draft.' }
+          $id = [long]$draft.id
+          function Test-ReleaseAsset($Remote) {
+            $match = $local[$Remote.name]
+            if (!$match -or $Remote.state -ne 'uploaded' -or $Remote.size -ne $match.size -or
+                $Remote.digest -ne "sha256:$($match.sha)") { throw "Unverified asset: $($Remote.name)" }
           }
-
-          $draft = Get-ReleaseDraft
-          $refs = @(gh api "$repo/git/matching-refs/tags/$tag" --jq ('.[] | select(.ref == "refs/tags/' + $tag + '") | .object.sha'))
-          if ($LASTEXITCODE -or ($refs.Count -gt 0 -and $refs[0] -ne $env:GITHUB_SHA)) { throw "Cannot confirm tag $tag for this commit." }
-          if (-not $draft) {
-            gh api "$repo/releases" --method POST -f "tag_name=$tag" -f "target_commitish=$env:GITHUB_SHA" -f "name=dsh-speakdive $tag" -F draft=true -F generate_release_notes=true --silent
-            if ($LASTEXITCODE) { throw 'Creating draft failed.' }
-            $draft = Get-ReleaseDraft
-            if (-not $draft) { throw 'Draft not found.' }
+          # Upload by the ID returned by GitHub, never a tag resolved via an eventually consistent listing.
+          $present = @{}
+          foreach ($remote in $draft.assets) { Test-ReleaseAsset $remote; $present[$remote.name] = $true }
+          foreach ($file in $files) {
+            if ($present[$file.Name]) { continue }
+            $uri = "https://uploads.github.com/$repo/releases/$id/assets?name=" + [Uri]::EscapeDataString($file.Name)
+            $remote = Invoke-RestMethod -Uri $uri -Method Post -Headers $headers -InFile $file.FullName -ContentType 'application/octet-stream'
+            Test-ReleaseAsset $remote
+            Write-Host "Verified $($file.Name)"
           }
-          # A retry may resume this exact draft, but never replaces an asset or a published release.
-          $present = @(Get-VerifiedAssets $draft.id)
-          $upload = @($files | Where-Object { $_.Name -cnotin $present } | ForEach-Object { $_.FullName })
-          if ($upload.Count) {
-            gh release upload $tag @upload
-            if ($LASTEXITCODE) { throw 'Upload failed. The incomplete draft remains private.' }
+          for ($i = 0; $i -lt 6; $i++) {
+            $check = Invoke-RestMethod -Uri "$api/releases/$id" -Headers $headers
+            if (!$check.draft -or $check.tag_name -cne $tag -or $check.target_commitish -ne $env:SOURCE) { throw 'Draft changed during upload.' }
+            if ($check.assets.Count -eq $expected.Count) { break }
+            Start-Sleep -Seconds 3
           }
-          $verified = @(Get-VerifiedAssets $draft.id)
-          if (Compare-Object $expected $verified -CaseSensitive) { throw 'Draft is incomplete.' }
-          if ((Get-ReleaseDraft).id -ne $draft.id) { throw 'Release changed before publication.' }
-          gh api "$repo/releases/$($draft.id)" --method PATCH -F draft=false -f make_latest=true --jq .html_url
-          if ($LASTEXITCODE) { throw 'Publishing the verified draft failed.' }
+          if (Compare-Object $expected $check.assets.name -CaseSensitive) { throw 'Draft is incomplete.' }
+          foreach ($remote in $check.assets) { Test-ReleaseAsset $remote }
+          $body = @{draft = $false; make_latest = 'true'} | ConvertTo-Json
+          $release = Invoke-RestMethod -Uri "$api/releases/$id" -Method Patch -Headers $headers -ContentType application/json -Body $body
+          if ($release.draft -or $release.tag_name -cne $tag) { throw 'Publication failed.' }
+          Write-Host $release.html_url
