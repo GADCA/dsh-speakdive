@@ -30,14 +30,20 @@ internal sealed class CapsuleRenderer : IDisposable
     };
     private readonly Bitmap _measure = new(1, 1);
     private readonly LightOrb _orb = new();
-    private Bitmap? _shell;
-    private int[] _shadow = Array.Empty<int>();
-    private float _shellWidth;
+    private readonly CapsuleGlow _glow = new();
     private CapsuleContent _content;
     private string _line = "";
     private string _sub = "";
     public float DesiredWidth { get; private set; } = 300;
     public float CurrentWidth { get; set; } = 300;
+    public static float MotionRate(CapsuleState state, float level) => state switch
+    {
+        CapsuleState.Listen => .96f + level * 1.15f,
+        CapsuleState.Work or CapsuleState.Submit => 1.54f,
+        CapsuleState.Reply => 1.03f,
+        CapsuleState.Notice => .68f,
+        _ => 1.23f
+    };
     public RectangleF StopArea => new(Center + CurrentWidth / 2 - 52, Mid - 21, 42, 42);
     public bool OnBody(PointF point)
     {
@@ -73,35 +79,22 @@ internal sealed class CapsuleRenderer : IDisposable
         }
     }
 
-    public void Paint(Bitmap target, float time, float energy, ReadOnlySpan<float> levels, bool hot, float reveal = 1)
+    public void Paint(Bitmap target, float time, float energy, ReadOnlySpan<float> levels, bool hot, float reveal = 1,
+        bool reducedMotion = false)
     {
         float scale = target.Width / (float)Width;
+        float left = Center - CurrentWidth / 2, top = Mid - Radius;
+        var bounds = new RectangleF(left, top, CurrentWidth, Radius * 2);
+        float intensity = _content.State switch
+        {
+            CapsuleState.Notice => .64f, CapsuleState.Reply => .91f, CapsuleState.Work => 1.12f, _ => 1f
+        };
+        _glow.Paint(target, bounds, scale, time, Math.Clamp(energy, 0, 1), reducedMotion ? .4f : intensity);
         using var g = Graphics.FromImage(target);
-        g.Clear(Color.Transparent);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        float left = Center - CurrentWidth / 2, top = Mid - Radius;
-        var bounds = new RectangleF(left, top, CurrentWidth, Radius * 2);
-
-        // The translucent rim and ambient shadow are cached at the monitor's native resolution.
-        if (_shell == null || _shell.Size != target.Size || _shellWidth != CurrentWidth)
-        {
-            if (_shell == null || _shell.Size != target.Size)
-            {
-                _shell?.Dispose();
-                _shell = new Bitmap(target.Width, target.Height, PixelFormat.Format32bppPArgb);
-            }
-            DrawShadow(_shell, bounds, scale);
-            using var glass = Graphics.FromImage(_shell);
-            glass.ScaleTransform(scale, scale);
-            glass.SmoothingMode = SmoothingMode.AntiAlias;
-            DrawGlass(glass, bounds);
-            _shellWidth = CurrentWidth;
-        }
-        g.DrawImageUnscaled(_shell, 0, 0);
         g.ScaleTransform(scale, scale);
-        DrawGlint(g, bounds, time);
         float r = 21.7f + 0.52f * MathF.Sin(time * 1.9f) + energy * 1.55f;
         _orb.Draw(g, left + 37, Mid - .85f * MathF.Sin(time * 1.6f), r, time, scale);
 
@@ -119,79 +112,6 @@ internal sealed class CapsuleRenderer : IDisposable
         }
         g.DrawString(_sub, _caption, muted, new RectangleF(x, y + 3, space, 20), _format);
         if (_content.HasStop) DrawButton(g, hot);
-    }
-
-    private void DrawShadow(Bitmap surface, RectangleF box, float scale)
-    {
-        // Sample continuous distance to the capsule. Unlike stretched gradient brushes this
-        // has no seams on the end caps, even on a black desktop at fractional DPI.
-        int w = surface.Width, h = surface.Height;
-        if (_shadow.Length != w * h) _shadow = new int[w * h];
-        float half = box.Width / 2 - Radius;
-        for (int y = 0; y < h; y++)
-        {
-            float v = (y + .5f) / scale - Mid;
-            for (int x = 0; x < w; x++)
-            {
-                float u = (x + .5f) / scale - Center;
-                float dx = Math.Max(0, Math.Abs(u) - half);
-                float d = MathF.Sqrt(dx * dx + v * v) - Radius;
-                int i = y * w + x;
-                if (d < -1 || d >= 31) { _shadow[i] = 0; continue; }
-                float elevation = Math.Clamp(v / Radius, -1, 1);
-                float shadow = (.105f + elevation * .073f) * MathF.Exp(-d * d / 272f);
-                float halo = (.145f + .07f * Math.Clamp(-u / half, -1f, 1f)) * MathF.Exp(-d * d / 88f);
-                float contact = .105f * MathF.Exp(-d * d / 7f);
-                float blue = halo + contact;
-                float fade = Math.Clamp((31 - d) * .15f, 0, 1);
-                int Pack(float a) => (int)MathF.Round(a * fade);
-                _shadow[i] = Pack(255 * (blue + shadow)) << 24
-                           | Pack(43 * blue + 22 * shadow) << 16
-                           | Pack(164 * blue + 57 * shadow) << 8
-                           | Pack(255 * blue + 119 * shadow);
-            }
-        }
-        var data = surface.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
-        try { Marshal.Copy(_shadow, 0, data.Scan0, _shadow.Length); }
-        finally { surface.UnlockBits(data); }
-    }
-
-    private static void DrawGlass(Graphics g, RectangleF box)
-    {
-        using var outline = Rounded(box, Radius);
-        using var glass = new LinearGradientBrush(box, Color.White, Color.FromArgb(237, 246, 255), 87f)
-        {
-            InterpolationColors = new ColorBlend
-            {
-                Colors = new[] { Color.FromArgb(228, 245, 255), Color.White, Color.FromArgb(249, 252, 255), Color.FromArgb(223, 239, 255) },
-                Positions = new[] { 0f, .22f, .67f, 1f }
-            }
-        };
-        g.FillPath(glass, outline);
-        using var edge = new Pen(Color.FromArgb(150, 106, 176, 244), 1.15f);
-        g.DrawPath(edge, outline);
-        box.Inflate(-1.25f, -1.25f);
-        using var inner = Rounded(box, Radius - 1.25f);
-        using var white = new Pen(Color.FromArgb(220, 255, 255, 255), 1.6f);
-        g.DrawPath(white, inner);
-    }
-
-    private static void DrawGlint(Graphics g, RectangleF box, float time)
-    {
-        // A narrow reflection slides along the boundary. The text plane stays still.
-        using var path = Rounded(box, Radius);
-        float center = .5f + .32f * MathF.Sin(.87f * time);
-        using var light = new LinearGradientBrush(RectangleF.Inflate(box, 4, 4), Color.White, Color.White, 6f)
-        {
-            InterpolationColors = new ColorBlend
-            {
-                Colors = new[] { Color.Transparent, Color.Transparent, Color.FromArgb(195, 90, 193, 255),
-                    Color.White, Color.FromArgb(180, 124, 210, 255), Color.Transparent, Color.Transparent },
-                Positions = new[] { 0f, center - .17f, center - .07f, center, center + .07f, center + .17f, 1f }
-            }
-        };
-        using var shine = new Pen(light, 2.25f);
-        g.DrawPath(shine, path);
     }
 
     private static void DrawLevels(Graphics g, ReadOnlySpan<float> levels, float x, float cy, float opacity)
@@ -239,7 +159,6 @@ internal sealed class CapsuleRenderer : IDisposable
 
     public void Dispose()
     {
-        _shell?.Dispose();
         _measure.Dispose();
         _orb.Dispose();
         _title.Dispose();

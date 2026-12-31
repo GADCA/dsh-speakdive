@@ -135,6 +135,9 @@ internal sealed class OverlayForm : Form
     public void ShowReply(string text, bool spoken = true)
         => UpdateContent(new(CapsuleState.Reply, text, spoken ? "正在播报 · 点击查看全文" : "点击查看全文"));
 
+    public void ShowPreviewReply() =>
+        UpdateContent(new(CapsuleState.Reply, "下午有雨，出门记得带伞。", "效果预览 · 点击结束"));
+
     public void FadeOut() { _hiding = true; _hideAt = 0; }
 
     private void UpdateContent(CapsuleContent next, int duration = 0)
@@ -199,10 +202,10 @@ internal sealed class OverlayForm : Form
         _renderer.CurrentWidth = _reduce || Math.Abs(delta) < .7f
             ? _renderer.DesiredWidth : _renderer.CurrentWidth + delta * (1 - MathF.Exp(-dt * 19));
         if (!_reduce)
-            _phase += dt * (_content.State == CapsuleState.Work ? 1.65f : 1.05f + _level * 1.2f);
+            _phase += dt * CapsuleRenderer.MotionRate(_content.State, _level);
         EnsureCanvas();
         float reveal = _reduce ? 1 : Math.Clamp((now - _changed) / 140f, .15f, 1);
-        _renderer.Paint(_canvas!, _phase, _reduce ? 0 : _level, _levels, _hot, reveal);
+        _renderer.Paint(_canvas!, _phase, _reduce ? 0 : _level, _levels, _hot, reveal, _reduce);
         var pos = new POINT { X = Left, Y = _workArea.Bottom - Height + (int)((1 - _opacity) * 5 * ScaleFactor) };
         var size = new SIZE { CX = Width, CY = Height };
         var origin = new POINT();

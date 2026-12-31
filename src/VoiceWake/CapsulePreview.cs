@@ -5,7 +5,10 @@ namespace VoiceWake;
 /// <summary>Preview paths never construct TrayContext, touch DSH, start WASAPI or play audio.</summary>
 internal static class CapsulePreview
 {
-    public static void Export(string folder, bool animation)
+    internal static float SampleLevel(float t) =>
+        .08f + .82f * MathF.Abs(MathF.Sin(t * 12) * MathF.Cos(t * 3));
+
+    public static void Export(string folder, bool animation, bool dark)
     {
         Directory.CreateDirectory(folder);
         using var renderer = new CapsuleRenderer();
@@ -21,23 +24,31 @@ internal static class CapsulePreview
             if (settle) renderer.CurrentWidth = renderer.DesiredWidth;
             else renderer.CurrentWidth += (renderer.DesiredWidth - renderer.CurrentWidth) * .58f;
             renderer.Paint(canvas, t, energy, levels, false);
-            using (var g = Graphics.FromImage(preview))
+            void Composite(string suffix, Color desktop)
             {
-                g.Clear(Color.FromArgb(246, 249, 253));
+                using var g = Graphics.FromImage(preview);
+                g.Clear(desktop);
                 g.DrawImageUnscaled(canvas, 0, 0);
+                preview.Save(Path.Combine(folder, name + suffix + ".png"), ImageFormat.Png);
             }
-            preview.Save(Path.Combine(folder, name + ".png"), ImageFormat.Png);
+            var night = Color.FromArgb(11, 19, 37);
+            Composite("", !settle && dark ? night : Color.FromArgb(246, 249, 253));
+            if (settle) Composite("-dark", night);
         }
         Frame("capsule-work", work, 1.8f, 0);
         Frame("capsule-reply", reply, 4.1f, 0);
         Frame("capsule-listen", listen, 0, .65f);
         if (!animation) return;
+        float phase = 0;
         for (int i = 0; i < 144; ++i)
         {
             float t = i / 24f;
             for (int j = 0; j < levels.Length; j++)
-                levels[j] = .08f + .82f * MathF.Abs(MathF.Sin((t - j * .05f) * 12) * MathF.Cos((t - j * .05f) * 3));
-            Frame($"frame-{i:D3}", i < 48 ? listen : i < 96 ? work : reply, t * 1.35f, i < 48 ? levels[^1] : 0, false);
+                levels[j] = SampleLevel(t - (levels.Length - 1 - j) * .05f);
+            var state = i < 48 ? listen : i < 96 ? work : reply;
+            float energy = i < 48 ? levels[^1] : 0;
+            Frame($"frame-{i:D3}", state, phase, energy, false);
+            phase += CapsuleRenderer.MotionRate(state.State, energy) / 24;
         }
     }
 
@@ -47,12 +58,7 @@ internal static class CapsulePreview
         var sampleClock = System.Diagnostics.Stopwatch.StartNew();
         using var overlay = new OverlayForm(new AppSettings())
         {
-            // Only the standalone demo has a synthetic meter. The tray uses VoiceEngine.InputLevel.
-            LevelSource = () =>
-            {
-                float t = (float)sampleClock.Elapsed.TotalSeconds;
-                return .08f + .82f * MathF.Abs(MathF.Sin(t * 12) * MathF.Cos(t * 3));
-            },
+            LevelSource = () => SampleLevel((float)sampleClock.Elapsed.TotalSeconds),
         };
         using var timer = new System.Windows.Forms.Timer { Interval = 2100 };
         overlay.StopRequested += () => Application.ExitThread();
@@ -65,7 +71,7 @@ internal static class CapsulePreview
             switch (++step)
             {
                 case 1: overlay.ShowWorking(2, "正在查资料", "正在查看天气预报"); break;
-                case 2: overlay.ShowReply("下午有雨，出门记得带伞。", false); break;
+                case 2: overlay.ShowPreviewReply(); break;
                 case 3: overlay.ShowNotice("预览结束", "未开启麦克风或操作电脑", 1500); break;
                 default: Application.ExitThread(); break;
             }

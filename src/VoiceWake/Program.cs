@@ -36,7 +36,7 @@ internal static class Program
         if (dump >= 0)
         {
             if (dump + 1 >= args.Length) { Environment.ExitCode = 2; return; }
-            CapsulePreview.Export(args[dump + 1], args.Contains("--frames"));
+            CapsulePreview.Export(args[dump + 1], args.Contains("--frames"), args.Contains("--dark"));
             return;
         }
         if (args.Contains("--preview")) { CapsulePreview.Show(); return; }

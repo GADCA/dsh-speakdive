@@ -35,9 +35,9 @@ dsh-speakdive 是一个 Windows 桌面语音助手。VoiceWake 在本机唤醒�
 | ![实时音量与转写](docs/images/capsule-listen.png) | ![当前动作与步骤](docs/images/capsule-work.png) | ![回复摘要与全文入口](docs/images/capsule-reply.png) |
 | 看波形确认麦克风收到声音 | 看当前在做什么，随时停止 | 点正文查看完整回复 |
 
-蓝白悬浮窗默认出现在当前窗口所在的显示器上。收音时波形跟随实际麦克风电平，工作时直接显示当前步骤。需要减少动画或固定到主屏，可在托盘设置里调整。
+收音时，胶囊背后的蓝白光带随音量展开，波形显示麦克风电平。执行任务时光带加快，回复时放缓。悬浮窗默认跟随当前窗口所在的显示器，可以在托盘设置里开启「减少动效」或固定到主屏。
 
-安装 **1.3.0 稳定版**后，可以在仓库根目录用 PowerShell 运行 `& .\dist\VoiceWake\VoiceWake.exe --preview`，用示例数据预览胶囊，不开启麦克风。详见[版本说明与验证记录](docs/TESTING.md)。
+在 **1.3.1** 中，右键托盘图标，选择「预览悬浮窗」即可用示例音量查看三个阶段。也可以在仓库根目录用 PowerShell 运行 `& .\dist\VoiceWake\VoiceWake.exe --preview`，单独预览时不会开启麦克风。详见[版本说明与验证记录](docs/TESTING.md)。
 
 > **本页对应文件协议 v2，客户端与语音桥需要配套更新。** [自定义索引](docs/market/index.json) 固定在旧提交 `3ba917d`，要求 DSH `^0.3.0-rc.2`。请勿将该索引中的旧插件或不带 v2 标记的旧预编译包与当前源码混用。使用同一份仓库里的本地插件，按[安装说明](docs/SETUP.md#2-安装-voicewake)核验两端版本。
 

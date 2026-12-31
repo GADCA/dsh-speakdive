@@ -34,6 +34,7 @@ internal sealed partial class TrayContext : ApplicationContext
     private bool _assistantWorking;
     private bool _continuous;
     private int _previewId;
+    private long _previewStart;
     private bool _previewing;
     private Form? _reader;
     private SettingsForm? _preferences;
@@ -45,9 +46,13 @@ internal sealed partial class TrayContext : ApplicationContext
         _settings.Validate();
         _ = _ui.Handle;
         _engine = new VoiceEngine(_settings);
-        _overlay = new OverlayForm(_settings) { LevelSource = () => _engine.InputLevel };
+        _overlay = new OverlayForm(_settings)
+        {
+            LevelSource = () => _previewing ? CapsulePreview.SampleLevel((Environment.TickCount64 - _previewStart) / 1000f)
+                                             : _engine.InputLevel
+        };
         _overlay.StopRequested += StopInteraction;
-        _overlay.ReadRequested += ShowLastReply;
+        _overlay.ReadRequested += () => { if (_previewing) StopInteraction(); else ShowLastReply(); };
 
         _pauseItem.Click += (_, _) =>
         {
@@ -577,12 +582,16 @@ internal sealed partial class TrayContext : ApplicationContext
     {
         if (_assistantWorking || _replySpeaking || _followUpPending || _engine.State is EngineState.Woken or EngineState.Recognizing) return;
         int id = ++_previewId;
+        _previewStart = Environment.TickCount64;
         _previewing = true;
         _overlay.ShowListening("");
         _overlay.ShowPartial("帮我打开浏览器，查一下天气");
         await Task.Delay(2300);
         if (_exiting || id != _previewId) return;
         _overlay.ShowWorking(2, "正在查资料", "正在查看天气预报");
+        await Task.Delay(2300);
+        if (_exiting || id != _previewId) return;
+        _overlay.ShowPreviewReply();
         await Task.Delay(2300);
         if (_exiting || id != _previewId) return;
         _overlay.ShowNotice("预览结束", "没有执行任何指令", 1500);

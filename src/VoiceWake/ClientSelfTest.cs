@@ -1,4 +1,5 @@
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace VoiceWake;
@@ -93,21 +94,8 @@ internal static class ClientSelfTest
             Post("last-delivery", new { file = e, status = "delivered" });
             Post("heartbeat", new { at = now, version = 2, instanceId = "second" });
             Check(client.Poll(now + 7200)?.state == "error" && client.Active == null, "host restart releases work");
-            using var renderer = new CapsuleRenderer();
-            renderer.SetContent(new(CapsuleState.Listen, new string('字', 180) + "天气", "正在听"));
-            renderer.CurrentWidth = renderer.DesiredWidth;
-            var levels = new float[] { .1f, .8f, .2f, .5f, .8f, .5f, .2f, .7f };
             foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f })
-            {
-                using var bitmap = new Bitmap((int)(scale * CapsuleRenderer.Width), (int)(scale * CapsuleRenderer.Height), PixelFormat.Format32bppPArgb);
-                var x = (int)((CapsuleRenderer.Width / 2 - renderer.CurrentWidth / 2 + 37) * scale);
-                int y = (int)(71 * scale);
-                renderer.Paint(bitmap, 0, .4f, levels, false);
-                Check(bitmap.GetPixel(0, 0).A == 0 && bitmap.GetPixel(x, y).A == 255, $"premultiplied layer {scale}");
-                Color p = bitmap.GetPixel(x, y);
-                renderer.Paint(bitmap, 1.5f, .4f, levels, true);
-                Check(bitmap.GetPixel(x, y) != p, $"animated orb {scale}");
-            }
+                CheckCapsule(scale, Check);
             Console.WriteLine($"client: {passed} passed");
             return 0;
         }
@@ -117,5 +105,74 @@ internal static class ClientSelfTest
             Environment.SetEnvironmentVariable("VOICEWAKE_ROOT", originalRoot);
             dir.Delete(recursive: true);
         }
+    }
+
+    private static void CheckCapsule(float scale, Action<bool, string> check)
+    {
+        const float mid = 71, radius = 37, center = CapsuleRenderer.Width / 2f;
+        int w = (int)(scale * CapsuleRenderer.Width), h = (int)(scale * CapsuleRenderer.Height);
+        var content = new CapsuleContent(CapsuleState.Listen, new string('字', 180) + "天气", "正在听");
+        float[] levels = [.1f, .8f, .2f, .5f, .8f, .5f, .2f, .7f];
+        using var bitmap = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+
+        // Fresh renderers give every sample the same initial history. Read the premultiplied
+        // pixels directly so a one-bit change in a nearly transparent pixel stays one bit.
+        (int[] Pixels, float HalfWidth) Frame(float time, float energy)
+        {
+            using var renderer = new CapsuleRenderer();
+            renderer.SetContent(content);
+            renderer.CurrentWidth = renderer.DesiredWidth;
+            renderer.Paint(bitmap, time, energy, levels, false);
+            var pixels = new int[w * h];
+            var data = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, bitmap.PixelFormat);
+            try { Marshal.Copy(data.Scan0, pixels, 0, pixels.Length); }
+            finally { bitmap.UnlockBits(data); }
+            int edge = 0;
+            for (int x = 0; x < w; x++) edge |= pixels[x] | pixels[(h - 1) * w + x];
+            for (int y = 0; y < h; y++) edge |= pixels[y * w] | pixels[y * w + w - 1];
+            check(edge == 0, $"transparent frame edges at {scale}, t={time}, energy={energy}");
+            return (pixels, renderer.CurrentWidth / 2);
+        }
+
+        var (start, half) = Frame(0, .15f);
+        var later = Frame(1.5f, .15f).Pixels;
+        var loud = Frame(0, .95f).Pixels;
+        check(start.AsSpan().SequenceEqual(Frame(0, .15f).Pixels), $"reproducible frame at {scale}");
+        int orb = (int)(mid * scale) * w + (int)((center - half + radius) * scale);
+        check((start[orb] >>> 24) == 255 && start[orb] != later[orb], $"opaque animated orb at {scale}");
+
+        static bool Changed(int a, int b)
+        {
+            for (int shift = 0; shift < 32; shift += 8)
+                if (Math.Abs(((a >> shift) & 255) - ((b >> shift) & 255)) >= 2) return true;
+            return false;
+        }
+
+        int area = 0, moving = 0, reacting = 0;
+        bool textStable = true;
+        for (int y = 0; y < h; y++)
+        {
+            float v = (y + .5f) / scale - mid;
+            for (int x = 0; x < w; x++)
+            {
+                float u = (x + .5f) / scale - center;
+                int i = y * w + x;
+                // Keep both lines still, excluding the orb, microphone bars and stop button.
+                if (Math.Abs(v) < 22 && u > -half + (v < 3 ? 72 : 115) && u < half - 60)
+                    textStable &= start[i] == later[i] && start[i] == loud[i];
+
+                // A 4–24 logical px band outside the capsule excludes the animated rim
+                // and the transparent fade-out. Scale the required coverage with the area.
+                float dx = Math.Max(0, Math.Abs(u) - half + radius);
+                float r2 = dx * dx + v * v;
+                if (r2 < (radius + 4) * (radius + 4) || r2 > (radius + 24) * (radius + 24)) continue;
+                area++;
+                if (Changed(start[i], later[i])) moving++;
+                if (Changed(start[i], loud[i])) reacting++;
+            }
+        }
+        check(moving > area / 10, $"animated outer glow at {scale}: {moving}/{area}");
+        check(reacting > area / 50, $"sound-reactive outer glow at {scale}: {reacting}/{area}");
+        check(textStable, $"steady text plane at {scale}");
     }
 }
