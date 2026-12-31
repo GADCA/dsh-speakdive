@@ -5,25 +5,24 @@ using System.Runtime.InteropServices;
 namespace VoiceWake;
 
 /// <summary>
-/// A strip of light wrapped around the capsule. Each pixel samples the closest point
-/// on the perimeter and its signed distance from the glass. Only the cross-sections
-/// of the strip animate; the mapping stays valid until the window changes size.
+/// White glass with a moving reflection confined to its bevel. Project the
+/// capsule onto an arc-length coordinate once per resize, then shade the rim.
+/// The drop shadow and the area behind text are independent of the animation.
 /// </summary>
 internal sealed class CapsuleGlow
 {
-    private readonly record struct Sample(int Pixel, int Section, float Distance, float Fade,
-        float Shade, float BaseLight, float Glass, float Lip, float Tint);
-    private readonly record struct Section(float Tide, float Sweep, float Fold, float Filament,
-        float Cyan, float Beam, float Crest, float Focus, float Orbit, float Flare, float Feather);
+    private readonly record struct Sample(int Pixel, int Section, float Glass, float Tint,
+        float Outline, float Bevel, float Lip, float Halo, float Shadow);
+    private readonly record struct Light(float Blue, float Cyan, float Reflection);
 
     private int[] _pixels = [];
     private Sample[] _map = [];
-    private Section[] _strip = [];
+    private Light[] _strip = [];
     private int _count, _sections;
     private Size _size;
-    private float _width, _aa;
+    private float _width;
     private float _lastTime, _lastVoice, _lastPower;
-    private const float Outer = 31f, Inner = 8f;
+    private const float ShadowExtent = 26, HaloExtent = 12, BevelExtent = 8;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float Unit(float x) => Math.Clamp(x, 0, 1);
@@ -36,12 +35,12 @@ internal sealed class CapsuleGlow
     private static float Glow(float x) => 1 / Sq(1 + x * x);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Color32(float r, float g, float b, float a)
-    {
-        float alpha = Unit(a) * 255;
-        return ((int)(alpha + .5f) << 24) | ((int)(alpha * Unit(r) + .5f) << 16)
-             | ((int)(alpha * Unit(g) + .5f) << 8) | (int)(alpha * Unit(b) + .5f);
-    }
+    private static int Color32(float r, float g, float b, float a) => Pack(r * a, g * a, b * a, a);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Pack(float r, float g, float b, float a) =>
+        ((int)(a * 255 + .5f) << 24) | ((int)(Unit(r) * 255 + .5f) << 16)
+        | ((int)(Unit(g) * 255 + .5f) << 8) | (int)(Unit(b) * 255 + .5f);
 
     private void Map(Size size, RectangleF box, float scale)
     {
@@ -49,8 +48,8 @@ internal sealed class CapsuleGlow
         if (_size != size)
         {
             _pixels = new int[w * h];
-            // At the widest supported capsule, the 39-DIP band fills ~54% of the canvas.
-            _map = new Sample[w * h * 56 / 100];
+            // Only the bevel and its immediate halo need to be repainted.
+            _map = new Sample[w * h * 28 / 100];
         }
         else Array.Clear(_pixels);
         _width = box.Width;
@@ -58,69 +57,63 @@ internal sealed class CapsuleGlow
         float radius = box.Height * .5f, half = box.Width * .5f - radius;
         float cx = box.Left + box.Width * .5f, cy = box.Top + radius;
         float perimeter = 4 * half + MathF.Tau * radius;
-        _sections = (int)MathF.Ceiling(perimeter * 3.5f);
-        if (_strip.Length < _sections) _strip = new Section[_sections + 512];
-        _aa = .55f / scale;
+        _sections = (int)MathF.Ceiling(perimeter * 1.5f);
+        if (_strip.Length < _sections) _strip = new Light[_sections + 512];
+        float aa = .5f / scale;
         _count = 0;
         for (int y = 0; y < h; ++y)
         {
             float v = (y + .5f) / scale - cy;
             float elevation = Math.Clamp(v / radius, -1, 1);
-            float tint = .022f + .102f * MathF.Pow(Unit((elevation + .04f) * 1.02f), 2)
-                              + .079f * Sq(Unit((-elevation - .43f) * 1.8f));
+            float tint = .014f + .068f * Sq(Unit(elevation + .06f)) + .024f * Sq(Unit(-elevation));
             int body = Color32(1 - tint, 1 - tint * .44f, 1, 1);
             for (int x = 0; x < w; ++x)
             {
                 float u = (x + .5f) / scale - cx;
                 float dx = MathF.Max(0, MathF.Abs(u) - half);
                 float d = MathF.Sqrt(dx * dx + v * v) - radius;
-                if (d >= Outer) continue;
+                if (d >= ShadowExtent) continue;
                 int index = y * w + x;
-                if (d <= -Inner) { _pixels[index] = body; continue; }
+                if (d <= -BevelExtent) { _pixels[index] = body; continue; }
+
+                // The soft neutral shadow falls below the glass. Its outer part is static.
+                float shadow = (.064f + .046f * elevation) * Glow((d - 1.7f) / 12.7f)
+                    * Unit((ShadowExtent - d) / 8);
+                if (d >= HaloExtent)
+                {
+                    _pixels[index] = Color32(.08f, .16f, .29f, shadow);
+                    continue;
+                }
                 // Zero at the top-left tangent, clockwise through the two semicircles.
                 float arc = dx == 0 ? (v < 0 ? half + u : 3 * half + MathF.PI * radius - u)
                     : u > 0 ? 2 * half + radius * (MathF.PI / 2 + MathF.Atan2(v, dx))
                     : perimeter - radius * (MathF.PI / 2 + MathF.Atan2(v, dx));
                 int section = Math.Min(_sections - 1, (int)(arc * _sections / perimeter));
-                float fade = Unit((Outer - d) / 11f);
-                float shade = (.088f + .062f * elevation) * Glow((d - 2) * .054f);
-                float baseLight = Glow(d * .16f);
                 float glass = Unit(.5f - d * scale);
-                float lip = Glow((d + 1.4f) / .96f);
-                if (_count == _map.Length) Array.Resize(ref _map, _map.Length + w * 8);
-                _map[_count++] = new Sample(index, section, d, fade * fade * (3 - 2 * fade),
-                    shade, baseLight, glass, lip, tint);
+                float outline = Glow((d + .24f) / (.43f + aa));
+                float bevel = Unit(1 + d / BevelExtent) * Glow((d + 3.1f) / 3.4f);
+                float lip = Glow((d + 1.32f) / (.54f + aa));
+                float halo = Glow(MathF.Max(0, d) / 6.5f) * Unit((HaloExtent - d) / 5);
+                if (_count == _map.Length) Array.Resize(ref _map, _map.Length + w * 4);
+                _map[_count++] = new Sample(index, section, glass, tint, outline, bevel, lip, halo, shadow);
             }
         }
     }
 
-    private void Animate(float t, float voice)
+    private void Animate(float time, float energy, float power)
     {
-        // Integer spatial frequencies meet at the seam. Two moving folds alternately
-        // dive behind the glass, leaving a thinner white filament on their lit faces.
+        // One broad light slides along the bevel, with a softer reflection opposite.
+        // Voice only changes the strength of the light, never the shape of the glass.
+        float strength = power * (.77f + .46f * energy + .06f * MathF.Sin(time * 1.7f));
         for (int i = 0; i < _sections; ++i)
         {
-            float p = i * (MathF.Tau / _sections);
-            float orbit = p + .37f - .98f * t;
-            float swell = MathF.Sin(2 * p - 1.86f * t + .54f * MathF.Sin(3 * p + .83f * t));
-            float cross = MathF.Sin(3 * p + 1.29f * t - 1.7f + .45f * MathF.Sin(2 * p - t));
-            float current = MathF.Sin(5 * p - 2.04f * t + .24f * MathF.Sin(7 * p + t));
-            float vein = MathF.Sin(7 * p + 1.39f * t + .6f * current);
-            float tide = .5f + .5f * swell;
-            float sweep = -5 + (16.8f + 5f * voice) * tide + 3.5f * current + 2.2f * cross;
-            float fold = 1 + (9 + 3f * voice) * cross + 3.6f * vein + 2.7f * tide;
-            float filament = .7f * sweep + .3f * fold + 2.6f * vein + 1.6f * current;
-            float cyan = Unit(.43f + .4f * MathF.Sin(3 * p - 1.64f * t + .8f) + .21f * cross);
-            float beam = .5f + .5f * MathF.Cos(2 * orbit - .6f * current);
-            float crest = .5f + .5f * MathF.Sin(4 * p - 2.6f * t + .95f * cross);
-            float focus = Glow(10 * MathF.Sin(orbit));
-            // A smaller, faster caustic travels along each crest. It becomes visible
-            // only when the moving crest is outside the capsule.
-            float head = MathF.Sin(p * 1.5f - t * 1.98f - .74f);
-            float flare = Glow(head * 7) + 1.1f * Glow(head * 44);
-            float feather = sweep - (2.4f + 2f * MathF.Sin(4 * p + 1.11f * t)) * (.6f + .4f * tide);
-            _strip[i] = new Section(tide, sweep, fold, filament, cyan, beam, crest, focus,
-                Glow(44 * MathF.Sin(orbit)), flare, feather);
+            float a = i * (MathF.Tau / _sections) - .67f * time - .58f;
+            float main = Glow(3.22f * MathF.Sin(a * .5f));
+            float bounce = Glow(2.55f * MathF.Cos(a * .5f));
+            float blue = strength * (.095f + .94f * main + .64f * bounce);
+            float cyan = .5f + .5f * MathF.Sin(3 * a + .55f);
+            float reflection = Glow(5 * MathF.Sin(a - .17f));
+            _strip[i] = new Light(blue, cyan, reflection);
         }
     }
 
@@ -140,66 +133,34 @@ internal sealed class CapsuleGlow
 
     private void Shade(float t, float voice, float power)
     {
-        Animate(t, voice);
-        float gain = power * (.88f + .28f * voice);
+        Animate(t, voice, power);
         for (int i = 0; i < _count; i++)
         {
             ref readonly Sample pos = ref _map[i];
-            ref readonly Section s = ref _strip[pos.Section];
-            float d = pos.Distance;
-            float edge = .35f + .54f * s.Beam + .28f * s.Focus;
-            float rim = Glow(d / (.64f + _aa));
-            float caustic = s.Focus * Glow(d / 3.4f);
-            float white = 0, blue = 0, aqua = 0;
-            if (d > -1)
+            ref readonly Light light = ref _strip[pos.Section];
+
+            // A narrow white lip separates the cool outer contour from the
+            // translucent blue reflected into the glass. The center stays white.
+            float glass = pos.Glass;
+            float lip = Unit(.95f * pos.Lip + light.Reflection * (.66f * pos.Bevel + pos.Outline));
+            float blue = (.20f + .49f * light.Blue) * pos.Outline + (.065f + .96f * light.Blue) * pos.Bevel;
+            float red = 1 - (pos.Tint + blue) * (1 - lip);
+            float green = 1 - (.44f * pos.Tint + (.62f - .37f * light.Cyan) * blue) * (1 - lip);
+            if (glass == 1)
             {
-                float a = d - s.Sweep, b = d - s.Fold, c = d - s.Filament;
-                float haze = Glow(d / (10 + 10 * s.Tide + voice * 3));
-                // Light is concentrated on the far edge of each sheet. The low-frequency
-                // bloom and tight specular cores have separate widths and trajectories.
-                float primary = Glow(a * (a > 0 ? .4f : .22f));
-                float secondary = Glow(b * (b > 0 ? .58f : .27f));
-                float thread = Glow(c / (.44f + _aa));
-                float fine = Glow((d - s.Feather) / (.33f + _aa));
-                float flare = s.Flare * Glow(a * .28f);
-                blue = (.17f + .27f * s.Tide) * haze + .28f * pos.BaseLight
-                    + .41f * primary + .22f * secondary;
-                aqua = .46f * s.Cyan * primary + .23f * secondary + .19f * thread + .15f * fine + .46f * flare;
-                white = (.16f + .57f * s.Crest + .8f * s.Flare) * Glow(a / (.52f + _aa))
-                    + (.13f + .41f * s.Beam) * Glow(b / (.33f + _aa))
-                    + .44f * thread * (.24f + .76f * s.Tide) + .3f * fine * s.Tide + .31f * flare;
+                _pixels[pos.Pixel] = Color32(red, green, 1, 1);
+                continue;
             }
-            float color = Unit(s.Cyan * .65f + aqua + caustic);
-            float bodyR = 0, bodyG = 0;
-            if (pos.Glass > 0)
-            {
-                float refraction = (.022f + .11f * s.Tide + .14f * s.Beam) * Sq(Unit(1 + d / Inner)) * gain;
-                float lip = Unit(pos.Lip * .97f + s.Focus * pos.BaseLight);
-                float ink = (.12f + .48f * s.Crest) * rim;
-                bodyR = 1 - (pos.Tint + refraction + ink) * (1 - lip);
-                bodyG = 1 - (pos.Tint * .44f + refraction * (.6f - .38f * color) + ink * .48f) * (1 - lip);
-                if (pos.Glass == 1)
-                {
-                    _pixels[pos.Pixel] = Color32(bodyR, bodyG, 1, 1);
-                    continue;
-                }
-            }
-            white = Unit(white + rim * (.12f + .72f * Sq(s.Beam)) + .8f * caustic + .7f * s.Orbit * Glow(d / 1.8f));
-            float r = .098f + .085f * color, g = .305f + .57f * color;
-            float light = Unit((blue + aqua * .36f + rim * edge + white * .56f) * gain);
-            float alpha = light + pos.Shade * (1 - light);
-            float mix = light / MathF.Max(.0001f, alpha);
-            r = .055f + (r + (1 - r) * white - .055f) * mix;
-            g = .15f + (g + (1 - g) * white - .15f) * mix;
-            float bChannel = .37f + .63f * mix;
-            if (pos.Glass > 0)
-            {
-                r += (bodyR - r) * pos.Glass;
-                g += (bodyG - g) * pos.Glass;
-                bChannel += (1 - bChannel) * pos.Glass;
-                alpha += (1 - alpha) * pos.Glass;
-            }
-            _pixels[pos.Pixel] = Color32(r, g, bChannel, alpha * pos.Fade);
+
+            // Composite glass over halo over shadow in premultiplied space.
+            float halo = (.066f + .305f * light.Blue) * pos.Halo;
+            float shade = pos.Shadow * (1 - halo);
+            float outer = 1 - glass;
+            float alpha = glass + outer * (halo + shade);
+            float r = red * glass + outer * (.17f * halo + .08f * shade);
+            float g = green * glass + outer * ((.47f + .24f * light.Cyan) * halo + .16f * shade);
+            float b = glass + outer * (halo + .29f * shade);
+            _pixels[pos.Pixel] = Pack(r, g, b, alpha);
         }
     }
 }

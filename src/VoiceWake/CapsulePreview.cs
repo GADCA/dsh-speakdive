@@ -39,14 +39,14 @@ internal static class CapsulePreview
         Frame("capsule-reply", reply, 4.1f, 0);
         Frame("capsule-listen", listen, 0, .65f);
         if (!animation) return;
-        float phase = 0;
+        float phase = 0, energy = 0;
         for (int i = 0; i < 144; ++i)
         {
             float t = i / 24f;
             for (int j = 0; j < levels.Length; j++)
                 levels[j] = SampleLevel(t - (levels.Length - 1 - j) * .05f);
             var state = i < 48 ? listen : i < 96 ? work : reply;
-            float energy = i < 48 ? levels[^1] : 0;
+            energy = CapsuleRenderer.SmoothEnergy(energy, state.IsListening ? levels[^1] : 0, 1f / 24);
             Frame($"frame-{i:D3}", state, phase, energy, false);
             phase += CapsuleRenderer.MotionRate(state.State, energy) / 24;
         }

@@ -14,7 +14,7 @@ internal sealed class OverlayForm : Form
     private readonly float[] _levels = new float[8];
     private CapsuleContent _content;
     private long _tick, _changed, _hideAt, _lastSample;
-    private float _opacity, _phase, _level;
+    private float _opacity, _phase, _level, _energy;
     private bool _hiding, _hot, _reduce;
     private Rectangle _workArea;
     private Bitmap? _canvas;
@@ -154,6 +154,7 @@ internal sealed class OverlayForm : Form
         _renderer.SetContent(next);
         if (appearing)
         {
+            _energy = 0;
             Place();
             if (!Visible) Show();
             _renderer.CurrentWidth = _renderer.DesiredWidth;
@@ -191,6 +192,7 @@ internal sealed class OverlayForm : Form
         }
         float input = _content.IsListening ? Math.Clamp(LevelSource?.Invoke() ?? 0, 0, 1) : 0;
         _level += (input - _level) * (1 - MathF.Exp(-dt * (input > _level ? 34 : 11)));
+        _energy = CapsuleRenderer.SmoothEnergy(_energy, _level, dt);
         if (now - _lastSample >= 48)
         {
             Array.Copy(_levels, 1, _levels, 0, _levels.Length - 1);
@@ -202,10 +204,10 @@ internal sealed class OverlayForm : Form
         _renderer.CurrentWidth = _reduce || Math.Abs(delta) < .7f
             ? _renderer.DesiredWidth : _renderer.CurrentWidth + delta * (1 - MathF.Exp(-dt * 19));
         if (!_reduce)
-            _phase += dt * CapsuleRenderer.MotionRate(_content.State, _level);
+            _phase += dt * CapsuleRenderer.MotionRate(_content.State, _energy);
         EnsureCanvas();
         float reveal = _reduce ? 1 : Math.Clamp((now - _changed) / 140f, .15f, 1);
-        _renderer.Paint(_canvas!, _phase, _reduce ? 0 : _level, _levels, _hot, reveal, _reduce);
+        _renderer.Paint(_canvas!, _phase, _energy, _levels, _hot, reveal, _reduce);
         var pos = new POINT { X = Left, Y = _workArea.Bottom - Height + (int)((1 - _opacity) * 5 * ScaleFactor) };
         var size = new SIZE { CX = Width, CY = Height };
         var origin = new POINT();

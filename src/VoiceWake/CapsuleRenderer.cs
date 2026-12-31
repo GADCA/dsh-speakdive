@@ -36,13 +36,18 @@ internal sealed class CapsuleRenderer : IDisposable
     private string _sub = "";
     public float DesiredWidth { get; private set; } = 300;
     public float CurrentWidth { get; set; } = 300;
+    // Meter bars respond immediately. A short attack and longer release keep
+    // individual syllables from flashing the glass or jolting the orb.
+    public static float SmoothEnergy(float previous, float level, float seconds) =>
+        previous + (level - previous) * (1 - MathF.Exp(-seconds * (level > previous ? 10f : 4f)));
+
     public static float MotionRate(CapsuleState state, float level) => state switch
     {
-        CapsuleState.Listen => .96f + level * 1.15f,
-        CapsuleState.Work or CapsuleState.Submit => 1.54f,
-        CapsuleState.Reply => 1.03f,
-        CapsuleState.Notice => .68f,
-        _ => 1.23f
+        CapsuleState.Listen => .79f + level * .35f,
+        CapsuleState.Work or CapsuleState.Submit => 1.04f,
+        CapsuleState.Reply => .76f,
+        CapsuleState.Notice => .62f,
+        _ => .87f
     };
     public RectangleF StopArea => new(Center + CurrentWidth / 2 - 52, Mid - 21, 42, 42);
     public bool OnBody(PointF point)
@@ -82,12 +87,13 @@ internal sealed class CapsuleRenderer : IDisposable
     public void Paint(Bitmap target, float time, float energy, ReadOnlySpan<float> levels, bool hot, float reveal = 1,
         bool reducedMotion = false)
     {
+        if (reducedMotion) time = energy = 0;
         float scale = target.Width / (float)Width;
         float left = Center - CurrentWidth / 2, top = Mid - Radius;
         var bounds = new RectangleF(left, top, CurrentWidth, Radius * 2);
         float intensity = _content.State switch
         {
-            CapsuleState.Notice => .64f, CapsuleState.Reply => .91f, CapsuleState.Work => 1.12f, _ => 1f
+            CapsuleState.Notice => .53f, CapsuleState.Reply => .81f, CapsuleState.Work => .93f, _ => 1f
         };
         _glow.Paint(target, bounds, scale, time, Math.Clamp(energy, 0, 1), reducedMotion ? .4f : intensity);
         using var g = Graphics.FromImage(target);

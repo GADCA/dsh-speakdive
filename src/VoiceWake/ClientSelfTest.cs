@@ -94,6 +94,13 @@ internal static class ClientSelfTest
             Post("last-delivery", new { file = e, status = "delivered" });
             Post("heartbeat", new { at = now, version = 2, instanceId = "second" });
             Check(client.Poll(now + 7200)?.state == "error" && client.Active == null, "host restart releases work");
+
+            float attack = CapsuleRenderer.SmoothEnergy(0, 1, .05f);
+            float release = CapsuleRenderer.SmoothEnergy(1, 0, .05f);
+            Check(attack is > 0 and < .5f, "one short syllable cannot flash the glass at full brightness");
+            Check(release < 1 && 1 - release < attack, "the light fades more slowly than it rises");
+            Check(Math.Abs(CapsuleRenderer.SmoothEnergy(attack, 1, .05f)
+                - CapsuleRenderer.SmoothEnergy(0, 1, .1f)) < 1e-5f, "consistent light response across frame rates");
             foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f })
                 CheckCapsule(scale, Check);
             Console.WriteLine($"client: {passed} passed");
@@ -117,12 +124,12 @@ internal static class ClientSelfTest
 
         // Fresh renderers give every sample the same initial history. Read the premultiplied
         // pixels directly so a one-bit change in a nearly transparent pixel stays one bit.
-        (int[] Pixels, float HalfWidth) Frame(float time, float energy)
+        (int[] Pixels, float HalfWidth) Frame(float time, float energy, bool reducedMotion = false)
         {
             using var renderer = new CapsuleRenderer();
             renderer.SetContent(content);
             renderer.CurrentWidth = renderer.DesiredWidth;
-            renderer.Paint(bitmap, time, energy, levels, false);
+            renderer.Paint(bitmap, time, energy, levels, false, reducedMotion: reducedMotion);
             var pixels = new int[w * h];
             var data = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, bitmap.PixelFormat);
             try { Marshal.Copy(data.Scan0, pixels, 0, pixels.Length); }
@@ -141,14 +148,16 @@ internal static class ClientSelfTest
         int orb = (int)(mid * scale) * w + (int)((center - half + radius) * scale);
         check((start[orb] >>> 24) == 255 && start[orb] != later[orb], $"opaque animated orb at {scale}");
 
-        static bool Changed(int a, int b)
+        static int Delta(int a, int b)
         {
+            if (a == b) return 0;
+            int max = 0;
             for (int shift = 0; shift < 32; shift += 8)
-                if (Math.Abs(((a >> shift) & 255) - ((b >> shift) & 255)) >= 2) return true;
-            return false;
+                max = Math.Max(max, Math.Abs(((a >> shift) & 255) - ((b >> shift) & 255)));
+            return max;
         }
 
-        int area = 0, moving = 0, reacting = 0;
+        int area = 0, moving = 0, reacting = 0, peakAlpha = 0, farDelta = 0;
         bool textStable = true;
         for (int y = 0; y < h; y++)
         {
@@ -161,18 +170,31 @@ internal static class ClientSelfTest
                 if (Math.Abs(v) < 22 && u > -half + (v < 3 ? 72 : 115) && u < half - 60)
                     textStable &= start[i] == later[i] && start[i] == loud[i];
 
-                // A 4–24 logical px band outside the capsule excludes the animated rim
-                // and the transparent fade-out. Scale the required coverage with the area.
+                // Probe the glass 1–6 DIP inside the two long edges. Stay clear of
+                // the orb so its own motion cannot make a static rim pass.
+                if (Math.Abs(u) < half - 72 && Math.Abs(v) is >= radius - 6 and <= radius - 1)
+                {
+                    area++;
+                    if (Delta(start[i], later[i]) >= 2) moving++;
+                    if (Delta(start[i], loud[i]) >= 2) reacting++;
+                }
+
+                // Include both end caps in the exterior checks. A soft shadow may
+                // extend beyond 12 DIP, but no traveling line should reach it.
                 float dx = Math.Max(0, Math.Abs(u) - half + radius);
                 float r2 = dx * dx + v * v;
-                if (r2 < (radius + 4) * (radius + 4) || r2 > (radius + 24) * (radius + 24)) continue;
-                area++;
-                if (Changed(start[i], later[i])) moving++;
-                if (Changed(start[i], loud[i])) reacting++;
+                if (r2 < (radius + 5) * (radius + 5)) continue;
+                peakAlpha = Math.Max(peakAlpha, Math.Max(start[i] >>> 24, Math.Max(later[i] >>> 24, loud[i] >>> 24)));
+                if (r2 >= (radius + 12) * (radius + 12))
+                    farDelta = Math.Max(farDelta, Math.Max(Delta(start[i], later[i]), Delta(start[i], loud[i])));
             }
         }
-        check(moving > area / 10, $"animated outer glow at {scale}: {moving}/{area}");
-        check(reacting > area / 50, $"sound-reactive outer glow at {scale}: {reacting}/{area}");
+        check(peakAlpha <= 90, $"soft exterior at {scale}: peak alpha {peakAlpha}/255");
+        check(farDelta <= 2, $"steady distant shadow at {scale}: max channel difference {farDelta}/255");
+        check(moving > area / 10, $"animated glass edge at {scale}: {moving}/{area}");
+        check(reacting > area / 50, $"sound-reactive glass edge at {scale}: {reacting}/{area}");
         check(textStable, $"steady text plane at {scale}");
+        check(Frame(0, 0, true).Pixels.AsSpan().SequenceEqual(Frame(1.5f, .95f, true).Pixels),
+            $"reduced motion freezes the glass and orb at {scale}");
     }
 }
