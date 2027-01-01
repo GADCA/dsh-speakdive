@@ -55,6 +55,7 @@ internal sealed partial class TrayContext
         bool discarded = _desk.Waiting != 0;
         InterruptVoice();
         _desk.Close();
+        _lastWindow = null;
         _repeatable = null;
         _paused = null;
         _overlay.Duplex = _autoSession = _sideTurn = false;
@@ -78,7 +79,12 @@ internal sealed partial class TrayContext
         if (_tasks == null || _tasks.IsDisposed)
         {
             _tasks = new TasksForm(_desk,
-                () => { InterruptVoice(); RouteSpeech(new(VoiceIntent.Confirm)); },
+                () =>
+                {
+                    if (_inputBusy) return;
+                    InterruptVoice();
+                    RouteSpeech(new(VoiceIntent.Confirm), _tasks?.Handle ?? 0);
+                },
                 CancelBackground,
                 () => { _desk.ClearWaiting(); TaskChanged(); });
             _tasks.FormClosed += (_, _) => _tasks = null;
@@ -92,6 +98,7 @@ internal sealed partial class TrayContext
 
     private void TaskChanged()
     {
+        if (_desk.Proposal == null) _windowProposal = null;
         _tasks?.RefreshTasks();
         _overlay.SetTask(_desk.Proposal != null || (_desk.Active || _sideTurn) && (_desk.Busy || _desk.HasResults)
             ? _desk.TaskBadge : null);
@@ -105,7 +112,7 @@ internal sealed partial class TrayContext
             else Say("当前没有正在执行的后台任务。");
             return;
         }
-        bool sent = _bridge.Cancel();
+        bool sent = CancelWindow() || _bridge.Cancel();
         EndWorkingState();
         var message = sent ? "已请求停止，已清除排队。已完成的操作不会撤销。" : "未能通知语音桥，请在 DSH 中检查任务。";
         _desk.Cancelled(message);
@@ -130,20 +137,38 @@ internal sealed partial class TrayContext
         _poll.Interval = 80;
     }
 
-    private void OfferTask(string text)
+    private void OfferTask(string text, bool replyToTask = false)
     {
-        string prompt = _desk.Suggest(text, Environment.TickCount64);
+        _windowProposal = null;
+        if (!replyToTask && WindowCommands.Parse(text, _settings.WindowShortcuts) is { } window &&
+            HandleWindow(window, ask: true)) return;
+        string prompt = _desk.Suggest(replyToTask ? "回复后台，" + text : text, Environment.TickCount64);
         // Never read the confirmation keyword into an open microphone.
         Say(prompt, "这需要操作电脑，请核对任务后再确认。");
         TaskChanged();
     }
 
-    private void RouteSpeech(VoiceRoute request)
+    private void RouteSpeech(VoiceRoute request, nint confirmFrom = 0)
     {
         long now = Environment.TickCount64;
         _lastActivity = now;
+        if (request.Intent == VoiceIntent.Revise)
+        {
+            var revision = _desk.Revise(request.Text, now);
+            if (revision.Intent == VoiceIntent.Suggest) OfferTask(revision.Text);
+            else { TaskChanged(); Say(revision.Text); }
+            return;
+        }
+        if (request.Intent == VoiceIntent.Count)
+        {
+            _taskCountReply = _desk.CountTasks(now);
+            Say(_taskCountReply);
+            TaskChanged();
+            return;
+        }
         if (request.Intent == VoiceIntent.Confirm)
         {
+            if (ConfirmWindow(now, confirmFrom)) return;
             var decision = _desk.Confirm(now);
             TaskChanged();
             if (decision.Intent == VoiceIntent.Confirm)
@@ -196,9 +221,10 @@ internal sealed partial class TrayContext
             case VoiceIntent.StopWork: CancelBackground(); break;
             case VoiceIntent.ClearQueue: _desk.ClearQueue(); TaskChanged(); Say("已清除排队，正在执行的任务不受影响。"); break;
             case VoiceIntent.Local: Say(request.Text); break;
-            case VoiceIntent.Suggest: OfferTask(request.Text); break;
+            case VoiceIntent.Suggest: OfferTask(request.Text, request.ReplyToTask); break;
             case VoiceIntent.Ask:
                 _paused = null;
+                _lastWindow = null;
                 try
                 {
                     _dialogue.Submit(request.Text, _settings.TtsEnabled, _engine.LastSpeechEndUtcMs,
@@ -258,7 +284,7 @@ internal sealed partial class TrayContext
         }
         if (!_inputBusy && _state is not (EngineState.Woken or EngineState.Recognizing)) PollForeground(now);
 
-        var task = _bridge.Poll(now, !_desk.Active && !_sideTurn && _canPresent &&
+        var task = _windowRun != null ? null : _bridge.Poll(now, !_desk.Active && !_sideTurn && _canPresent &&
             _engine.State is EngineState.Listening or EngineState.Showing);
         if (task != null && (task.id != null || task.state == "error"))
         {
@@ -319,7 +345,7 @@ internal sealed partial class TrayContext
             string text = ready.error ?? ready.text ?? "";
             var spoken = ready.speechText;
             string audio = ready.audioPath ?? "";
-            if (isTask && _managedCompletion)
+            if (isTask && _managedCompletion && !ReferenceEquals(ready, _windowCompletion))
             {
                 string summary = DisplayReply(text, ready.resultUnconfirmed);
                 text = "后台任务 · " + text;

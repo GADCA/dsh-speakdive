@@ -17,6 +17,8 @@ internal sealed class SettingsForm : Form
     private readonly SettingNumber _wait, _initialWait, _silence, _early, _threshold, _rate;
     private readonly VoicePicker _voice;
     private readonly SettingSwitch _duplex, _streamSpeech, _noiseGuard;
+    private readonly SettingSwitch _windowActions;
+    private readonly WindowShortcutsPanel _shortcuts;
     private readonly SettingNumber _idle;
     private readonly ScalePicker _scale;
     private readonly UpdatePage _updates;
@@ -141,6 +143,16 @@ internal sealed class SettingsForm : Form
         var pauses = Group(recognition, "结束收音", 1);
         _silence = Number(pauses, 0, "说话停顿", "普通模式下，停顿达到这个时长就结束收音。", settings.Vad.SilenceMs, 200, 5000, 50, 0, "毫秒");
         _early = Number(pauses, 1, "句末停顿", "识别到完整句子后提前结束收音。设为 0 关闭。", settings.Vad.EarlySilenceMs, 0, 5000, 50, 0, "毫秒");
+
+        var desktop = Page("电脑操作", "\uE8A7", out _);
+        var windows = new SettingsGroup { Bounds = new(26, 61, ContentWidth, RowHeight) };
+        _windowActions = SwitchRow(windows, 0, "窗口直达", "说「切到微信」或「最小化当前窗口」。边聊边办时需确认。", settings.WindowActionsEnabled);
+        _shortcuts = new WindowShortcutsPanel(settings.WindowShortcuts) { Bounds = new(26, 143, ContentWidth, 254) };
+        _shortcuts.ValueChanged += Edited;
+        _windowActions.CheckedChanged += (_, _) => _shortcuts.ShowAvailability(_windowActions.Checked);
+        _shortcuts.ShowAvailability(_windowActions.Checked);
+        desktop.Controls.AddRange([windows, _shortcuts]);
+        _search.Add("快捷口令", "自定义 指令 语音捷径 写作 最大化 还原 " + string.Join(" ", WindowCommands.Apps), _tab, _shortcuts.AddButton);
 
         var memoryHost = Page("记忆库", "\uE82D", out _memoryTab);
         _memory = new MemoryPage(() => MemoryLocation.Open(_settings));
@@ -355,7 +367,7 @@ internal sealed class SettingsForm : Form
         ScalePicker p => p.Percent,
         VoicePicker v => v.VoiceId,
         _ => throw new InvalidOperationException("Unknown settings editor")
-    });
+    }).Concat(_shortcuts.Draft);
 
     private SettingNumber? InvalidNumber => _editors.OfType<SettingNumber>().FirstOrDefault(n => n.InvalidInput);
 
@@ -373,9 +385,10 @@ internal sealed class SettingsForm : Form
         var available = new Size(Math.Min(work.Width, ideal.Width), Math.Min(work.Height, ideal.Height));
         if (Size != available) Size = available;
         int D(int logical) => LogicalToDeviceUnits(logical);
-        bool shortSidebar = ClientSize.Height < D(422);
+        _navigation.AutoScrollPosition = Point.Empty;
         _navigation.AutoScroll = false;
-        _version.Top = Math.Max(D(394), ClientSize.Height - D(40));
+        _version.Top = Math.Max(_updatesTab.Bottom + D(8), ClientSize.Height - D(40));
+        bool shortSidebar = ClientSize.Height < _version.Bottom + D(8);
         foreach (var tab in _navigation.Controls.OfType<SettingsTab>()) tab.Width = D(shortSidebar ? 132 : 152);
         _search.FitSidebar(shortSidebar);
         _navigation.AutoScroll = shortSidebar;
@@ -435,11 +448,13 @@ internal sealed class SettingsForm : Form
         _close.Text = _dirty ? "取消" : _updates.Checking && onlyUpdates ? "取消操作" : "关闭";
         _early.Conflict = _early.Value > _silence.Value;
         var invalid = InvalidNumber;
-        _status.ForeColor = invalid != null || _early.Conflict ? ErrorColor : _dirty ? Ink : Muted;
+        _status.ForeColor = invalid != null || _early.Conflict || _shortcuts.Error != null ? ErrorColor : _dirty ? Ink : Muted;
         if (invalid != null)
             _status.Text = invalid.RangeMessage;
         else if (_early.Conflict)
             _status.Text = "句末停顿不能超过说话停顿";
+        else if (_shortcuts.Error is { } message)
+            _status.Text = message;
         else if (_dirty)
             _status.Text = (float)_threshold.Value != _startupThreshold
                 ? "保存并重启助手后，唤醒阈值生效" : "有未保存的更改    Ctrl+S 保存";
@@ -490,11 +505,18 @@ internal sealed class SettingsForm : Form
             _search.Navigate(InvalidNumber ?? _early);
             return;
         }
+        if (_shortcuts.Error != null)
+        {
+            _search.Navigate(_windowActions);
+            _shortcuts.FocusError();
+            return;
+        }
         var edited = new AppSettings
         {
             FollowUpAlways = _followUp.Checked, FollowUpWaitMs = (int)(_wait.Value * 1000),
             DuplexOnWake = _duplex.Checked, DuplexIdleSeconds = (int)_idle.Value,
             DuplexStreamSpeech = _streamSpeech.Checked, DuplexNoiseGuard = _noiseGuard.Checked,
+            WindowActionsEnabled = _windowActions.Checked, WindowShortcuts = _shortcuts.Draft,
             OverlayScalePercent = _scale.Percent, FollowActiveScreen = _followScreen.Checked, ReduceMotion = _reduce.Checked, CopyTranscript = _copy.Checked,
             PlayCueSound = _cue.Checked, MuteOtherSpeakersWhileListening = _mute.Checked, TtsEnabled = _speech.Checked,
             TtsVoice = _voice.VoiceId, PreferLocalVoice = _localVoice.Checked,

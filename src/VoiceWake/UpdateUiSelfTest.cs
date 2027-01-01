@@ -67,7 +67,8 @@ internal static class UpdateUiSelfTest
             string? available = null;
             var page = new UpdatePage(service, true, _ => { }, v => menu.SetAvailableVersion(available = v),
                 () => null, (_, _) => throw new InvalidOperationException("Unexpected installation"));
-            using var form = new SettingsForm(new AppSettings(), page) { Opacity = 0, ShowInTaskbar = false };
+            var preferences = new AppSettings();
+            using var form = new SettingsForm(preferences, page) { Opacity = 0, ShowInTaskbar = false };
             item.Click += (_, _) => form.Present(true);
             void VerifyVisible()
             {
@@ -104,6 +105,18 @@ internal static class UpdateUiSelfTest
                 throw new InvalidOperationException("Opening preferences must show conversation settings without checking updates");
             VerifyDraft(false);
             var search = Descendants(form).OfType<SettingsSearch>().Single();
+            void VerifySidebar()
+            {
+                var sidebar = (Panel)search.Parent!;
+                var tabs = sidebar.Controls.OfType<SettingsTab>().OrderBy(t => t.Top).ToArray();
+                var version = sidebar.Controls.OfType<LinkLabel>().Single();
+                if (tabs.Length != 8 || tabs[5].Text != "电脑操作" || tabs[6].Text != "记忆库" ||
+                    search.Bottom > tabs[0].Top || tabs[^1].Bottom > version.Top ||
+                    tabs.Zip(tabs.Skip(1)).Any(p => p.First.Bottom > p.Second.Top) ||
+                    !sidebar.AutoScroll && version.Bottom > sidebar.ClientSize.Height)
+                    throw new InvalidOperationException("Settings navigation overlaps or clips content");
+            }
+            VerifySidebar();
             var query = (TextBox)Editor("搜索设置");
             var results = (ListBox)Editor("匹配的设置");
             query.Text = "检查更新";
@@ -138,6 +151,7 @@ internal static class UpdateUiSelfTest
             VerifyDraft(false);
             var bounds = form.Bounds;
             form.FitToScreen(new Rectangle(bounds.Location, new Size(bounds.Width, bounds.Height - form.LogicalToDeviceUnits(64))));
+            VerifySidebar();
             if (form.Height >= bounds.Height || !form.ClientRectangle.Contains(form.PointToClient(save.PointToScreen(new Point(0, save.Height)))))
                 throw new InvalidOperationException("Save is not reachable on a short screen");
             form.FitToScreen(Screen.FromControl(form).WorkingArea);
@@ -197,8 +211,8 @@ internal static class UpdateUiSelfTest
                     throw new InvalidOperationException("Bridge runtime state missing");
             }
             CheckBridge(null, "待重载");
-            CheckBridge("1.8.0", "已连接   1.8.0");
-            CheckBridge("1.8.0", "未连接", 22000);
+            CheckBridge("1.9.0", "已连接   1.9.0");
+            CheckBridge("1.9.0", "未连接", 22000);
             item.PerformClick();
             if (release.Requests != 1) throw new InvalidOperationException("Second click must not install");
             query.Text = "检查更新";
@@ -227,6 +241,70 @@ internal static class UpdateUiSelfTest
             save.PerformClick();
             if (AppSettings.Load() is not { DuplexNoiseGuard: true, DuplexStreamSpeech: false })
                 throw new InvalidOperationException("Duplex controls failed to persist");
+            query.Text = "快捷口令";
+            search.Choose();
+            var direct = (SettingSwitch)Editor("窗口直达");
+            var add = (Button)Editor("添加口令");
+            var first = (TextBox)Editor("口令名称 1");
+            if (!Tab("电脑操作").Checked || !direct.Checked || !add.Visible || first.Visible)
+                throw new InvalidOperationException("Shortcut search or defaults failed");
+            ((Button)Editor("使用口令示例")).PerformClick();
+            if (!first.Visible || first.Text != "写作" || !save.Enabled || !page.HasUnsavedSettings() ||
+                preferences.WindowShortcuts.Length != 0 || AppSettings.Load().WindowShortcuts.Length != 0)
+                throw new InvalidOperationException("Sample shortcut bypassed the local draft");
+            ((Button)Editor("移除口令 1")).PerformClick();
+            VerifyDraft(false);
+            add.PerformClick();
+            foreach (string invalid in new[] { "", "写", "写作1", "一二三四五六七八九十百" })
+            {
+                first.Text = invalid;
+                Visit("对话与输入", "自动续听");
+                save.PerformClick();
+                if (!first.Visible || !save.Enabled || AppSettings.Load().WindowShortcuts.Length != 0)
+                    throw new InvalidOperationException("Invalid shortcut did not block saving or return to editor");
+            }
+            first.Text = "写作";
+            void ChooseOption(string field, string[] allowed, string value)
+            {
+                var picker = (Button)Editor(field);
+                var items = picker.ContextMenuStrip!.Items.OfType<ToolStripMenuItem>().ToArray();
+                if (!items.Select(i => i.Text).SequenceEqual(allowed))
+                    throw new InvalidOperationException("Shortcut picker differs from the allowlist");
+                items.Single(i => i.Text == value).PerformClick();
+                if (picker.Text != value) throw new InvalidOperationException("Shortcut picker ignored selection");
+            }
+            ChooseOption("口令应用 1", WindowCommands.Apps, "Word");
+            ChooseOption("口令操作 1", WindowCommands.Actions, "最大化");
+            add.PerformClick();
+            var second = (TextBox)Editor("口令名称 2");
+            second.Text = first.Text;
+            save.PerformClick();
+            if (!save.Enabled || AppSettings.Load().WindowShortcuts.Length != 0)
+                throw new InvalidOperationException("Duplicate shortcut was silently accepted or discarded");
+            second.Text = "随手写";
+            add.PerformClick();
+            ((TextBox)Editor("口令名称 3")).Text = "做笔记";
+            if (add.Enabled || !Editor("移除口令 3").Visible) throw new InvalidOperationException("Shortcut limit broken");
+            ((Button)Editor("移除口令 2")).PerformClick();
+            if (second.Text != "做笔记" || !add.Enabled) throw new InvalidOperationException("Wrong shortcut removed");
+            direct.PerformToggle();
+            Visit("对话与输入", "自动续听");
+            save.PerformClick();
+            var persisted = AppSettings.Load();
+            if (persisted.WindowActionsEnabled || preferences.WindowActionsEnabled || save.Enabled ||
+                persisted.WindowShortcuts is not [{ Name: "写作", App: "Word", Action: "最大化" }, { Name: "做笔记" }] ||
+                !preferences.WindowShortcuts.SequenceEqual(persisted.WindowShortcuts))
+                throw new InvalidOperationException("Saving while disabled lost shortcuts or skipped live preferences");
+            Visit("电脑操作", "窗口直达");
+            first.Text = "看文档";
+            if (!save.Enabled) throw new InvalidOperationException("Typing did not mark the shortcut draft as edited");
+            first.Text = "写作";
+            VerifyDraft(false);
+            direct.PerformToggle();
+            save.PerformClick();
+            if (AppSettings.Load() is not { WindowActionsEnabled: true, WindowShortcuts.Length: 2 })
+                throw new InvalidOperationException("Enabling window shortcuts discarded entries");
+            Console.WriteLine("Window shortcuts UI: search, local edits, validation, allowlists, save and re-enable passed.");
             form.Close();
 
             release.Offline = true;

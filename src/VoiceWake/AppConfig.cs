@@ -110,6 +110,14 @@ public sealed class AppSettings
     public bool DuplexOnWake { get; set; }
     public bool DuplexStreamSpeech { get; set; } = true;
     public bool DuplexNoiseGuard { get; set; }
+    public bool WindowActionsEnabled { get; set; } = true;
+    private WindowShortcut[] _shortcuts = [];
+    [JsonInclude]
+    internal WindowShortcut[] WindowShortcuts
+    {
+        get => _shortcuts;
+        set => _shortcuts = WindowCommands.Validate(value);
+    }
     // An optional local override for installations whose DSH bridge uses memoryDir.
     public string MemoryDir { get; set; } = "";
     private int _duplexIdleSeconds = 60;
@@ -192,6 +200,14 @@ public sealed class AppSettings
         Set("duplexOnWake", s => s.DuplexOnWake, v => DuplexOnWake = v);
         Set("duplexStreamSpeech", s => s.DuplexStreamSpeech, v => DuplexStreamSpeech = v);
         Set("duplexNoiseGuard", s => s.DuplexNoiseGuard, v => DuplexNoiseGuard = v);
+        Set("windowActionsEnabled", s => s.WindowActionsEnabled, v => WindowActionsEnabled = v);
+        if (!WindowShortcuts.SequenceEqual(edited.WindowShortcuts))
+        {
+            var shortcuts = edited.WindowShortcuts.ToArray();
+            if (shortcuts.SequenceEqual(defaults.WindowShortcuts)) local.Remove("windowShortcuts");
+            else local["windowShortcuts"] = JsonSerializer.SerializeToNode(shortcuts);
+            apply.Add(() => WindowShortcuts = shortcuts);
+        }
         Set("duplexIdleSeconds", s => s.DuplexIdleSeconds, v => DuplexIdleSeconds = v);
         Set("followUpWaitMs", s => s.FollowUpWaitMs, v => FollowUpWaitMs = v);
         Set("playCueSound", s => s.PlayCueSound, v => PlayCueSound = v);

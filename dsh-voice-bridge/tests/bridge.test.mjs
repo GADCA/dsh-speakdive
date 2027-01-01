@@ -232,13 +232,20 @@ test('filesystems without watch support still run the original poll loop', async
   assert.equal(h.reply().file, A)
 })
 
+for (const config of [{ localFastOpen: false }, { permissionPreset: 'default' }, { autoApproveCuaAccess: false }]) {
+  test('no local window actions with restricted ' + Object.keys(config)[0], async t => {
+    const h = await fixture(t, { config })
+    assert.equal(h.get('state/heartbeat.json').windowActions, 0)
+  })
+}
+
 test('heartbeat is written at startup, refreshed after five seconds and stops with the plugin', async t => {
   const h = await fixture(t)
   const start = Date.now()
   const { instanceId } = h.get('state/heartbeat.json')
   assert.ok(instanceId)
   assert.deepEqual(h.get('state/heartbeat.json'), {
-    at: start, version: 2, bridgeVersion: '1.8.0', instanceId, duplex: 1, knowledge: 1, memory: 1, memoryDir: path.resolve('state/memory'),
+    at: start, version: 2, bridgeVersion: '1.9.0', instanceId, duplex: 1, knowledge: 1, memory: 1, windowActions: 1, memoryDir: path.resolve('state/memory'),
   })
   await h.tick(4900)
   assert.equal(h.get('state/heartbeat.json').at, start)
@@ -834,6 +841,23 @@ test('local app override accepts absolute .exe only and shares brief context wit
   h.command(B, '把它最大化')
   await h.tick()
   assert.match(h.prompts[0].content[0].text, /请求启动测试编辑器/)
+})
+
+test('a reply to the background task remains in its DSH session', async t => {
+  const h = await fixture(t)
+  h.command(A, '回复后台，打开记事本')
+  await h.tick()
+  assert.equal(h.launches.length, 0)
+  assert.equal(h.prompts[0].content[0].text, '回复后台，打开记事本')
+})
+
+test('a client-side switch retires the previous launch hint without sharing window details', async t => {
+  const h = await fixture(t)
+  h.command(A, '打开记事本', { windowEpoch: 'before' })
+  await h.tick()
+  h.command(B, '在里面写一份周末采购清单', { windowEpoch: 'after' })
+  await h.tick()
+  assert.equal(h.prompts[0].content[0].text, '在里面写一份周末采购清单')
 })
 
 test('README Notepad follow-up and equivalent references retain the application name', async t => {
@@ -1926,4 +1950,70 @@ test('local speech preference preserves foreground sentence order and never call
   assert.equal(h.answer(B).state, 'done')
   assert.equal(h.answer(B).audioPath, undefined)
   assert.equal(h.synths.length, 0)
+})
+
+test('ordinary questions and window commands do not read the application launch list', async t => {
+  const h = await fixture(t)
+  const list = path.join('state', 'local-apps.json')
+  h.put(list, {})
+  let reads = 0
+  t.mock.method(h.disk, 'get', key => {
+    if (key === list) reads++
+    return Map.prototype.get.call(h.disk, key)
+  })
+  h.command(A, '现在几点了')
+  await h.tick()
+  h.command(B, '切换到微信')
+  await h.tick()
+  assert.equal(reads, 0)
+  h.emit('turn/start', { turn: 1 })
+  h.complete('好了。')
+  await flush()
+  h.command('cmd-open.json', '把任务管理器给我启动一下')
+  await h.tick()
+  assert.equal(reads, 1)
+  assert.equal(h.launches[0].exe, 'taskmgr.exe')
+})
+
+test('launch matching preserves literal aliases and priority across edits, removal and invalid content', async t => {
+  const h = await fixture(t)
+  const list = path.join('state', 'local-apps.json')
+  const config = letter => '\uFEFF' + JSON.stringify({
+    first: { aliases: ['A+B', '我的工具'], path: 'D:\\Demo\\' + letter + '.exe' },
+    second: { aliases: ['a+b', '工具'], path: 'D:\\Demo\\Other.exe' },
+  })
+  let count = 0
+  async function command(text, expected) {
+    const turn = ++count
+    const before = h.launches.length
+    h.command('cmd-match-' + turn + '.json', text)
+    await h.tick(0) // edits can keep the same timestamp and length
+    assert.equal(h.launches.length - before, expected ? 1 : 0, text)
+    if (expected) return assert.equal(h.launches.at(-1).exe, expected)
+    assert.equal(h.prompts.at(-1).content[0].text, text)
+    h.emit('turn/start', { turn })
+    h.complete('没有匹配。', turn)
+    await flush()
+  }
+  h.disk.set(list, config('X'))
+  await command('请帮我打开我的工具', 'D:\\Demo\\X.exe')
+  await command('把 A+b 给我点开吧。', 'D:\\Demo\\X.exe')
+  await command('打开aaab')
+  h.disk.set(list, config('Y'))
+  await command('运行一个a+b', 'D:\\Demo\\Y.exe')
+  h.disk.set(list, '{')
+  await command('打开a+b')
+  h.disk.set(list, config('X'))
+  await command('a+b帮我开呗', 'D:\\Demo\\X.exe')
+  h.disk.delete(list)
+  await command('打开a+b')
+})
+
+test('disabled fast opening ignores all local application overrides', async t => {
+  const h = await fixture(t, { config: { localFastOpen: false } })
+  h.put('state/local-apps.json', { demo: { aliases: ['示例'], path: 'D:\\Test\\Demo.exe' } })
+  h.command(A, '打开示例')
+  await h.tick()
+  assert.equal(h.launches.length, 0)
+  assert.equal(h.prompts[0].content[0].text, '打开示例')
 })

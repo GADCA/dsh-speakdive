@@ -3,8 +3,8 @@ using System.Text.RegularExpressions;
 
 namespace VoiceWake;
 
-internal enum VoiceIntent { Begin, End, Quiet, Resume, Replay, Status, StopWork, ClearQueue, Result, Ask, Suggest, Confirm, Decline, Local }
-internal readonly record struct VoiceRoute(VoiceIntent Intent, string Text = "");
+internal enum VoiceIntent { Begin, End, Quiet, Resume, Replay, Status, Count, StopWork, ClearQueue, Result, Ask, Suggest, Revise, Confirm, Decline, Local }
+internal readonly record struct VoiceRoute(VoiceIntent Intent, string Text = "", bool ReplyToTask = false);
 
 /// <summary>Only a local, exact confirmation promotes a conversational request to desktop work.
 /// Queue entries are short-lived, belong to one conversation and are never persisted or replayed.</summary>
@@ -13,6 +13,7 @@ internal sealed class ConversationDesk
     internal string Id { get; private set; } = Guid.NewGuid().ToString("N");
     internal bool Active { get; private set; }
     internal string? Proposal { get; private set; }
+    internal long ProposalId { get; private set; }
     internal string? TaskTitle { get; private set; }
     internal string Progress { get; private set; } = "";
     internal int Waiting => _waiting.Count;
@@ -20,7 +21,9 @@ internal sealed class ConversationDesk
     internal bool HasResults => _summaries.Count > 0;
     internal string Question { get; set; } = "";
     internal bool Busy => TaskTitle != null;
-    internal string TaskBadge => Proposal != null ? "待确认 · 查看任务"
+    internal string TaskBadge => Proposal != null ? (Busy || Waiting > 0
+            ? "待确认" + (Busy ? " · 后台处理中" : "") + (Waiting > 0 ? $" · {Waiting} 项排队" : "")
+            : "待确认 · 查看任务")
         : Busy ? $"后台 · {Progress}" + (Waiting > 0 ? $"  +{Waiting}" : "")
         : Waiting > 0 ? $"等待执行 · {Waiting} 项" : "后台已有结果 · 点此查看";
     private readonly Queue<(string Text, long Until)> _waiting = new();
@@ -65,10 +68,40 @@ internal sealed class ConversationDesk
 
     internal string Suggest(string original, long now)
     {
+        ProposalId++;
         Proposal = original.Trim();
         _confirmBy = now + ConfirmMs;
         string label = Proposal.Length > 32 ? Proposal[..(char.IsHighSurrogate(Proposal[31]) ? 31 : 32)] + "…" : Proposal;
         return $"要{(Busy || Waiting > 0 ? "排队" : "交给后台")}处理「{label}」吗？请说确认执行或取消。";
+    }
+
+    internal string CountTasks(long now)
+    {
+        Expire(now);
+        var counts = new List<string>();
+        if (Busy) counts.Add("1 项正在执行");
+        if (Waiting > 0) counts.Add($"{Waiting} 项排队");
+        if (Proposal != null) counts.Add("1 项等你确认");
+        return counts.Count == 0 ? "目前没有未完成的后台任务。" : string.Join("，", counts) + "。";
+    }
+
+    // Retire the old proposal even on a malformed correction. Only OfferTask
+    // can bind a fresh target, prompt and deadline; no queued work is edited.
+    internal VoiceRoute Revise(string replacement, long now)
+    {
+        Expire(now);
+        if (Proposal == null)
+            return new(VoiceIntent.Local, Busy ? "后台任务仍在执行。请先取消或等它完成，再说新任务。" :
+                Waiting > 0 ? "排队的任务没有改变。请先清空队列或等任务完成，再说新任务。" :
+                "没有待确认的任务，请重新说完整的任务。");
+        Decline();
+        string key = FollowUp.NormalizeStopText(replacement);
+        if (key.Length < 2 || !key.Any(char.IsLetterOrDigit) || replacement.Contains("[[") ||
+            replacement.Contains("【【") || MemoryConversation.IsSensitive(replacement) ||
+            Regex.IsMatch(key, @"确认(?:执行|提交|排队|修改|删除|收藏|提醒|完成|记住)|提醒我|^(?:确认|(?:先)?(?:不要|不用|别|取消|不执行|算了)|清空队列|停止后台任务)") ||
+            Regex.IsMatch(key, MemoryConversation.Prefix + @"(?:记住|记一?下|记个事|忘记|忘掉|设提醒|收藏|随手记|(?:添加|新建)待办|(?:修改|删除|清空|更新|保存到|把|将)(?:长期)?记忆)"))
+            return new(VoiceIntent.Local, "已撤下原来的草稿，请重新说完整的任务。");
+        return new(VoiceIntent.Suggest, replacement);
     }
 
     internal VoiceRoute Confirm(long now)
@@ -163,7 +196,16 @@ internal sealed class ConversationDesk
             Regex.IsMatch(words, @"^(?:[嗯唔呃额啊噢哦唉哎哈]{1,6}|那个那个|就是那个)$");
     }
 
-    internal static VoiceRoute Route(string raw, bool pending, DateTime now)
+    private static readonly Regex TaskCount = new(
+        @"^(?:现在|目前)?(?:后台)?(?:一共)?(?:还?有|还剩)(?:几|多少)(?:个|项|条)?(?:后台)?任务(?:在排队|没做完|没完成)?[呢啊呀]?$");
+    private static readonly Regex PreviousResult = new(
+        @"^(?:上一?[个项条]|上次的?|刚才(?:的|那个|那项)?|最近的?)(?:后台)?(?:任务的?)?结果(?:是什么|怎么样|出来了吗|呢)?[啊呀]?$");
+    private static readonly Regex Correction = new(
+        @"^(?:(?:不对|我说错了|说错了)[\s，,。]*)?(?:请你?|麻烦你?)?(?:帮我)?" +
+        @"(?<task>(?:把|将)?(?:我?刚才|刚刚|待确认|上一?[个项条]|这个|那个|这条|那条|(?<running>正在执行|运行中|正在处理|排队中|排队))?(?:的|那个|那条|那项)?(?:后台)?任务[\s，,:：。]*)?" +
+        @"(?:改成|改为|换成|改一下(?=[\s，,:：。]|$|请|帮我|打开|关闭|启动|整理|搜索|查询))[\s，,:：。]*(?<body>.*)$");
+
+    internal static VoiceRoute Route(string raw, bool pending, DateTime now, bool busy = false)
     {
         string text = raw.Trim();
         var key = FollowUp.NormalizeStopText(text);
@@ -172,12 +214,16 @@ internal sealed class ConversationDesk
         if (key is "取消后台任务" or "停止后台任务" or "取消当前任务" or "结束后台任务" or "停止当前任务" or "取消任务" or "别做了" or "任务取消")
             return new(VoiceIntent.StopWork);
         if (key is "清空队列" or "取消排队" or "取消排队任务") return new(VoiceIntent.ClearQueue);
+        if (TaskCount.IsMatch(key) || key is "任务排了几个" or "排队的任务有几个" or "还有几项在排队")
+            return new(VoiceIntent.Count);
         if (key is "后台进度" or "任务进度" or "后台任务进度" or "现在什么进度" or "后台在做什么" ||
             Regex.IsMatch(key, @"^(?:刚才|刚刚)?(?:那个|这个)?(?:后台的?)?(?:任务)?(?:现在)?(?:进度怎么样了?|做到哪儿?了|到哪一步了|做到哪一步了|完成了吗|做完了吗|办好了吗|怎么样了|还要多久)(?:啊|呢|呀)?$"))
             return new(VoiceIntent.Status);
-        if (key is "读一下结果" or "读一下任务结果" or "后台结果" or "任务结果" or "上个任务的结果" or "刚才的任务结果")
+        if (key is "读一下结果" or "读一下任务结果" or "后台结果" or "任务结果" || PreviousResult.IsMatch(key))
             return new(VoiceIntent.Result);
-        if (key is "确认执行" or "确认排队" or "确认提交") return new(VoiceIntent.Confirm);
+        if (key is "确认执行" or "确认排队" or "确认提交")
+            return Regex.IsMatch(text, @"^确\s*认\s*(?:执\s*行|排\s*队|提\s*交)\s*[。.!！]?$")
+                ? new(VoiceIntent.Confirm) : new(VoiceIntent.Local, "没有执行。请重新说一遍任务。");
         if (pending && key is "取消" or "算了" or "不用了" or "不要执行" or "取消确认" or "不执行") return new(VoiceIntent.Decline);
         if (key is "再说一遍" or "重复一下" or "重播" or "重新播报" or "刚才说什么" or "刚才你说什么" or "再念一遍")
             return new(VoiceIntent.Replay);
@@ -191,11 +237,23 @@ internal sealed class ConversationDesk
         if (key is "今天星期几" or "今天是星期几" or "今天几号" or "今天是几号" or "今天几月几日" or "今天周几")
             return new(VoiceIntent.Local, "今天是" + now.ToString("M月d日，dddd", CultureInfo.GetCultureInfo("zh-CN")) + "。");
         if (InstantAnswers.TryAnswer(text) is { } instant) return new(VoiceIntent.Local, instant);
+        // "改成英文" is a normal follow-up without a task. A named task,
+        // however, must never turn into an unrelated desktop command if stale.
+        var revision = Correction.Match(text);
+        if (revision.Success && (pending || busy || revision.Groups["task"].Success))
+        {
+            if (!revision.Groups["task"].Success && Regex.IsMatch(key, @"(?:怎么说|怎么读|怎么写|什么意思|有什么区别)[呢啊呀]?$"))
+                return new(VoiceIntent.Ask, text);
+            if (revision.Groups["running"].Success)
+                return new(VoiceIntent.Local, "不能直接修改执行中或排队的任务。请先取消或等任务完成，再说新任务。");
+            return new(VoiceIntent.Revise, revision.Groups["body"].Value.Trim());
+        }
         var explicitTask = Regex.Match(text, @"^(?:请)?(?:新任务|新增任务|后台任务|交给后台|让后台|后台帮我|在后台|回复后台)[\s，,:：。]*(.*)$");
         if (explicitTask.Success)
         {
             string command = explicitTask.Groups[1].Value.Trim();
-            return command.Any(char.IsLetterOrDigit) ? new(VoiceIntent.Suggest, command)
+            return command.Any(char.IsLetterOrDigit) ? new(VoiceIntent.Suggest, command,
+                text.StartsWith("回复后台", StringComparison.Ordinal) || text.StartsWith("请回复后台", StringComparison.Ordinal))
                 : new(VoiceIntent.Local, "请把任务和要求一起说出来。");
         }
         if (Regex.IsMatch(text, @"^(?:麻烦|请|能不能|可以|再|你|给我|帮我|帮忙|替我|一下|[\s，,])*(?:打开|启动|关闭|搜索|联网|搜一下|查询|查一下|查一查|整理|创建|新建|保存|下载|发送|点击|截屏|截图|删除|运行|安装|把.+(?:放到|移动到|发给|写到|保存到))"))

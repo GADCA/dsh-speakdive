@@ -174,6 +174,7 @@ internal sealed partial class TrayContext : ApplicationContext
         switch (st)
         {
             case EngineState.Woken:
+                _spokenFocus = _settings.WindowActionsEnabled && !_overlay.Offscreen ? DesktopWindows.Foreground : null;
                 _previewing = false;
                 ++_previewId;
                 _sideTurn = _desk.Active || _assistantWorking || _desk.Proposal != null || _dialogue.Active != null
@@ -275,6 +276,7 @@ internal sealed partial class TrayContext : ApplicationContext
     // The user's voice owns the foreground. Never send a desktop cancellation on a wake.
     private void InterruptVoice()
     {
+        _taskCountReply = null;
         _memoryAnswer = null;
         _awaitResume = null;
         _dialogue.Cancel();
@@ -334,9 +336,14 @@ internal sealed partial class TrayContext : ApplicationContext
         }
         _lastActivity = Environment.TickCount64;
         if (HandleMemory(text)) return;
-        var route = ConversationDesk.Route(text, _desk.Proposal != null, DateTime.Now);
+        var route = ConversationDesk.Route(text, _desk.Proposal != null, DateTime.Now, _desk.Busy || _desk.Waiting > 0);
         if (_desk.Active && HandleStreamControl(route, text)) return;
         InterruptVoice();
+        if (!route.ReplyToTask && (route.Intent is VoiceIntent.Ask or VoiceIntent.Suggest) &&
+            WindowCommands.Parse(route.Text, _settings.WindowShortcuts) is { } window &&
+            HandleWindow(window, _desk.Active || _sideTurn || _assistantWorking || _desk.Proposal != null))
+            return;
+        _lastWindow = null;
         if (_settings.CopyTranscript)
         {
             try { Clipboard.SetText(text); } catch (Exception) { Log.Warn("clipboard unavailable"); }
@@ -356,7 +363,7 @@ internal sealed partial class TrayContext : ApplicationContext
             return;
         }
         if (_desk.Active || _sideTurn || _assistantWorking || _desk.Proposal != null ||
-            route.Intent is VoiceIntent.Quiet or VoiceIntent.Resume or VoiceIntent.Confirm or VoiceIntent.Status or VoiceIntent.Result or VoiceIntent.StopWork or VoiceIntent.ClearQueue)
+            route.Intent is VoiceIntent.Quiet or VoiceIntent.Resume or VoiceIntent.Confirm or VoiceIntent.Status or VoiceIntent.Count or VoiceIntent.Revise or VoiceIntent.Result or VoiceIntent.StopWork or VoiceIntent.ClearQueue)
         {
             _sideTurn = true;
             RouteSpeech(route);
@@ -367,6 +374,7 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void SubmitBackground(string text)
     {
+        _lastWindow = null;
         try
         {
             // Never hand a command to a legacy bridge that cannot acknowledge scoped cancellation.
@@ -468,9 +476,13 @@ internal sealed partial class TrayContext : ApplicationContext
         return true;
     }
 
+    private string? _taskCountReply;
+
     private void ShowAnswer(string text, bool spoken, string? status = null)
     {
-        if (_desk.Proposal is { } proposal)
+        if (text == _taskCountReply && _desk.Proposal is { } pending)
+            _overlay.ShowConversation(text, "待确认 · " + pending);
+        else if (_desk.Proposal is { } proposal)
             _overlay.ShowConversation(proposal, _desk.Active ? "核对后说「确认执行」或「取消」" : "点任务条核对并确认");
         else _overlay.ShowReply(text, spoken, _memoryCount, status);
     }
@@ -789,6 +801,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _bridgeNotifications?.Dispose();
         _poll.Dispose();
         InterruptVoice();
+        CancelWindow();
         _bridge.Cancel();
         _tasks?.Close();
         _reader?.Close();

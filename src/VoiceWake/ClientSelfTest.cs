@@ -93,13 +93,19 @@ internal static class ClientSelfTest
             Post("heartbeat", new { at = now, version = 2, instanceId = "first", bridgeVersion = "1.7.0", duplex = 1 });
             Check(client.Status(now).NeedsReload, "detect pre-upgrade module");
             Post("heartbeat", new { at = now, version = 2, instanceId = "first", bridgeVersion = "1.8.0", duplex = 1 });
-            Check(client.Status(now) is { Release: "1.8.0", NeedsReload: false, Duplex: true }, "live bridge capabilities");
+            Check(client.Status(now) is { NeedsReload: true, WindowActions: false }, "legacy bridge cannot authorize local changes");
+            Post("heartbeat", new { at = now, version = 2, instanceId = "first", bridgeVersion = "1.9.0", duplex = 1, windowActions = 1 });
+            Check(client.Status(now) is { Release: "1.9.0", NeedsReload: false, Duplex: true, WindowActions: true }, "live bridge capabilities");
             string a = client.Submit("打开编辑器", false, 1, 2);
+            Guid Epoch(string file) => JsonSerializer.Deserialize<JsonElement>(File.ReadAllBytes(Path.Combine(dir.FullName, "inbox", file)))
+                .GetProperty("windowEpoch").GetGuid();
             using (var record = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(dir.FullName, "inbox", a))))
                 Check(!record.RootElement.GetProperty("ttsEnabled").GetBoolean() && record.RootElement.GetProperty("preview").GetInt32() == 1,
                     "text-only setting and explicit preview");
             Check(client.Cancel() && File.Exists(Path.Combine(client.Folder, "cancel", a)), "independent cancellation marker");
+            client.ResetWindowContext();
             string b = client.Submit("接着查天气", true, 3, 4);
+            Check(Epoch(a) != Epoch(b), "window action invalidates a previous launch");
             Post("reply", new { file = a, id = "a", text = "迟到的回复" });
             Post("last-delivery", new { file = b, status = "accepted" });
             Check(client.Poll(now + 6500) == null && client.Active == b, "early acceptance and late reply");
@@ -117,6 +123,7 @@ internal static class ClientSelfTest
             Check(TrayContext.DisplayReply("\x60\x60\x60json\n{}\n\x60\x60\x60") == "点击查看完整内容", "code-only reply");
             Check(client.Poll(now + 9000, true) == null, "deduplicate");
             string c = client.Submit("下一句", true, 0, 0);
+            Check(Epoch(b) == Epoch(c), "window epoch is stable across ordinary turns");
             Post("progress", new { file = c, state = "done" });
             client.Poll(now + 9100);
             Check(client.Poll(now + 13000)?.state == "error" && client.Active == null, "no reply after done");
@@ -139,6 +146,8 @@ internal static class ClientSelfTest
             Check(CapsuleRenderer.CanvasSize(192, 100, new Size(640, 360)).Width == 640,
                 "fit a narrow monitor at large display scaling");
             ConversationDeskSelfTest.Run(Check);
+            DesktopWindowsSelfTest.Run(Check);
+            WindowCommandsSelfTest.Run(Check);
             CapsuleCaptionSelfTest.Run(Check);
             ReplyAudioSelfTest.Run(Check);
             SpeechStreamSelfTest.Run(Check).GetAwaiter().GetResult();

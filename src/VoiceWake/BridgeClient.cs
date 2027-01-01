@@ -12,6 +12,10 @@ internal sealed class BridgeClient
     private long _started, _doneSince, _lastContact;
     private bool _accepted;
     private string? _instance;
+    // This opaque generation prevents an old launch hint from outliving a local
+    // switch, even if the next command gets cancelled before the bridge reads it.
+    private Guid _windowEpoch = Guid.NewGuid();
+    internal void ResetWindowContext() => _windowEpoch = Guid.NewGuid();
     private string? _priorReply;
     private long _replyStamp;
     private readonly long _boot = Now;
@@ -66,8 +70,8 @@ internal sealed class BridgeClient
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return null; }
     }
 
-    internal const string RequiredVersion = "1.8.0";
-    internal readonly record struct Connection(string? Instance, string? Release, bool Duplex)
+    internal const string RequiredVersion = "1.9.0";
+    internal readonly record struct Connection(string? Instance, string? Release, bool Duplex, bool WindowActions = false)
     {
         public bool Online => Instance != null;
         public bool NeedsReload => Online && (!Version.TryParse(Release, out var v) || v < Version.Parse(RequiredVersion));
@@ -96,7 +100,9 @@ internal sealed class BridgeClient
                 parsed.Build >= 0 && parsed.Revision < 0 && parsed.ToString() == label ? label : null;
             bool duplex = root.TryGetProperty("duplex", out var flag) && flag.ValueKind == JsonValueKind.Number &&
                 flag.TryGetInt32(out var enabled) && enabled == 1;
-            return new(id.GetString(), release, duplex);
+            bool windows = root.TryGetProperty("windowActions", out var local) && local.ValueKind == JsonValueKind.Number &&
+                local.TryGetInt32(out var allow) && allow == 1;
+            return new(id.GetString(), release, duplex, windows);
         }
         catch (Exception e) when (e is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException) { return default; }
     }
@@ -108,7 +114,8 @@ internal sealed class BridgeClient
         string name = $"cmd-{now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.json";
         long tFinal = Now;
         _instance = Heartbeat(tFinal) ?? throw new InvalidOperationException("语音桥未连接");
-        var record = new { ts = now.ToString("yyyy-MM-dd HH:mm:ss"), text, tFinal, speechEndAt, utteranceDoneAt, ttsEnabled, preview = 1, instanceId = _instance };
+        var record = new { ts = now.ToString("yyyy-MM-dd HH:mm:ss"), text, tFinal, speechEndAt, utteranceDoneAt,
+            ttsEnabled, preview = 1, instanceId = _instance, windowEpoch = _windowEpoch };
         string json = JsonSerializer.Serialize(record, new JsonSerializerOptions
             { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
         var inbox = Path.Combine(_data, "inbox");

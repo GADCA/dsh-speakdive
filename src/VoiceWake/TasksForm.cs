@@ -22,6 +22,7 @@ internal sealed class TasksForm : Form
     private readonly System.Windows.Forms.Timer _feedback = new() { Interval = 1800 };
     private string _snapshot = "";
     private string? _proposal;
+    private long? _pressedProposal;
 
     internal TasksForm(ConversationDesk desk, Action confirm, Action cancel, Action clear)
     {
@@ -71,9 +72,15 @@ internal sealed class TasksForm : Form
         _confirm.Dock = DockStyle.Right;
         _cancel.Click += (_, _) => { if (_desk.Busy) cancel(); RefreshTasks(); };
         _clear.Click += (_, _) => { if (_desk.Waiting > 0) clear(); RefreshTasks(); };
+        _confirm.MouseDown += (_, e) => { if (e.Button == MouseButtons.Left) _pressedProposal = _desk.ProposalId; };
+        _confirm.MouseUp += (_, _) => _pressedProposal = null;
+        _confirm.KeyDown += (_, e) => { if (e.KeyCode == Keys.Space) _pressedProposal ??= _desk.ProposalId; };
+        _confirm.KeyUp += (_, _) => _pressedProposal = null;
         _confirm.Click += (_, _) =>
         {
-            if (_proposal != null && _proposal == _desk.Proposal) confirm();
+            bool same = _pressedProposal == null || _pressedProposal == _desk.ProposalId;
+            _pressedProposal = null;
+            if (same && _proposal != null && _proposal == _desk.Proposal) confirm();
             RefreshTasks();
         };
         footer.Controls.AddRange([_clear, new Panel { Dock = DockStyle.Left, Width = 8 }, _cancel,

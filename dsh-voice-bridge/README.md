@@ -6,7 +6,11 @@
 
 ## 快速问答与深度追问
 
-1.8.0 配合 VoiceWake 1.12.0。更新后在 DSH 重载插件或重启 DSH。客户端能直接回答问候、时间、日期和简单算式。语音桥默认对普通模式里明确的闲聊和简短常识题跳过判档，使用一次无工具的文字流，指定 `reasoningEffort: 'off'`，最多 256 个输出 token。快速问答失败会给出提示，不会自动重试为电脑任务。
+1.9.0 配合 VoiceWake 1.13.0。更新后在 DSH 重载插件或重启 DSH。客户端能直接回答问候、时间、日期和简单算式。语音桥默认对普通模式里明确的闲聊和简短常识题跳过判档，使用一次无工具的文字流，指定 `reasoningEffort: 'off'`，最多 256 个输出 token。快速问答失败会给出提示，不会自动重试为电脑任务。
+
+配套的窗口直达由客户端通过 Windows 窗口接口执行。语音桥仅在 `localFastOpen` 与 `autoApproveCuaAccess` 均为 true、`permissionPreset` 为 `danger-full-access` 时发布 `windowActions: 1`。不会写回或放宽宿主配置。新客户端用随机 `windowEpoch` 区分本机窗口操作前后的指令，避免旧的启动提示影响下一次「在里面……」。标记不含应用名称或窗口内容。显式「回复后台」保留在任务会话内。
+
+非启动语句在匹配应用配置之前会先筛选。可能启动应用时仍重新读取本机覆盖文件，内容未变才复用解析结果。文件变更、删除或损坏时不再使用上次的自定义命令。
 
 对整句匹配的部分单次窗口操作和导航按钮，自动分流直接选择 `low`，免去判档和结束判断两个辅助请求。仍使用 DSH 的原会话、原指令、工具和权限。目录变更通知只提前触发原有扫描，保留轮询兜底。新客户端可在普通指令上发送 `preview: 1`，让合成期间的短预览提前出现。使用本机语音时，普通指令用 `ttsEnabled: false` 跳过预合成，前台对话用 `localVoice: 1` 保留分句文本。
 
@@ -69,7 +73,7 @@
 | 文件 | 用途 |
 |---|---|
 | `<inboxDir>/cmd-*.json` | 每条指令用唯一文件名。必填 `text`，建议带 `tFinal` 和当前心跳的 `instanceId`，可带 `ts`、`speechEndAt`、`utteranceDoneAt`、`ttsEnabled`。建议先写临时文件再原子改名。 |
-| `heartbeat.json` | `{"at":<Unix 毫秒>,"version":2,"bridgeVersion":"1.8.0","instanceId":"…","duplex":1}`。`bridgeVersion` 来自运行中的模块。每次加载生成新 ID。客户端把 ID 写入指令，语音桥重载后拒绝执行旧实例遗留的指令。 |
+| `heartbeat.json` | `{"at":<Unix 毫秒>,"version":2,"bridgeVersion":"1.9.0","instanceId":"…","duplex":1,"windowActions":1}`。`bridgeVersion` 来自运行中的模块。每次加载生成新 ID。客户端把 ID 写入指令，语音桥重载后拒绝执行旧实例遗留的指令。 |
 | `last-delivery.json` | 最新回执。含 `file`、`requestId`、`status`、`error`、`attempts`。收到有效指令即写 `accepted`，后续更新为 `delivered`、`error` 或 `cancelled`。 |
 | `progress.json` | 最新进度。按 `file` 匹配，`state` 取 `working`、`done`、`error` 或 `cancelled`。工具进度使用简短动作说明，省略原始命令和参数。 |
 | `reply.json` | 最新回复。含 `file`、`requestId`、`id`、`text`、`speechText`、`endConversation` 等，合成成功时有 `audioPath`。先按 `file` 匹配当前指令，再按 `id` 去重。若最后一个含工具结果的步骤中有明确报错，会标记 `resultUnconfirmed: true`，保留原回复并只朗读待核实提示。 |

@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'voice-wake-bridge'
 // Keep this in the loaded module. Reading the on-disk package version at
 // heartbeat time would falsely report a successful hot reload after an update.
-export const bridgeVersion = '1.8.0'
+export const bridgeVersion = '1.9.0'
 
 // sessionController：创建/改名/发送 prompt；agents：取 live Agent，挂系统提示；
 // workspaceRegistry：把会话放进已有 workspace（侧边栏可见）。
@@ -1158,11 +1158,17 @@ export async function apply(ctx, rawConfig) {
   }
 
   // —— 本地快路径：仅“打开/启动 X”这种单动作指令，0 模型/0 token，直接开 app 并回话 ——
+  const localAppsFile = path.join(stateDir, 'local-apps.json')
+  let appOverrides
   function localApps() {
     const base = config.localApps && typeof config.localApps === 'object' ? config.localApps : DEFAULTS.localApps
-    const apps = { ...base }
     try {
-      const custom = JSON.parse(fs.readFileSync(path.join(stateDir, 'local-apps.json'), 'utf8').replace(/^\uFEFF/, ''))
+      // Compare content on every possible launch. A same-size edit can retain
+      // the file's timestamp, and a removed override must never run from cache.
+      const source = fs.readFileSync(localAppsFile, 'utf8').replace(/^\uFEFF/, '')
+      if (source === appOverrides?.source) return appOverrides.apps
+      const custom = JSON.parse(source)
+      const apps = { ...base }
       for (const [id, entry] of Object.entries(custom)) {
         if (!/^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/.test(id) || !entry || typeof entry !== 'object') continue
         const original = Object.hasOwn(base, id) ? base[id] : null
@@ -1174,8 +1180,13 @@ export async function apply(ctx, rawConfig) {
         // A replacement executable must not inherit arguments/cwd from a different app.
         apps[id] = { ...(exe ? { path: exe } : original), aliases: [...new Set([...(original?.aliases || []), ...aliases])] }
       }
-    } catch (e) { if (e?.code !== 'ENOENT') log('local-apps.json unavailable or invalid; using defaults') }
-    return apps
+      appOverrides = { source, apps }
+      return apps
+    } catch (e) {
+      appOverrides = undefined
+      if (e?.code !== 'ENOENT') log('local-apps.json unavailable or invalid; using defaults')
+      return base
+    }
   }
 
   function tryLocalFastOpen(text) {
@@ -1185,11 +1196,16 @@ export async function apply(ctx, rawConfig) {
     t = t.replace(/^(?:请|麻烦你?|能不能|可以)?\s*(?:帮我|给我)?\s*/, '')
     t = t.replace(/^(?:你好)?小[yi一姨艺医][，,。\s]*/i, '')
     t = t.replace(/\s+/g, '')
+    // Skip synchronous configuration I/O for questions and non-launch actions.
+    // These filters only reject impossible matches. Keep both full expressions
+    // below as the authority for affixes, literal aliases and application order.
+    if (!/^(?:打开|点开|启动|运行|开)|(?:开|启动|运行)(?:一下|吧|呗)?$/.test(t)) return null
+    const upper = t.toUpperCase()
     const apps = localApps()
     for (const [id, app] of Object.entries(apps)) {
       for (const alias of app.aliases || []) {
         const a = String(alias).replace(/\s+/g, '')
-        if (!a) continue
+        if (!a || !upper.includes(a.toUpperCase())) continue
         const re1 = new RegExp(`^(?:打开|点开|启动|运行|开)(?:一下|一个|个)?(?:我的)?${escapeRe(a)}(?:一下|吧|呗)?$`, 'i')
         const re2 = new RegExp(`^(?:把)?${escapeRe(a)}(?:给我|帮我)?(?:打开|点开|启动|运行|开)(?:一下|吧|呗)?$`, 'i')
         if (re1.test(t) || re2.test(t)) return { app, id }
@@ -2223,7 +2239,7 @@ export async function apply(ctx, rawConfig) {
       if (!canPublish(job)) return
       // The OS accepted a launch request. We have not verified a foreground window.
       answer = '正在启动' + label + '。'
-      recentApp = { label, at: Date.now() }
+      recentApp = { label, at: Date.now(), windowEpoch: job.rec?.windowEpoch }
     } else recentApp = null
     deliver(job)
     job.phase = 'replying'
@@ -2291,7 +2307,13 @@ export async function apply(ctx, rawConfig) {
     if (!canSubmit(job)) return
     current = job
     job.phase = 'preparing'
-    if (job.attempts === 0) {
+    if (job.attempts === 0 && /^请?回复后台/.test(job.text)) {
+      // Keep an answer to a pending DSH question in the original session, even
+      // if its content would normally be a launch, quick question or gesture.
+      recentApp = null
+      briefTurns = []
+      job.prompt = job.text
+    } else if (job.attempts === 0) {
       const history = Date.now() < briefUntil ? briefTurns : []
       briefTurns = []
       const fast = tryLocalFastOpen(job.text)
@@ -2299,7 +2321,7 @@ export async function apply(ctx, rawConfig) {
       if (fast || local) return deliverLocal(job, fast, local)
       const app = recentApp
       recentApp = null
-      const refersBack = app && Date.now() - app.at < 90000 &&
+      const refersBack = app && app.windowEpoch === job.rec?.windowEpoch && Date.now() - app.at < 90000 &&
         /它|刚才|刚刚|刚开|这个(?:程序|窗口|应用)|上一个|在(?:里面|里边|上面|其中)/.test(job.text)
       job.prompt = refersBack
         ? '【上一条本地操作：已请求启动' + app.label + '，尚未核实窗口状态。】\n' + job.text
@@ -2372,6 +2394,8 @@ export async function apply(ctx, rawConfig) {
     try {
       fs.writeFileSync(target + '.tmp', JSON.stringify({
         at, version: 2, bridgeVersion, instanceId, duplex: dialogue ? 1 : 0, knowledge: knowledge ? 1 : 0,
+        windowActions: config.autoApproveCuaAccess === true && config.permissionPreset === 'danger-full-access'
+          && config.localFastOpen === true ? 1 : 0,
         memory: 1, memoryDir: path.resolve(memoryDir),
       }), 'utf8')
       fs.renameSync(target + '.tmp', target)

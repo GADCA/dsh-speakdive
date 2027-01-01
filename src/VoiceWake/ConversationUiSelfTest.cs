@@ -159,6 +159,7 @@ internal sealed partial class TrayContext
             new { version = 2, duplex = 1, instanceId, at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
         CheckStreaming(dialogue, instanceId);
         CheckPlaybackUi();
+        CheckWindowUi(instanceId);
         CheckNotebook(dialogue, instanceId);
     }
 }
