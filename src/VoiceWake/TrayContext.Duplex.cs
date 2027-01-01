@@ -1,0 +1,320 @@
+namespace VoiceWake;
+
+/// <summary>All transitions and both file clients are owned by the tray thread.
+/// Recording preempts conversation, never desktop work. Completed work waits for an audio gap.</summary>
+internal sealed partial class TrayContext
+{
+    private readonly ConversationDesk _desk = new();
+    private readonly DialogueClient _dialogue = new(AppPaths.DataDir);
+    private TasksForm? _tasks;
+    private BridgeClient.Event? _repeatable;
+    private bool _sideTurn, _managedTask, _managedCompletion, _announcingTask, _autoSession;
+    private long _lastActivity, _replyHold, _announceAfter, _refreshStandby;
+    private bool _showStandby;
+    private bool _inputBusy => _engine.State is EngineState.Woken or EngineState.Recognizing;
+    private bool _canPresent => !_engine.UserPaused && !_inputBusy && !_previewing && !_replySpeaking &&
+        _engine.State is EngineState.Listening or EngineState.Showing;
+
+    private void StartChat(bool fromWake = false)
+    {
+        if (_engine.UserPaused || _engine.State is EngineState.Error or EngineState.Yielding or EngineState.Starting)
+        {
+            _overlay.ShowNotice("暂时无法边聊边办", "请先恢复监听并检查麦克风");
+            return;
+        }
+        ++_previewId;
+        _previewing = false;
+        InterruptVoice();
+        EndContinuous();
+        _desk.Decline();
+        _engine.SetDuplexMode(true);
+        if (!_engine.DuplexMode)
+        {
+            _overlay.ShowNotice("麦克风暂不可用", "请先恢复监听");
+            return;
+        }
+        _desk.Open();
+        if (_assistantWorking) _managedTask = true;
+        if (_desk.Completion != null) _managedCompletion = true;
+        _autoSession = fromWake || _settings.DuplexOnWake;
+        _overlay.Duplex = true;
+        _lastActivity = Environment.TickCount64;
+        _sideTurn = true;
+        _poll.Interval = 80;
+        TaskChanged();
+        UpdateStatusText();
+        if (!fromWake && !_inputBusy) RenderStandby();
+    }
+
+    private void EndChat(bool announce = true)
+    {
+        bool active = _desk.Active;
+        bool discarded = _desk.Waiting != 0;
+        InterruptVoice();
+        _desk.Close();
+        _repeatable = null;
+        _overlay.Duplex = _autoSession = _sideTurn = false;
+        EndContinuous();
+        _engine.CloseConversation();
+        ++_listenMuteEpoch;
+        SpeakerMute.RestoreAfterListening();
+        TaskChanged();
+        UpdateStatusText();
+        if (announce && (active || _assistantWorking))
+        {
+            _overlay.ShowNotice(active ? "已结束边聊边办" : "已停止本轮对话",
+                discarded ? "当前任务继续，排队已清除" : _assistantWorking ? "后台任务仍在执行" : "说唤醒词可再次开始", 2000);
+            _replyHold = Environment.TickCount64 + 2100;
+        }
+        else _overlay.FadeOut();
+    }
+
+    private void ShowTasks()
+    {
+        if (_tasks == null || _tasks.IsDisposed)
+        {
+            _tasks = new TasksForm(_desk,
+                () => { InterruptVoice(); RouteSpeech(new(VoiceIntent.Confirm)); },
+                CancelBackground,
+                () => { _desk.ClearWaiting(); TaskChanged(); });
+            _tasks.FormClosed += (_, _) => _tasks = null;
+        }
+        _tasks.RefreshTasks();
+        _tasks.Show();
+        if (_tasks.WindowState == FormWindowState.Minimized) _tasks.WindowState = FormWindowState.Normal;
+        Program.EnsureVisible(_tasks);
+        _tasks.Activate();
+    }
+
+    private void TaskChanged()
+    {
+        _tasks?.RefreshTasks();
+        _overlay.SetTask(_desk.Proposal != null || (_desk.Active || _sideTurn) && (_desk.Busy || _desk.HasResults)
+            ? _desk.TaskBadge : null);
+    }
+
+    private void CancelBackground()
+    {
+        if (!_assistantWorking)
+        {
+            if (_desk.Waiting > 0) { _desk.ClearWaiting(); TaskChanged(); Say("已取消排队。"); }
+            else Say("当前没有正在执行的后台任务。");
+            return;
+        }
+        bool sent = _bridge.Cancel();
+        EndWorkingState();
+        var message = sent ? "已请求停止，已清除排队。已完成的操作不会撤销。" : "未能通知语音桥，请在 DSH 中检查任务。";
+        _desk.Cancelled(message);
+        TaskChanged();
+        if (_dialogue.Active != null || _desk.Answer != null || _inputBusy) return;
+        if (_desk.Active || _sideTurn) Say(message);
+        else _overlay.ShowNotice(sent ? "已请求停止" : "未能通知语音桥", sent ? "已完成的操作不会撤销" : "请在 DSH 中检查任务", 3000);
+    }
+
+    private void SubmissionFailed(string text, string error)
+    {
+        _desk.ClearQueue();
+        _desk.Remember(text, error);
+        TaskChanged();
+        Say(error);
+    }
+
+    private void Say(string text, string? spoken = null)
+    {
+        _sideTurn = true;
+        _desk.Answer = new() { text = text, speechText = spoken };
+        _poll.Interval = 80;
+    }
+
+    private void OfferTask(string text)
+    {
+        string prompt = _desk.Suggest(text, Environment.TickCount64);
+        // Never read the confirmation keyword into an open microphone.
+        Say(prompt, "这需要操作电脑，请核对任务后再确认。");
+        TaskChanged();
+    }
+
+    private void RouteSpeech(VoiceRoute request)
+    {
+        long now = Environment.TickCount64;
+        _lastActivity = now;
+        if (request.Intent == VoiceIntent.Confirm)
+        {
+            var decision = _desk.Confirm(now);
+            TaskChanged();
+            if (decision.Intent == VoiceIntent.Confirm)
+            {
+                SubmitBackground(decision.Text);
+                if (_assistantWorking) Say("任务已交给后台，你可以继续说。");
+            }
+            else Say(decision.Text);
+            return;
+        }
+        // Changing the subject invalidates an outstanding proposal. A later “确认执行”
+        // cannot accidentally approve a command which has disappeared from the capsule.
+        if (_desk.Proposal != null)
+        {
+            _desk.Decline();
+            TaskChanged();
+        }
+        switch (request.Intent)
+        {
+            case VoiceIntent.Begin: StartChat(); break;
+            case VoiceIntent.End: EndChat(); break;
+            case VoiceIntent.Quiet:
+                _sideTurn = _desk.Active;
+                _announceAfter = now + 2500;
+                RenderStandby();
+                break;
+            case VoiceIntent.Replay:
+                if (_repeatable is { } previous) _desk.Answer = previous;
+                else Say("还没有可以重播的回答。");
+                break;
+            case VoiceIntent.Decline: Say("好，这条不执行。"); break;
+            case VoiceIntent.Status:
+                Say(_desk.Busy ? "后台正在处理：" + _desk.Progress + (_desk.Waiting > 0 ? $"，还有 {_desk.Waiting} 项排队。" : "。")
+                    : _desk.HasResults ? "后台已返回结果。" + Shorten(DisplayReply(_desk.LastResult), 85) : "还没有后台任务。");
+                break;
+            case VoiceIntent.Result:
+                if (_desk.Completion is { } pending) _desk.Presented(pending);
+                Say(_desk.HasResults ? _desk.LastResult : "暂时没有任务结果。");
+                break;
+            case VoiceIntent.StopWork: CancelBackground(); break;
+            case VoiceIntent.ClearQueue: _desk.ClearQueue(); TaskChanged(); Say("已清除排队，正在执行的任务不受影响。"); break;
+            case VoiceIntent.Local: Say(request.Text); break;
+            case VoiceIntent.Suggest: OfferTask(request.Text); break;
+            case VoiceIntent.Ask:
+                try
+                {
+                    _dialogue.Submit(request.Text, _settings.TtsEnabled, _engine.LastSpeechEndUtcMs,
+                        _engine.LastUtteranceFinishedUtcMs, _desk.Id);
+                    _desk.Question = request.Text;
+                    _poll.Interval = 80;
+                    TaskChanged();
+                    _overlay.ShowConversation(request.Text, "正在想 · 可随时插话", true);
+                }
+                catch (InvalidOperationException) { Say("前台对话未连接，请在 DSH 重载新版语音桥。"); }
+                catch (Exception ex)
+                {
+                    Log.Warn("dialogue submit: " + ex.GetType().Name);
+                    Say("问题没有发出，请检查本机目录权限。");
+                }
+                break;
+        }
+    }
+
+    private void RenderStandby()
+    {
+        if (!_canPresent || _desk.Answer != null || _followUpPending) return;
+        TaskChanged();
+        if (_dialogue.Active != null)
+            _overlay.ShowConversation(_desk.Question, "正在想 · 可随时插话", true);
+        else if (_desk.Proposal != null)
+            ShowAnswer(_desk.Proposal, false);
+        else if (_desk.Active)
+        {
+            _refreshStandby = Environment.TickCount64 + 3000;
+            var available = _dialogue.IsAvailable(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            _overlay.ShowConversation(available ? "边聊边办" : "仅本机问答",
+                available ? "直接说话 · 说「结束聊天」退出" : "请在 DSH 重载新版语音桥");
+        }
+        else if (_assistantWorking)
+            _overlay.ShowWorking(0, _desk.Progress, "");
+        else _overlay.FadeOut();
+    }
+
+    private void PollConversation()
+    {
+        long tick = Environment.TickCount64;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (_desk.Expire(tick))
+        {
+            TaskChanged();
+            if (_canPresent && _dialogue.Active == null && _desk.Answer == null) Say("等待超时，过期的任务没有执行。");
+        }
+        if (!_inputBusy && _state is not (EngineState.Woken or EngineState.Recognizing) && _dialogue.Poll(now) is { } chat)
+        {
+            if (chat.state == "working")
+            {
+                if (_canPresent)
+                    _overlay.ShowConversation(string.IsNullOrEmpty(chat.action) ? _desk.Question : chat.action,
+                        chat.stage ?? "正在回答", true);
+            }
+            else if (chat.state == "error") Say(chat.error ?? "暂时无法回答。");
+            else if (chat.taskSuggested) OfferTask(_desk.Question);
+            else _desk.Answer = chat;
+        }
+
+        var task = _bridge.Poll(now, !_desk.Active && !_sideTurn && _canPresent &&
+            _engine.State is EngineState.Listening or EngineState.Showing);
+        if (task != null && (task.id != null || task.state == "error"))
+        {
+            _managedCompletion = _managedTask || _desk.Active || _sideTurn || _inputBusy;
+            EndWorkingState();
+            _desk.Completed(task, tick);
+            _announceAfter = tick + (_managedCompletion ? 500 : 0);
+            TaskChanged();
+            if (!_managedCompletion && task.state == "error")
+            {
+                _desk.Presented(task);
+                _overlay.ShowNotice(Shorten(task.error ?? "这次没有完成", 60), "点击托盘查看连接状态");
+                return;
+            }
+        }
+        else if (task?.state == "working" && tick - _lastProgress >= 300)
+        {
+            _lastProgress = tick;
+            _desk.Report(task);
+            TaskChanged();
+            if (_canPresent && !_desk.Active && !_sideTurn && _replyHold == 0)
+                _overlay.ShowWorking(task.step, task.stage ?? "正在处理", task.action ?? "");
+        }
+
+        if (_replySpeaking || _inputBusy || _dialogue.Active != null) _lastActivity = tick;
+        if (_desk.Active && tick - _lastActivity > _settings.DuplexIdleSeconds * 1000L &&
+            _desk.Answer == null && _desk.Proposal == null && _desk.Waiting == 0)
+        {
+            EndChat();
+            return;
+        }
+        // Allow a spoken cancellation to land before dispatching another desktop operation.
+        if (_desk.Waiting > 0 && !_assistantWorking && tick >= _announceAfter &&
+            _desk.TakeNext(tick, !_canPresent || _state is EngineState.Woken or EngineState.Recognizing) is { } next)
+            SubmitBackground(next);
+        if (!_canPresent || _dialogue.Active != null) return;
+        if (_replyHold != 0 && tick >= _replyHold)
+        {
+            _replyHold = 0;
+            _sideTurn = _desk.Active || _desk.Proposal != null;
+            _showStandby = true;
+        }
+
+        var ready = _desk.Ready(_followUpPending);
+        bool isTask = ready != null && ready == _desk.Completion;
+        if (isTask && (tick < _announceAfter || _replyHold != 0)) return;
+        if (ready != null)
+        {
+            _announcingTask = isTask;
+            if (isTask && _managedCompletion) _sideTurn = true;
+            string text = ready.error ?? ready.text ?? "";
+            var spoken = ready.speechText;
+            string audio = ready.audioPath ?? "";
+            if (isTask && _managedCompletion)
+            {
+                string summary = DisplayReply(text, ready.resultUnconfirmed);
+                text = "后台任务 · " + text;
+                if (string.IsNullOrEmpty(audio) || !File.Exists(audio))
+                    spoken = "后台任务有结果了。" + Shorten(summary, 90);
+            }
+            if (!OnAssistantReply(text, ready.followUp, ready.endConversation, audio, spoken, ready.resultUnconfirmed)) return;
+            // Replaying speech must not repeat a desktop effect or re-arm an old confirmation.
+            if (_desk.Active && _desk.Proposal == null && !ready.endConversation && ready.error == null)
+                _repeatable = new() { text = text, speechText = spoken, audioPath = audio, resultUnconfirmed = ready.resultUnconfirmed };
+            _desk.Presented(ready);
+            _showStandby = false;
+        }
+        else if (_showStandby) { _showStandby = false; RenderStandby(); }
+        else if (_desk.Active && tick >= _refreshStandby && _replyHold == 0 && _desk.Proposal == null)
+            RenderStandby();
+    }
+}

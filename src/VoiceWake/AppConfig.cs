@@ -105,6 +105,14 @@ public sealed class AppSettings
     public int FollowUpWaitMs { get; set; } = 5000;
     /// <summary>true（默认）= 每轮回复后都自动续听 5 秒；false = 只有模型输出 [[FOLLOW_UP]] 标记才续听的旧行为。</summary>
     public bool FollowUpAlways { get; set; } = true;
+    // Opt-in only. A fresh launch still waits for a deliberate wake or tray gesture.
+    public bool DuplexOnWake { get; set; }
+    private int _duplexIdleSeconds = 60;
+    public int DuplexIdleSeconds
+    {
+        get => _duplexIdleSeconds;
+        set => _duplexIdleSeconds = Math.Clamp(value, 10, 300);
+    }
     /// <summary>续听时额外的「停止词」；内置还识别 不用了 / 算了 / 取消 / 停止 … 的常见变体。</summary>
     public string[] FollowUpStopWords { get; set; } = { "不用了", "不用", "算了", "取消", "停止", "不需要了", "没事了", "先这样", "结束" };
 
@@ -176,6 +184,8 @@ public sealed class AppSettings
             apply.Add(() => update(value));
         }
         Set("followUpAlways", s => s.FollowUpAlways, v => FollowUpAlways = v);
+        Set("duplexOnWake", s => s.DuplexOnWake, v => DuplexOnWake = v);
+        Set("duplexIdleSeconds", s => s.DuplexIdleSeconds, v => DuplexIdleSeconds = v);
         Set("followUpWaitMs", s => s.FollowUpWaitMs, v => FollowUpWaitMs = v);
         Set("playCueSound", s => s.PlayCueSound, v => PlayCueSound = v);
         Set("muteOtherSpeakersWhileListening", s => s.MuteOtherSpeakersWhileListening, v => MuteOtherSpeakersWhileListening = v);

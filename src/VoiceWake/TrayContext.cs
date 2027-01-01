@@ -43,23 +43,32 @@ internal sealed partial class TrayContext : ApplicationContext
         _startupThreshold = _settings.Kws.Threshold;
         _ = _ui.Handle;
         _engine = new VoiceEngine(_settings);
+        _menu = new TrayMenu(_updatesItem, _updates.CurrentVersion);
         _overlay = new OverlayForm(_settings)
         {
             LevelSource = () => _previewing ? CapsulePreview.SampleLevel((Environment.TickCount64 - _previewStart) / 1000f)
                                              : _engine.InputLevel
         };
         _overlay.StopRequested += StopInteraction;
+        _overlay.TalkRequested += ListenNow;
+        _overlay.TaskRequested += ShowTasks;
+        _menu.Tasks.Click += (_, _) => ShowTasks();
+        _menu.Duplex.Click += (_, _) =>
+        {
+            if (_desk.Active) EndChat();
+            else StartChat();
+        };
         _overlay.ReadRequested += () => { if (_previewing) StopInteraction(); else ShowLastReply(); };
 
-        _menu = new TrayMenu(_updatesItem, _updates.CurrentVersion);
         _menu.Pause.Click += (_, _) =>
         {
-            if (!_engine.UserPaused) StopInteraction();
+            if (!_engine.UserPaused) EndChat(announce: false);
             _engine.SetUserPaused(!_engine.UserPaused);
         };
         _continuousItem.ToolTipText = "下一次唤醒后直接接着说，不自动截屏。说「停止吧」或点击停止退出。";
         _continuousItem.Click += (_, _) =>
         {
+            if (_continuousItem.Checked && _desk.Active) EndChat(announce: false);
             if (_continuousItem.Checked && !_overlay.HasAction)
                 _overlay.ShowNotice("下次唤醒后连续对话", "说「停止吧」结束 · 仅按需看屏");
             else if (_continuous) StopInteraction();
@@ -68,7 +77,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _autostartItem.Checked = Autostart.IsEnabled();
         _autostartItem.Click += (_, _) => SetAutostart(_autostartItem.Checked);
         _menu.Read.Click += (_, _) => ShowLastReply();
-        _menu.Stop.Click += (_, _) => StopInteraction();
+        _menu.Stop.Click += (_, _) => { if (_assistantWorking) CancelBackground(); else StopInteraction(); };
         _menu.Start.Click += (_, _) => ListenNow();
         _menu.Preferences.Click += (_, _) => ShowPreferences();
         _menu.Preview.Click += (_, _) => Preview();
@@ -80,6 +89,10 @@ internal sealed partial class TrayContext : ApplicationContext
         _menu.Opening += (_, _) =>
         {
             _menu.Stop.Available = _overlay.HasAction || _assistantWorking || _continuous || _replySpeaking;
+            _menu.Stop.Text = _assistantWorking ? "取消后台任务" : _replySpeaking ? "停止播报" : "停止本轮";
+            _menu.Duplex.Checked = _desk.Active;
+            _menu.Duplex.Text = _desk.Active ? "结束边聊边办" : "边聊边办";
+            _menu.Tasks.Text = _assistantWorking ? "后台任务 · 进行中" : "后台任务";
             _menu.SetStatus(online: _bridge.IsOnline(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
         };
         _iconColor = Color.FromArgb(47, 125, 236);
@@ -92,7 +105,11 @@ internal sealed partial class TrayContext : ApplicationContext
         _engine.StateChanged += (st, detail) => InputUi(() => OnStateChanged(st, detail));
         _engine.PartialText += text => InputUi(() => _overlay.ShowPartial(text));
         _engine.FinalText += text => InputUi(() => OnFinalText(text));
-        _engine.Notice += text => InputUi(() => _overlay.ShowNotice(text));
+        _engine.Notice += text => InputUi(() =>
+        {
+            _overlay.ShowNotice(text);
+            if (_desk.Active || _sideTurn) _replyHold = Environment.TickCount64 + 1800;
+        });
         _engine.FastEyeStopped += () => InputUi(EndContinuous);
         if (args.Contains("--paused")) _engine.SetUserPaused(true);
         _engine.Start();
@@ -138,6 +155,10 @@ internal sealed partial class TrayContext : ApplicationContext
             case EngineState.Woken:
                 _previewing = false;
                 ++_previewId;
+                _sideTurn = _desk.Active || _assistantWorking || _desk.Proposal != null || _dialogue.Active != null
+                    || _desk.Completion != null || _sideTurn && (_replySpeaking || _replyHold > Environment.TickCount64);
+                if (!_desk.Active && !_continuousItem.Checked && _settings.DuplexOnWake && !_engine.FollowUpActive)
+                    StartChat(fromWake: true);
                 if (_continuousItem.Checked && !_continuous)
                 {
                     _continuous = _overlay.Continuous = true;
@@ -151,8 +172,16 @@ internal sealed partial class TrayContext : ApplicationContext
                 else
                 {
                     bool interrupt = _assistantWorking || _replySpeaking;
-                    if (interrupt || _followUpPending) Interrupt();
-                    if (!interrupt && !waitingForRequest && _settings.PlayCueSound)
+                    // A short sound can be rejected as echo or empty input after ASR. Stop
+                    // speech immediately but retire outstanding text only for a real utterance.
+                    if (_desk.Active)
+                    {
+                        CancelReplySpeech();
+                        _replyHold = 0;
+                    }
+                    else InterruptVoice();
+                    _lastActivity = Environment.TickCount64;
+                    if (!interrupt && !_desk.Active && !waitingForRequest && _settings.PlayCueSound)
                     {
                         try { WakeChime.Play(Path.Combine(AppPaths.DataDir, "wake-chime.wav")); chime = true; }
                         catch (Exception e) { Log.Warn("cue chime failed: " + e.Message); }
@@ -164,13 +193,21 @@ internal sealed partial class TrayContext : ApplicationContext
                 _overlay.ShowThinking();
                 break;
             case EngineState.Error:
-                if (!_assistantWorking && !_replySpeaking) _overlay.ShowNotice("麦克风暂不可用", "请检查设备连接或麦克风权限");
+                if (_desk.Active) EndChat(announce: false);
+                if (!_replySpeaking) _overlay.ShowNotice("麦克风暂不可用", "请检查设备连接或麦克风权限");
                 break;
             case EngineState.Listening:
             case EngineState.Paused:
             case EngineState.Yielding:
             case EngineState.Starting:
-                if (!_replySpeaking && !_assistantWorking && !_followUpPending && !_previewing) _overlay.FadeOut();
+                if ((st is EngineState.Paused or EngineState.Yielding) && _desk.Active) EndChat(announce: false);
+                if (st == EngineState.Listening && (_desk.Active || _assistantWorking) && _replyHold == 0)
+                {
+                    _sideTurn = _desk.Active || _dialogue.Active != null || _desk.Proposal != null;
+                    RenderStandby();
+                }
+                if (!_replySpeaking && !_assistantWorking && !_followUpPending && !_previewing && !_desk.Active
+                    && _dialogue.Active == null && _replyHold <= Environment.TickCount64) _overlay.FadeOut();
                 break;
         }
         ApplyListeningMute(st, chime);
@@ -210,42 +247,57 @@ internal sealed partial class TrayContext : ApplicationContext
     }
 
 
-    private bool Interrupt()
+    // The user's voice owns the foreground. Never send a desktop cancellation on a wake.
+    private void InterruptVoice()
     {
-        bool requested = _bridge.Cancel();
-        EndWorkingState();
+        _dialogue.Cancel();
+        _desk.DropQuestion();
         CancelReplySpeech();
         _followUpPending = false;
         _pinnedReply = null;
-        return requested;
+        _replyHold = 0;
+        _showStandby = false;
     }
 
     private void StopInteraction()
     {
         ++_previewId;
         if (_previewing) { _previewing = false; _overlay.FadeOut(); return; }
-        bool working = _assistantWorking;
-        bool sent = Interrupt();
-        EndContinuous();
-        _engine.CancelListening();
-        ++_listenMuteEpoch;
-        SpeakerMute.RestoreAfterListening();
-        _overlay.FadeOut();
-        if (working) Ui(() => _overlay.ShowNotice(sent ? "已请求停止" : "未能通知语音桥",
-            sent ? "不会继续播报这一轮" : "请检查 DSH 中的任务", 2200));
-        UpdateStatusText();
+        if (_desk.Active && (_replySpeaking || _dialogue.Active != null))
+        {
+            InterruptVoice();
+            RenderStandby();
+        }
+        else if (_assistantWorking && !_desk.Active && !_sideTurn && !_replySpeaking
+                 && _engine.State is not (EngineState.Woken or EngineState.Recognizing)) CancelBackground();
+        else EndChat();
     }
 
     private void OnFinalText(string text)
     {
         _previewing = false;
         ++_previewId;
+        _lastActivity = Environment.TickCount64;
         ApplyListeningMute(EngineState.Showing, false);
-        Interrupt();
+        InterruptVoice();
         if (_settings.CopyTranscript)
         {
             try { Clipboard.SetText(text); } catch (Exception) { Log.Warn("clipboard unavailable"); }
         }
+        var route = ConversationDesk.Route(text, _desk.Proposal != null, DateTime.Now);
+        if (route.Intent == VoiceIntent.Begin) { StartChat(); return; }
+        if (_desk.Active || _sideTurn || _assistantWorking || _desk.Proposal != null ||
+            route.Intent is VoiceIntent.Quiet or VoiceIntent.Confirm or VoiceIntent.Status or VoiceIntent.Result or VoiceIntent.StopWork or VoiceIntent.ClearQueue)
+        {
+            _sideTurn = true;
+            RouteSpeech(route);
+            return;
+        }
+        SubmitBackground(text);
+    }
+
+    private void SubmitBackground(string text)
+    {
         try
         {
             // Never hand a command to a legacy bridge that cannot acknowledge scoped cancellation.
@@ -253,20 +305,24 @@ internal sealed partial class TrayContext : ApplicationContext
         }
         catch (InvalidOperationException)
         {
-            _overlay.ShowNotice("语音桥未连接", "请启动 DSH 或重载新版语音桥");
+            SubmissionFailed(text, "语音桥未连接，请启动 DSH 或重载语音桥。");
             return;
         }
         catch (Exception e)
         {
             Log.Warn($"submission failed: {e.GetType().Name}");
-            _overlay.ShowNotice("指令未发出", "请检查数据目录的写入权限");
+            SubmissionFailed(text, "指令未发出，请检查数据目录的写入权限。");
             return;
         }
         _lastProgress = Environment.TickCount64;
         _poll.Interval = 100;
         _assistantWorking = true;
+        _desk.Started(text);
+        _managedTask = _desk.Active || _sideTurn;
+        TaskChanged();
         _engine.SetAssistantWorking(true);
-        _overlay.ShowFinal(text);
+        if (_desk.Active) RenderStandby();
+        else _overlay.ShowFinal(text);
         UpdateStatusText();
     }
 
@@ -282,33 +338,11 @@ internal sealed partial class TrayContext : ApplicationContext
     {
         try
         {
-            int interval = _assistantWorking ? 100 : 700;
+            int interval = _assistantWorking || _dialogue.Active != null || _desk.Active || _desk.Proposal != null ||
+                _desk.Answer != null || _desk.Completion != null || _replyHold != 0 ? 80 : 700;
             if (_poll.Interval != interval) _poll.Interval = interval;
-            var ev = _bridge.Poll(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                !_engine.UserPaused && !_previewing && !_replySpeaking && _engine.State is EngineState.Listening or EngineState.Showing);
+            PollConversation();
             _pollWarned = false;
-            if (ev == null) return;
-            if (ev.id != null)
-            {
-                // KWS may have detected a barge-in before the UI's queued Woken notification.
-                if (_engine.State is EngineState.Woken or EngineState.Recognizing or EngineState.Paused)
-                {
-                    EndWorkingState();
-                    return;
-                }
-                OnAssistantReply(ev.text ?? "", ev.followUp, ev.endConversation, ev.audioPath ?? "", ev.speechText, ev.resultUnconfirmed);
-                return;
-            }
-            if (ev.state == "error")
-            {
-                EndWorkingState();
-                _overlay.ShowNotice(Shorten(ev.error ?? "这次没有完成", 60), "点击托盘查看连接状态");
-                return;
-            }
-            if (ev.state != "working" || Environment.TickCount64 - _lastProgress < 380) return;
-            string stage = ev.stage ?? "正在处理";
-            string action = ev.action ?? "";
-            _overlay.ShowWorking(ev.step, stage, action);
         }
         catch (Exception ex)
         {
@@ -317,33 +351,40 @@ internal sealed partial class TrayContext : ApplicationContext
         }
     }
 
-    private void OnAssistantReply(string rawText, bool followUpFlag, bool endConversationFlag, string audioPath, string? spokenText, bool unconfirmed)
+    private bool OnAssistantReply(string rawText, bool followUpFlag, bool endConversationFlag, string audioPath, string? spokenText, bool unconfirmed)
     {
-        EndWorkingState();
         var parsed = FollowUp.StripMarker(rawText);
         string text = DisplayReply(parsed.Text, unconfirmed);
         string speakText = spokenText == null ? text : spokenText.Trim();
         if (speakText.Length == 0) speakText = "点击胶囊可以查看完整内容。";
-        CancelReplySpeech();
-        if (!_engine.SetTtsSpeaking(true)) return;
+        if (!_engine.SetTtsSpeaking(true, speakText)) return false;
+        ++_replyEpoch;
         _replyFollowUp = (followUpFlag || parsed.Flagged) && !endConversationFlag;
         _replyEndConversation = endConversationFlag;
         _lastReply = string.IsNullOrWhiteSpace(parsed.Text) ? text : parsed.Text;
         _lastSummary = text;
         _menu.Read.Enabled = true;
-        _overlay.ShowReply(text, _settings.TtsEnabled);
+        ShowAnswer(text, _settings.TtsEnabled);
         _replySpeaking = true;
         UpdateStatusText();
 
         if (!_settings.TtsEnabled)
         {
             FinishReply(false);
-            return;
+            return true;
         }
         var cts = new CancellationTokenSource();
         _replyCts = cts;
         var previous = _replyTask ?? Task.CompletedTask;
         _replyTask = SpeakReplyAfterAsync(previous, speakText, _replyEpoch, cts, audioPath);
+        return true;
+    }
+
+    private void ShowAnswer(string text, bool spoken)
+    {
+        if (_desk.Proposal is { } proposal)
+            _overlay.ShowConversation(proposal, _desk.Active ? "核对后说「确认执行」或「取消」" : "点任务条核对并确认");
+        else _overlay.ShowReply(text, spoken);
     }
 
     /// <summary>
@@ -359,7 +400,7 @@ internal sealed partial class TrayContext : ApplicationContext
         {
             if (cts.IsCancellationRequested) { cts.Dispose(); return; }
             var speaker = new ReplySpeaker(_settings.TtsVoice, _settings.TtsRate,
-                Path.Combine(AppPaths.Root, "scripts", "edge_tts_helper.py"), Path.Combine(_bridge.Folder, "tts-cache"), _settings.TtsPython);
+                Path.Combine(AppPaths.Root, "scripts", "edge_tts_helper.py"), Path.Combine(_bridge.Folder, "tts-cache"), _settings.TtsPython, _engine);
             if (!string.IsNullOrWhiteSpace(audioPath) && File.Exists(audioPath))
             {
                 Log.Info("tts: playing pre-synthesized audio " + Path.GetFileName(audioPath));
@@ -418,6 +459,14 @@ internal sealed partial class TrayContext : ApplicationContext
         _replyFollowUp = false;
         bool endConversation = _replyEndConversation;
         _replyEndConversation = false;
+        if (_desk.Active || _sideTurn)
+        {
+            _lastActivity = Environment.TickCount64;
+            _replyHold = _lastActivity + (spoke ? 1000 : 3400);
+            if (!spoke) ShowAnswer(_lastSummary, false);
+            if (endConversation && _desk.Active && !_announcingTask) EndChat();
+            return;
+        }
         // Continuous mode remains armed until the stop phrase or explicit cancellation.
         // In normal mode the model's hidden END_CONVERSATION marker overrides the default
         // always-follow-up setting: reply is still spoken, then auto-listening is not restarted.
@@ -490,8 +539,10 @@ internal sealed partial class TrayContext : ApplicationContext
             EngineState.Yielding => "等待麦克风空闲",
             EngineState.Woken => _continuous ? "连续对话中" : "正在听",
             EngineState.Recognizing => "正在识别语音",
-            _ when _assistantWorking => "正在执行任务",
+            _ when _desk.Active && _assistantWorking => "边聊边办 · 后台执行中",
             _ when _replySpeaking => "正在播报",
+            _ when _desk.Active => "边聊边办 · 可直接说话",
+            _ when _assistantWorking => "正在执行任务",
             EngineState.Starting => "正在启动",
             _ => $"说「{_settings.WakeWord}」唤醒",
         };
@@ -524,7 +575,8 @@ internal sealed partial class TrayContext : ApplicationContext
                 settings.FormClosed += (_, _) => _preferences = null;
                 settings.Saved += () =>
                 {
-                    if (!_settings.TtsEnabled && _replySpeaking) StopInteraction();
+                    if (!_settings.TtsEnabled && _replySpeaking) { CancelReplySpeech(); RenderStandby(); }
+                    if (_autoSession && !_settings.DuplexOnWake) EndChat();
                     ApplyListeningMute(_state, false);
                 };
             }
@@ -551,7 +603,8 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private async void Preview()
     {
-        if (_assistantWorking || _replySpeaking || _followUpPending || _engine.State is EngineState.Woken or EngineState.Recognizing) return;
+        if (_assistantWorking || _replySpeaking || _followUpPending || _desk.Active || _dialogue.Active != null ||
+            _engine.State is EngineState.Woken or EngineState.Recognizing) return;
         int id = ++_previewId;
         _previewStart = Environment.TickCount64;
         _previewing = true;
@@ -592,7 +645,9 @@ internal sealed partial class TrayContext : ApplicationContext
         _exiting = true;
         ShutdownUpdates();
         _poll.Dispose();
-        Interrupt();
+        InterruptVoice();
+        _bridge.Cancel();
+        _tasks?.Close();
         _reader?.Close();
         _engine.Dispose();
         SpeakerMute.RestoreAfterListening();
@@ -608,7 +663,8 @@ internal sealed partial class TrayContext : ApplicationContext
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool DestroyIcon(IntPtr icon);
 
-    private static string Shorten(string s, int n) => string.IsNullOrEmpty(s) ? "" : (s.Length <= n ? s : s.Substring(0, n) + "…");
+    private static string Shorten(string s, int n) => string.IsNullOrEmpty(s) ? "" :
+        s.Length <= n ? s : s[..(char.IsHighSurrogate(s[n - 1]) ? n - 1 : n)] + "…";
 
     // ---- tray icon drawn on the fly ----
     private static System.Drawing.Icon BuildIcon(Color accent)

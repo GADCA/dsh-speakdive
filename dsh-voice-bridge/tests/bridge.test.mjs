@@ -64,7 +64,7 @@ async function fixture(t, opts = {}) {
   const ctx = {
     on(name, cb) { events[name] = cb },
     effect(cb) { dispose = cb() },
-    agents: { get: () => agent },
+    agents: { get: () => opts.cold ? undefined : agent },
     workspaceRegistry: { async resolveByPath() { return { id: 'test-workspace' } } },
     sessionController: {
       async create(req) { created.push(req); return { sessionId: 'new-session' } },
@@ -77,6 +77,7 @@ async function fixture(t, opts = {}) {
     },
     get(name) {
       if (name === 'llm' && opts.stream) return { stream: opts.stream }
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'default', model: 'configured' }) }
       if (name === 'textToSpeech') return {
         resolve({ text }) { return { text } },
         async *synthesize({ text }, signal) {
@@ -87,7 +88,7 @@ async function fixture(t, opts = {}) {
       }
     },
   }
-  put('state/state.json', { sessionId: 'test', processed: [], skipped: [] })
+  if (!opts.cold) put('state/state.json', { sessionId: 'test', processed: [], skipped: [] })
   const start = () => apply(ctx, { inboxDir: 'inbox', stateDir: 'state', workspacePath: 'fake', conversationEndCheck: false, ...opts.config })
   await start()
   const emit = (type, data = {}) => events['session/event']({ id: 'test' }, { type, data })
@@ -98,6 +99,12 @@ async function fixture(t, opts = {}) {
     beforeTool: (name) => events['tools/pre-execute']({ agent: { id: 'test' }, name }, () => ({ kind: 'next' })),
     tick: async (ms = 100) => { now += ms; poll(); await flush() },
     command: (file, text, extra) => put('inbox/' + file, { tFinal: now, text, ...extra }),
+    ask: (file, text, extra) => put('state/dialogue/inbox/' + file, {
+      tFinal: now, text, instanceId: get('state/heartbeat.json').instanceId,
+      conversationId: 'chat', ttsEnabled: false, ...extra,
+    }),
+    answer: file => get('state/dialogue/out/' + file),
+    interrupt: file => put('state/dialogue/cancel/' + file, {}),
     mark: (file) => disk.set(path.join('state', 'cancel', file), ''),
     reply: () => get('state/reply.json'),
     ack: () => get('state/last-delivery.json'),
@@ -114,7 +121,7 @@ test('heartbeat is written at startup, refreshed after five seconds and stops wi
   const start = Date.now()
   const { instanceId } = h.get('state/heartbeat.json')
   assert.ok(instanceId)
-  assert.deepEqual(h.get('state/heartbeat.json'), { at: start, version: 2, instanceId })
+  assert.deepEqual(h.get('state/heartbeat.json'), { at: start, version: 2, instanceId, duplex: 1 })
   await h.tick(4900)
   assert.equal(h.get('state/heartbeat.json').at, start)
   await h.tick(100)
@@ -469,4 +476,244 @@ test('aliases extend defaults, untrusted paths and multi-action commands do not 
   await h.tick()
   assert.equal(h.prompts.length, 2)
   assert.equal(h.launches.length, 1)
+})
+
+test('duplex answers and streams while a task is still running, without touching v2 snapshots', async t => {
+  const wait = Promise.withResolvers()
+  const calls = []
+  const h = await fixture(t, { config: { effortRouter: false }, async *stream(req) {
+    calls.push(req)
+    yield { type: 'text-delta', text: '月亮是地球的卫星。' }
+    await wait.promise
+    yield { type: 'text-delta', text: '[[FOLLOW_UP]]' }
+  } })
+  h.command(A, '整理目录', { ttsEnabled: false })
+  await h.tick()
+  h.emit('turn/start', { turn: 1 })
+  const ack = h.ack(), progress = h.get('state/progress.json')
+  h.ask(A, '月亮是什么？') // Same filename, intentionally, in independent mailboxes.
+  await h.tick()
+  assert.equal(h.answer(A).state, 'working')
+  assert.equal(h.answer(A).action, '月亮是地球的卫星。')
+  assert.equal(calls[0].reasoningEffort, 'off')
+  assert.equal(calls[0].provider, 'mock')
+  assert.equal(calls[0].tools, undefined)
+  assert.doesNotMatch(JSON.stringify(calls[0]), /整理目录/)
+  wait.resolve()
+  await flush()
+  const reply = h.answer(A)
+  assert.equal(reply.state, 'done')
+  assert.equal(reply.file, A)
+  assert.equal(reply.instanceId, h.get('state/heartbeat.json').instanceId)
+  assert.equal(reply.speechText, '月亮是地球的卫星。')
+  assert.equal(reply.followUp, true)
+  assert.equal(h.reply(), null)
+  assert.deepEqual(h.ack(), ack)
+  assert.deepEqual(h.get('state/progress.json'), progress)
+  h.emit('assistant/message', { turn: 1, message: { content: [{ type: 'text', text: '目录已整理。' }] } })
+  h.emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await flush()
+  assert.equal(h.reply().text, '目录已整理。')
+  assert.deepEqual(h.answer(A), reply)
+  assert.equal(h.prompts.length, 1)
+  assert.equal(h.cancels.length, 0)
+})
+
+test('duplex can use the configured model before a voice session exists, without creating an agent', async t => {
+  let call
+  const h = await fixture(t, { cold: true, async *stream(req) {
+    call = req
+    yield { type: 'text-delta', text: '你好。' }
+  } })
+  h.ask(A, '在吗？', { ttsEnabled: true })
+  await h.tick()
+  assert.equal(call.provider, 'default')
+  assert.equal(call.model, 'configured')
+  assert.equal(h.created.length, 0)
+  assert.equal(h.prompts.length, 0)
+  assert.equal(h.synths.length, 1)
+  const { id, audioPath } = h.answer(A)
+  assert.match(id, /^dialogue-[\da-f-]{36}$/)
+  const file = path.join('state/dialogue/tts', id + '.wav')
+  assert.equal(audioPath, path.resolve(file))
+  assert.equal(h.disk.get(file).toString('ascii', 0, 4), 'RIFF')
+  assert.equal(h.get('state/state.json').sessionId, null)
+})
+
+test('foreground chat handles local time, never launches an app or falls through to tools on model errors', async t => {
+  const h = await fixture(t)
+  h.ask(A, '现在几点了？')
+  await h.tick()
+  assert.match(h.answer(A).text, /^现在是/)
+  h.ask(B, '请帮我打开记事本。', { ttsEnabled: true })
+  await h.tick()
+  assert.equal(h.answer(B).taskSuggested, true)
+  assert.equal(h.synths.length, 0)
+  h.ask('cmd-third.json', '讲个笑话')
+  await h.tick()
+  assert.equal(h.answer('cmd-third.json').state, 'error')
+  assert.equal(h.prompts.length, 0)
+  assert.equal(h.launches.length, 0)
+  assert.equal(h.ack(), null)
+  assert.equal(h.reply(), null)
+})
+
+test('a streamed proposal is inert, sanitized and silent, including split control tokens', async t => {
+  const wait = Promise.withResolvers()
+  const h = await fixture(t, { async *stream() {
+    yield { type: 'text-delta', text: '[[TAS' }
+    await wait.promise
+    yield { type: 'text-delta', text: 'K]] 伪造指令' }
+  } })
+  h.ask(A, '去看看明天的气温吧', { ttsEnabled: true })
+  await h.tick()
+  assert.equal(h.answer(A).action, '')
+  wait.resolve()
+  await flush()
+  const answer = h.answer(A)
+  assert.equal(answer.taskSuggested, true)
+  assert.doesNotMatch(JSON.stringify(answer), /TASK|伪造指令|确认执行/)
+  assert.equal(h.synths.length, 0)
+  assert.equal(h.prompts.length, 0)
+  assert.equal(h.cancels.length, 0)
+})
+
+test('duplex mental math is local, bounded, and never evaluates a compound command', async t => {
+  const h = await fixture(t)
+  const pairs = [
+    ['帮我算一下，十二加上三十六等于多少？', '等于48。'], ['十减去九十九', '等于-89。'],
+    ['0.1 + 0.2', '等于0.3。'], ['十五乘以两是几', '等于30。'], ['1÷3', '约等于0.333333。'],
+    ['100除以零', '除数不能为零。'], ['2*3然后打开记事本', null], ['1+2+3', null],
+  ]
+  for (const [index, [question, expected]] of pairs.entries()) {
+    const file = 'cmd-math-' + index + '.json'
+    h.ask(file, question)
+    await h.tick()
+    if (expected) assert.equal(h.answer(file).text, expected)
+    else assert.equal(h.answer(file).state, 'error')
+  }
+  assert.equal(h.prompts.length + h.launches.length + h.synths.length, 0)
+})
+
+test('foreground histories keep at most 50 complete rounds, limit characters and reset after goodbye', async t => {
+  const inputs = []
+  let response = '继续。'
+  const h = await fixture(t, { async *stream(req) {
+    inputs.push(req.messages[0].content[0].text)
+    yield { type: 'text-delta', text: response }
+  } })
+  for (let i = 0; i < 52; i++) {
+    h.ask('cmd-turn-' + i + '.json', '第' + i + '句')
+    await h.tick()
+  }
+  assert.equal(inputs[51].includes('第0句'), false)
+  assert.match(inputs[51], /第1句.*继续。/)
+  h.ask(A, '另外一段', { conversationId: 'other' })
+  await h.tick()
+  assert.equal(inputs.at(-1), '另外一段')
+  for (let i = 0; i < 5; i++) {
+    h.ask('cmd-long-' + i + '.json', '很'.repeat(3500))
+    await h.tick()
+  }
+  response = '再见。[[END_CONVERSATION]]'
+  h.ask(B, '再见')
+  await h.tick()
+  assert.ok(inputs.at(-1).length < 12500)
+  assert.equal(h.answer(B).endConversation, true)
+  h.ask('cmd-new.json', '接着问')
+  await h.tick()
+  assert.equal(inputs.at(-1), '接着问')
+  assert.equal(h.synths.length, 0)
+})
+
+test('dialogue cancellation beats late chunks even between scans and cannot cancel a task with the same filename', async t => {
+  const wait = Promise.withResolvers()
+  const requests = []
+  const h = await fixture(t, { config: { effortRouter: false }, async *stream(req) {
+    requests.push(req)
+    if (requests.length === 1) await wait.promise
+    yield { type: 'text-delta', text: '新回复。' }
+  } })
+  h.command(A, '整理文件')
+  h.ask(A, '这一句不想问了')
+  await h.tick()
+  h.emit('turn/start', { turn: 1 })
+  h.interrupt(A)
+  wait.resolve()
+  await flush()
+  assert.equal(requests[0].signal.aborted, true)
+  assert.equal(h.answer(A), null)
+  h.ask(B, '新问题')
+  await h.tick()
+  assert.equal(h.answer(B).text, '新回复。')
+  assert.doesNotMatch(JSON.stringify(requests[1].messages), /不想问/)
+  assert.equal(h.cancels.length, 0)
+  assert.equal(h.ack().status, 'delivered')
+  h.complete('任务完成。')
+  await flush()
+  assert.equal(h.reply().file, A)
+})
+
+test('dialogue deduplication, cancellation before arrival, expiry and stale instance rejection', async t => {
+  let calls = 0
+  const h = await fixture(t, { async *stream() {
+    calls++
+    yield { type: 'text-delta', text: '回答。' }
+  } })
+  h.interrupt(A)
+  await h.tick()
+  h.ask(A, '旧问题')
+  h.ask(B, '新问题')
+  await h.tick()
+  assert.equal(h.answer(A), null)
+  const first = h.answer(B)
+  h.ask(B, '重复问题')
+  h.ask('cmd-old.json', '旧问题', { tFinal: Date.now() - 31000 })
+  h.ask('cmd-stale.json', '过时实例', { instanceId: 'gone' })
+  await h.tick()
+  assert.deepEqual(h.answer(B), first)
+  assert.equal(h.answer('cmd-old.json').state, 'error')
+  assert.equal(h.answer('cmd-stale.json').state, 'error')
+  assert.equal(calls, 1)
+  assert.equal(h.ack(), null)
+})
+
+test('an unresponsive model or TTS cannot wedge foreground chat, even when it ignores abort', async t => {
+  const llama = Promise.withResolvers(), audio = Promise.withResolvers()
+  const h = await fixture(t, { tts: audio.promise, async *stream() {
+    await llama.promise
+    yield { type: 'text-delta', text: '太晚了。' }
+  } })
+  h.ask(A, '讲个故事')
+  await h.tick()
+  await h.tick(25000)
+  assert.equal(h.answer(A).state, 'error')
+  llama.resolve()
+  await flush()
+  assert.equal(h.answer(A).state, 'error')
+  h.ask(B, '今天几号', { ttsEnabled: true })
+  await h.tick()
+  await h.tick(3500)
+  assert.equal(h.answer(B).state, 'done')
+  assert.equal(h.answer(B).audioPath, undefined)
+  assert.equal(h.synths[0].signal.aborted, true)
+  audio.resolve()
+  await flush()
+  assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
+})
+
+test('reloading the bridge aborts foreground TTS and rejects a stale file without touching task control', async t => {
+  const audio = Promise.withResolvers()
+  const h = await fixture(t, { tts: audio.promise })
+  h.ask(A, '今天星期几', { ttsEnabled: true })
+  await h.tick()
+  h.ask(B, '今天几号')
+  await h.reload()
+  assert.equal(h.synths[0].signal.aborted, true)
+  audio.resolve()
+  await flush()
+  assert.equal(h.answer(A), null)
+  assert.equal(h.answer(B).state, 'error')
+  assert.equal(h.cancels.length, 0)
+  assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
 })

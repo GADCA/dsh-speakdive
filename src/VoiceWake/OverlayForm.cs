@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 
 namespace VoiceWake;
 
-/// <summary>Non-activating desktop surface. The only hit targets are Stop and the reply.</summary>
+/// <summary>Non-activating desktop surface. The task strip and voice controls have independent targets.</summary>
 internal sealed class OverlayForm : Form
 {
     private readonly AppSettings _settings;
@@ -27,6 +27,11 @@ internal sealed class OverlayForm : Form
     public Func<float>? LevelSource { get; set; }
     public event Action? StopRequested;
     public event Action? ReadRequested;
+    public event Action? TalkRequested;
+    public event Action? TaskRequested;
+    public bool Duplex { get; set; }
+    internal bool Offscreen { get; init; }
+    private string? _task;
     public bool Continuous { get; set; }
     internal bool PresentationFailed { get; private set; }
     public bool HasAction => Visible && !_hiding && _content.HasStop;
@@ -63,6 +68,8 @@ internal sealed class OverlayForm : Form
         {
             var pointer = Logical(PointToClient(Cursor.Position));
             if (!HasAction || (!_renderer.StopArea.Contains(pointer)
+                && !(_content.TaskStatus != null && CapsuleRenderer.TaskArea.Contains(pointer))
+                && !(Duplex && _renderer.OrbArea.Contains(pointer))
                 && !(CanRead && _renderer.OnBody(pointer))))
             {
                 m.Result = (IntPtr)(-1);
@@ -90,6 +97,8 @@ internal sealed class OverlayForm : Form
         base.OnMouseClick(e);
         if (!HasAction || e.Button != MouseButtons.Left) return;
         if (_renderer.StopArea.Contains(Logical(e.Location))) StopRequested?.Invoke();
+        else if (_content.TaskStatus != null && CapsuleRenderer.TaskArea.Contains(Logical(e.Location))) TaskRequested?.Invoke();
+        else if (Duplex && _renderer.OrbArea.Contains(Logical(e.Location))) TalkRequested?.Invoke();
         else if (CanRead) ReadRequested?.Invoke();
     }
 
@@ -103,14 +112,14 @@ internal sealed class OverlayForm : Form
         UpdateContent(new(CapsuleState.Listen, lastReply, "可以接着说 · 点击查看全文", PinnedReply: true));
     }
 
-    private string ListeningLabel => Continuous ? "连续聆听" : "正在听";
+    private string ListeningLabel => Duplex ? "边聊边办 · 正在听" : Continuous ? "连续聆听" : "正在听";
 
     private void StartListening(bool followUp)
     {
         _transcript = "";
         Array.Clear(_levels);
         _level = 0;
-        UpdateContent(new(CapsuleState.Listen, followUp ? "可以接着说" : "我在听", Continuous
+        UpdateContent(new(CapsuleState.Listen, followUp ? "可以接着说" : "我在听", Continuous || Duplex
             ? ListeningLabel : followUp ? $"免唤醒 · 等待 {_settings.FollowUpWaitMs / 1000f:0.#} 秒" : "请说出你的指令"));
     }
 
@@ -129,13 +138,25 @@ internal sealed class OverlayForm : Form
     public void ShowWorking(int step, string stage, string action)
     {
         var title = string.IsNullOrWhiteSpace(action) ? stage : action;
-        string hint = step > 0 ? $"第 {step} 步 · {stage.TrimEnd('…', '.')}" : $"再叫「{_settings.WakeWord}」可打断";
-        if (title == stage && step > 0) hint = $"第 {step} 步 · 再叫「{_settings.WakeWord}」可打断";
+        string hint = step > 0 ? $"第 {step} 步 · {stage.TrimEnd('…', '.')}" : $"再叫「{_settings.WakeWord}」可提问";
+        if (title == stage && step > 0) hint = $"第 {step} 步 · 再叫「{_settings.WakeWord}」可提问";
         UpdateContent(new(CapsuleState.Work, title.TrimEnd('…'), hint));
     }
 
     public void ShowReply(string text, bool spoken = true)
-        => UpdateContent(new(CapsuleState.Reply, text, spoken ? "正在播报 · 点击查看全文" : "点击查看全文"));
+        => UpdateContent(new(CapsuleState.Reply, text, Duplex
+            ? spoken ? "正在播报 · 点小球插话" : "可以接着说 · 点击查看全文"
+            : spoken ? "正在播报 · 点击查看全文" : "点击查看全文"));
+
+    public void ShowConversation(string title, string detail, bool thinking = false) =>
+        UpdateContent(new(thinking ? CapsuleState.Work : CapsuleState.Listen, title, detail));
+
+    public void SetTask(string? text)
+    {
+        if (_task == text) return;
+        _task = text;
+        if (HasAction) UpdateContent(_content);
+    }
 
     public void ShowPreviewReply() =>
         UpdateContent(new(CapsuleState.Reply, "下午有雨，出门记得带伞。", "效果预览 · 点击结束"));
@@ -144,6 +165,7 @@ internal sealed class OverlayForm : Form
 
     private void UpdateContent(CapsuleContent next, int duration = 0)
     {
+        next = next with { TaskStatus = next.HasStop ? _task : null };
         bool appearing = !Visible || _hiding;
         _hideAt = duration > 0 ? _clock.ElapsedMilliseconds + duration : 0;
         if (!appearing && _content == next) return;
@@ -152,7 +174,8 @@ internal sealed class OverlayForm : Form
         _hot = false;
         if (appearing || next.State != _content.State) _changed = _clock.ElapsedMilliseconds;
         _content = next;
-        AccessibleName = next.Title + "，" + next.Caption;
+        AccessibleName = next.Title + "，" + next.Caption + (_task == null ? "" : "，" + _task);
+        if (Offscreen) return;
         _renderer.SetContent(next);
         if (appearing)
         {

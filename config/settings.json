@@ -44,6 +44,8 @@
   "ttsPython": "",
   "followUpWaitMs": 5000,
   "followUpAlways": true,
+  "duplexOnWake": false,
+  "duplexIdleSeconds": 60,
   "followUpStopWords": [
     "不用了",
     "不用",

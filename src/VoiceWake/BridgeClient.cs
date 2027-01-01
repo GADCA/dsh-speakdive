@@ -35,6 +35,7 @@ internal sealed class BridgeClient
         public bool followUp { get; set; }
         public bool endConversation { get; set; }
         public bool resultUnconfirmed { get; set; }
+        public bool taskSuggested { get; set; }
         public string? status { get; set; }
         public string? state { get; set; }
         public int step { get; set; }

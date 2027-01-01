@@ -65,6 +65,11 @@ public sealed partial class VoiceEngine : IDisposable
     private bool _includesWake;
     private long _listeningGeneration;
     private bool _fastEyeMode;
+    private readonly DuplexGate _duplex = new();
+    private bool _duplexMode, _duplexInput;
+    private DuplexReference? _reference;
+    private string _speakingText = "", _interruptedText = "";
+    private long? _deferPlaybackUntil;
     private int _followUpWaitMs;
     private int _followUpCount;
     private DateTime _speechStartedAt;
@@ -94,6 +99,48 @@ public sealed partial class VoiceEngine : IDisposable
     public bool UserPaused => _userPaused;
     public bool FollowUpActive { get { lock (_gate) return _followUp; } }
     public bool FastEyeMode { get { lock (_gate) return _fastEyeMode; } }
+    public bool DuplexMode { get { lock (_gate) return _duplexMode; } }
+    public bool DuplexBargeInReady { get { lock (_gate) return _duplexMode && _ttsSpeaking && _reference?.Ready == true; } }
+    internal DuplexReference? PlaybackReference { get { lock (_gate) return _reference; } }
+
+    /// <summary>Retire every input belonging to the closing chat in one critical section,
+    /// including manual wakes and completed transcripts still queued on the UI thread.
+    /// Running desktop work has an independent lifetime.</summary>
+    public void CloseConversation()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _duplexMode = _ttsSpeaking = false;
+            _speakingText = "";
+            _reference = null;
+            CancelListening();
+        }
+    }
+
+    /// <summary>Arm wake-free input only inside an explicit conversation. Waiting here
+    /// does not enter Woken, reserve the audio output, or request system mute.</summary>
+    public void SetDuplexMode(bool enabled)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _duplexMode == enabled || enabled && (_userPaused || !_captureOnline)) return;
+            _duplexMode = enabled;
+            _duplex.Reset();
+            _ring.Clear();
+            _deferPlaybackUntil = null;
+            if (!enabled)
+            {
+                _reference = null;
+                _speakingText = _interruptedText = "";
+                // Also retire a finished duplex transcript whose UI callback may still
+                // be queued. It must not run through the ordinary desktop-command path.
+                if (_duplexInput && _state is EngineState.Woken or EngineState.Recognizing or EngineState.Showing)
+                    CancelListening();
+            }
+        }
+    }
+
     public void SetFastEyeMode(bool on)
     {
         lock (_gate) _fastEyeMode = on;
@@ -213,6 +260,7 @@ public sealed partial class VoiceEngine : IDisposable
     private void MarkCaptureOffline()
     {
         _captureOnline = false;
+        SetDuplexMode(false);
         SetIdleState();
     }
 
@@ -253,16 +301,24 @@ public sealed partial class VoiceEngine : IDisposable
             if (_disposed) return;
 
             // adaptive noise floor: drops fast, rises slowly
-            if (rms < _noiseFloor) _noiseFloor = rms;
-            else _noiseFloor += (rms - _noiseFloor) * 0.002;
+            // The assistant's own output is not evidence of a noisier environment.
+            if (!_duplexMode || !_ttsSpeaking)
+            {
+                if (rms < _noiseFloor) _noiseFloor = rms;
+                else _noiseFloor += (rms - _noiseFloor) * 0.002;
+            }
 
             if (_userPaused || _yielding) return;
 
-            // Wake-word KWS stays alive while the assistant speaks or works: saying the wake
-            // phrase then is an explicit barge-in (handled by TrayContext: stop TTS / cancel the
-            // current DSH turn). The ordinary 2.5s pre-roll is only collected when truly idle.
+            // Wake words and manual input remain available even without a playback reference.
             if (_state is EngineState.Listening or EngineState.Showing)
             {
+                if (_duplexMode)
+                {
+                    FeedKws(mono, sr);
+                    if (CanStartInput()) DetectDuplexInput(mono, sr, rms);
+                    return;
+                }
                 // Keep a very short post-playback tail for immediate answers. Never include
                 // audio captured during TTS or before the current reply in a follow-up.
                 var now = DateTime.UtcNow;
@@ -294,6 +350,33 @@ public sealed partial class VoiceEngine : IDisposable
                 }
             }
         }
+    }
+
+    private void DetectDuplexInput(float[] mono, int sr, double rms)
+    {
+        if (_ttsSpeaking && _reference?.Ready != true ||
+            !_ttsSpeaking && (DateTime.UtcNow - _playbackEndedAt).TotalMilliseconds < 110)
+        {
+            // Never treat a missing/stale reference or the output tail as a new user turn.
+            _ring.Clear();
+            _duplex.Reset();
+            return;
+        }
+        _ring.AddRange(mono);
+        int keep = sr * (_ttsSpeaking ? 200 : 280) / 1000;
+        if (_ring.Count > keep) _ring.RemoveRange(0, _ring.Count - keep);
+        if (!_duplex.Detect(mono, sr, _noiseFloor, _ttsSpeaking, _reference)) return;
+
+        // Preserve the user's first syllable. Only the microphone pre-roll is copied here.
+        var onset = _ring.ToArray();
+        StartInput(includesWake: false, followUp: false);
+        _duplexInput = true;
+        _interruptedText = _ttsSpeaking ? _speakingText : "";
+        _utt.AddRange(onset);
+        _speechStartedAt = _wakeAt;
+        _inputLevel = UtterancePolicy.InputLevel(rms);
+        PrewarmAsr();
+        RaiseState(EngineState.Woken, "我在听…");
     }
 
     private void FeedKws(float[] mono, int sr)
@@ -331,6 +414,10 @@ public sealed partial class VoiceEngine : IDisposable
     private void ClearInput()
     {
         _listeningGeneration++;
+        _duplex.Reset();
+        _deferPlaybackUntil = null;
+        _duplexInput = false;
+        _interruptedText = "";
         _inputLevel = 0;
         _followUp = _includesWake = false;
         _followUpWaitMs = 0;
@@ -376,6 +463,7 @@ public sealed partial class VoiceEngine : IDisposable
         bool bargeIn = _ttsSpeaking || _assistantWorking;
         // No wake-phrase pre-roll on a tray click or during speech playback.
         StartInput(includesWake: !manual && !bargeIn, followUp: false);
+        if (!manual && _duplexMode && _ttsSpeaking) _interruptedText = _speakingText;
         _wakeCount++;
         Log.Info($"{(manual ? "MANUAL WAKE" : bargeIn ? "BARGE-IN WAKE" : "WAKE")} #{_wakeCount} (noiseFloor={_noiseFloor:0.0000})");
         PrewarmAsr();
@@ -412,7 +500,7 @@ public sealed partial class VoiceEngine : IDisposable
     {
         lock (_gate)
         {
-            if (!CanStartInput() || _ttsSpeaking || _assistantWorking) return false;
+            if (!CanStartInput() || _ttsSpeaking || _assistantWorking || _duplexMode) return false;
 
             int wait = waitMs > 0 ? waitMs : _s.FollowUpWaitMs > 0 ? _s.FollowUpWaitMs : 5000;
             StartInput(includesWake: false, followUp: true, wait);
@@ -475,11 +563,8 @@ public sealed partial class VoiceEngine : IDisposable
 
         double duration = (now - _speechStartedAt).TotalMilliseconds;
         double silence = (now - _lastSpeechAt).TotalMilliseconds;
-        int endpoint = _fastEyeMode ? vad.FastEyeSilenceMs : vad.SilenceMs;
-        int early = _fastEyeMode ? vad.FastEyeEarlySilenceMs : vad.EarlySilenceMs;
-        if (early > 0 && _lastPartialTextAt >= _lastSpeechAt &&
-            _lastPartialText.Length > 0 && _lastPartialText[^1] is '。' or '！' or '？' or '!' or '?' or '…')
-            endpoint = Math.Min(endpoint, early);
+        int endpoint = UtterancePolicy.EndpointMs(vad, _fastEyeMode, _duplexMode,
+            _lastPartialTextAt >= _lastSpeechAt ? _lastPartialText : "");
 
         if (silence >= endpoint || duration >= (_fastEyeMode ? vad.FastEyeMaxUtteranceMs : vad.MaxUtteranceMs))
         {
@@ -586,6 +671,26 @@ public sealed partial class VoiceEngine : IDisposable
     {
         if (!IsCurrent(generation, EngineState.Recognizing)) return;
         string clean = UtterancePolicy.Command(text, _includesWake, _s.WakeWord);
+        if (IsPlaybackCopy(clean))
+        {
+            ClearInput();
+            SetIdleState();
+            return;
+        }
+        if (_duplexInput)
+        {
+            // The short speech detector can fire before KWS recognizes the entire phrase.
+            // Do not strip a standalone greeting or the subject of an ordinary sentence.
+            if (clean.StartsWith("你好小") || clean.StartsWith("你好，小") ||
+                !string.IsNullOrWhiteSpace(_s.WakeWord) && clean.StartsWith(_s.WakeWord, StringComparison.OrdinalIgnoreCase))
+                clean = UtterancePolicy.Command(clean, true, _s.WakeWord);
+            if (clean.Length == 0)
+            {
+                ClearInput();
+                SetIdleState();
+                return;
+            }
+        }
         if (clean.Length == 0)
         {
             if (_includesWake || (_followUp && _fastEyeMode))
@@ -601,7 +706,7 @@ public sealed partial class VoiceEngine : IDisposable
 
         // Normal conversations use the model's semantic end decision. Only a
         // continuous conversation uses a local stop phrase.
-        if (_fastEyeMode && FollowUp.LooksLikeStopWord(clean, _s.FollowUpStopWords))
+        if (_fastEyeMode && !_duplexMode && FollowUp.LooksLikeStopWord(clean, _s.FollowUpStopWords))
         {
             _fastEyeMode = false;
             CancelUtterance("已结束连续对话");
@@ -610,12 +715,21 @@ public sealed partial class VoiceEngine : IDisposable
         }
 
         _followUp = false;
+        _duplexInput = _duplexMode; // Includes explicit wakes whose final text is now queued for this chat.
+        _interruptedText = "";
         _followUpWaitMs = 0;
         _utt.Clear();
         _state = EngineState.Showing;
         _showAt = DateTime.UtcNow;
         FinalText?.Invoke(clean);
         RaiseState(EngineState.Showing, clean);
+    }
+
+    private bool IsPlaybackCopy(string text)
+    {
+        if (_interruptedText.Length == 0) return false;
+        var words = FollowUp.NormalizeStopText(text);
+        return words.Length >= 3 && FollowUp.NormalizeStopText(_interruptedText).Contains(words, StringComparison.Ordinal);
     }
 
     private void CancelUtterance(string message)
@@ -770,6 +884,7 @@ public sealed partial class VoiceEngine : IDisposable
             if (other == _yielding) return;
             if (_state is not (EngineState.Listening or EngineState.Yielding or EngineState.Showing)) return;
             _yielding = other;
+            _duplex.Reset();
             _ring.Clear();
             ResetKws();
             Log.Info(other ? $"yield: another app is capturing the mic [{hits}] -> pausing KWS"
@@ -802,19 +917,74 @@ public sealed partial class VoiceEngine : IDisposable
     /// Claim playback atomically. A late reply must never override a newer wake or
     /// recognition, even when its UI event is still queued on the desktop thread.
     /// </summary>
-    public bool SetTtsSpeaking(bool speaking)
+    public bool SetTtsSpeaking(bool speaking, string? speechText = null)
     {
         lock (_gate)
         {
             if (_disposed || (speaking && (_userPaused || _yielding ||
                 _state is EngineState.Woken or EngineState.Recognizing or EngineState.Paused or EngineState.Yielding)))
                 return false;
-            _ttsSpeaking = speaking;
+            if (_duplexMode && speaking && _duplex.Candidate)
+            {
+                // Let an onset seen just before the reply finish crossing the gate. Bound
+                // the delay so isolated sounds cannot starve the pending playback.
+                _deferPlaybackUntil ??= Environment.TickCount64 + 120;
+                if (Environment.TickCount64 < _deferPlaybackUntil) return false;
+            }
+            _deferPlaybackUntil = null;
+            bool played = _ttsSpeaking;
+            _reference = _duplexMode && speaking ? new DuplexReference(_listeningGeneration) : null;
+            _speakingText = _duplexMode && speaking ? speechText ?? "" : "";
+            // During synthesis and between sentences there is no output to echo.
+            // Keep listening until the player actually starts the next buffer.
+            if (_duplexMode && !played) return true;
+            _ttsSpeaking = speaking && !_duplexMode;
+            _duplex.Reset();
             _playbackEndedAt = speaking ? default : DateTime.UtcNow;
             _postPlaybackSpeechAt = default;
             _ring.Clear();
             ResetKws();
             return true;
+        }
+    }
+
+    internal async Task<bool> StartPlaybackAsync(DuplexReference reply, Action play, CancellationToken ct)
+    {
+        long until = Environment.TickCount64 + 120;
+        while (true)
+        {
+            lock (_gate)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!_duplexMode || !ReferenceEquals(_reference, reply) || _ttsSpeaking ||
+                    reply.Generation != _listeningGeneration || !CanStartInput()) return false;
+                if (!_duplex.Candidate || Environment.TickCount64 >= until)
+                {
+                    // No input can race the last check and WaveOut.Play. A failed
+                    // device start leaves the gate open for a new question.
+                    reply.Clear();
+                    play();
+                    _ttsSpeaking = true;
+                    _duplex.Reset();
+                    _ring.Clear();
+                    ResetKws();
+                    return true;
+                }
+            }
+            await Task.Delay(20, ct).ConfigureAwait(false);
+        }
+    }
+
+    internal void EndPlayback(DuplexReference reply)
+    {
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_reference, reply) || !_ttsSpeaking) return;
+            _ttsSpeaking = false;
+            _playbackEndedAt = DateTime.UtcNow;
+            _duplex.Reset();
+            _ring.Clear();
+            ResetKws();
         }
     }
 
@@ -841,6 +1011,7 @@ public sealed partial class VoiceEngine : IDisposable
             ClearInput();
             ResetKws();
             _userPaused = paused;
+            if (paused) SetDuplexMode(false);
             Log.Info(paused ? "user paused listening" : "user resumed listening");
             SetIdleState();
         }
@@ -882,6 +1053,9 @@ public sealed partial class VoiceEngine : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _duplexMode = false;
+            _reference = null;
+            _speakingText = "";
             ClearInput();
         }
         try { _tick?.Dispose(); } catch { }

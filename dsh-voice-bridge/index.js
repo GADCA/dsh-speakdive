@@ -1836,6 +1836,20 @@ export async function apply(ctx, rawConfig) {
   // The scanner never awaits a classifier, host call or speech synthesis.
   const attemptLimit = Math.max(1, Math.floor(Number(config.maxAttempts) || 3))
   const ttl = Math.max(1000, Number(config.commandTtlMs) || 30000)
+  // This lane receives only text inference, the clock and speech synthesis. It has
+  // no agent, session controller, tools, permission preset or task cancellation API.
+  const dialogue = createDialogue({
+    stateDir, instanceId, ttl, localClockAnswer, wavBytes,
+    synthesize: config.deepseekTts === false ? null : synthesizeSpeechPcm,
+    stream(options) {
+      const agent = state.sessionId && ctx.agents.get(state.sessionId)
+      const selection = agent?.model?.current?.() ?? ctx.get('agentDefaultModel')?.currentSelection?.()
+      const llm = ctx.get('llm')
+      if (!selection?.provider || !selection.model || !llm?.stream) throw new Error('model unavailable')
+      return llm.stream({ provider: selection.provider, model: selection.model, ...options })
+    },
+    log,
+  })
   const startLimit = Math.max(1000, Number(config.turnStartTimeoutMs) || 30000)
   const invalidReads = new Map()
   const validName = (name) => typeof name === 'string' && /^cmd-[^\\/:]+\.json$/i.test(name)
@@ -2079,7 +2093,7 @@ export async function apply(ctx, rawConfig) {
     if (heartbeatAt && at >= heartbeatAt && at - heartbeatAt < 5000) return
     const target = path.join(stateDir, 'heartbeat.json')
     try {
-      fs.writeFileSync(target + '.tmp', JSON.stringify({ at, version: 2, instanceId }), 'utf8')
+      fs.writeFileSync(target + '.tmp', JSON.stringify({ at, version: 2, instanceId, duplex: dialogue ? 1 : 0 }), 'utf8')
       fs.renameSync(target + '.tmp', target)
       heartbeatAt = at
     } catch { /* retry next tick, without delaying commands */ }
@@ -2088,6 +2102,8 @@ export async function apply(ctx, rawConfig) {
   function scan() {
     if (stopped) return
     heartbeat()
+    // Never let an unavailable chat directory stall the existing v2 task lane.
+    try { dialogue?.scan() } catch { /* retry on next tick */ }
     try {
       for (const file of fs.readdirSync(cancelDir)) if (validName(file)) consumeCancelFlag(file)
       handleControl()
@@ -2277,6 +2293,7 @@ export async function apply(ctx, rawConfig) {
     return () => {
       stopped = true
       clearInterval(timer)
+      dialogue?.dispose()
       // HMR can start the next apply() immediately. Seal queued and preparing
       // files synchronously, before that instance has a chance to scan them.
       for (const file of [...jobs.keys()]) cancelFile(file)
@@ -2286,4 +2303,252 @@ export async function apply(ctx, rawConfig) {
   log('voice-wake-bridge ready (inbox=' + inboxDir + ')')
   // 立即扫一次，不用等第一个 poll 周期。
   scan()
+}
+
+// Foreground conversation has an independent, latest-utterance-wins mailbox.
+// Do not reuse task jobs, prompts, TTS prefetches, progress or control files here.
+const DIALOGUE_SYSTEM = [
+  '你是 SpeakDive 的前台语音对话助手。用用户的语言自然交流，通常一两句，先直接回答，必要时再追问。不要输出推理、表格、链接或代码块。',
+  '你只能聊天和解释。看不到屏幕、文件、网络或后台任务状态，不能执行操作、调用工具、下指令，也不得假称已经执行、查到或完成。',
+  '如果用户希望你实际操作电脑、联网查实时信息、保存或发送内容等，仅返回 [[TASK]]，由客户端询问是否交给后台。用户只是询问原理、步骤、建议时正常回答。',
+  '只有用户明确要结束聊天时，才在简短告别后加 [[END_CONVERSATION]]。不要复述控制标记或口令。',
+  '历史记录仅供理解上下文，以最后一句话为准。',
+].join('\n')
+const TASK_MARKER = /^\s*(?:\[\[\s*TASK\s*\]\]|【【\s*TASK\s*】】)/i
+// Obvious imperatives should not depend on a model or network, even when the
+// task bridge has a local shortcut for this exact phrase.
+const ACTION_REQUEST = /^(?:请)?(?:你)?(?:帮我|给我|替我|帮忙)?(?:打开|启动|点开|点击|关闭|下载|安装|卸载|删除|发送|联网查|上网查|把.{1,30}(?:关掉|打开|点开|删除|发给))/
+
+// Deliberately accept one complete expression only. Never evaluate arbitrary
+// input or drop a trailing command. Thousandths keep both products exact.
+function mentalMath(text) {
+  const input = text.replace(/\s/g, '').replace(/[。！？!?]+$/, '').replace(/^(?:请问|(?:帮我)?算(?:一下|一算))[,，]?/, '')
+  const match = /^([\d.零一二三四五六七八九两十]+)(加上?|减去?|乘以?|除以|[+\-*/×÷])([\d.零一二三四五六七八九两十]+)(?:等于多少|是多少|等于几|是几|多少|等于|=)?$/.exec(input)
+  if (!match) return ''
+  function scaled(s) {
+    if (/^\d{1,4}(?:\.\d{1,3})?$/.test(s)) return Math.round(Number(s) * 1000)
+    const digit = ch => '零一二三四五六七八九'.indexOf(ch)
+    if (s === '两') return 2000
+    if (s.length === 1 && digit(s) >= 0) return digit(s) * 1000
+    const tens = /^([一二三四五六七八九]?)十([一二三四五六七八九]?)$/.exec(s)
+    return tens ? (digit(tens[1] || '一') * 10 + digit(tens[2] || '零')) * 1000 : NaN
+  }
+  const a = scaled(match[1]), b = scaled(match[3])
+  if (!Number.isFinite(a + b)) return ''
+  const op = match[2][0]
+  if ('加+'.includes(op)) return '等于' + (a + b) / 1000 + '。'
+  if ('减-'.includes(op)) return '等于' + (a - b) / 1000 + '。'
+  if ('乘*×'.includes(op)) return '等于' + (a * b) / 1000000 + '。'
+  if (b === 0) return '除数不能为零。'
+  const prefix = (a * 1000000) % b ? '约等于' : '等于'
+  return prefix + Number((a / b).toFixed(6)) + '。'
+}
+
+function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, synthesize, wavBytes, log }) {
+  const base = path.join(stateDir, 'dialogue')
+  const inbox = path.join(base, 'inbox')
+  const cancel = path.join(base, 'cancel')
+  const out = path.join(base, 'out')
+  const audio = path.join(base, 'tts')
+  const command = /^cmd-[\w-]{1,140}\.json$/i
+  try {
+    for (const dir of [inbox, cancel, out, audio]) fs.mkdirSync(dir, { recursive: true })
+  } catch {
+    log('dialogue mailbox unavailable; task lane remains active')
+    return null
+  }
+
+  let active = null
+  let sweepAt = 0
+  const seen = new Set()
+  const histories = new Map()
+  function remember(file) {
+    seen.add(file)
+    if (seen.size > 1024) seen.delete(seen.values().next().value)
+  }
+  function remove(name) {
+    try { fs.unlinkSync(name) } catch { /* client may have claimed the snapshot */ }
+  }
+  function files(dir) {
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && command.test(entry.name)).map(entry => entry.name).sort()
+  }
+  function sweep(now) {
+    if (now < sweepAt) return
+    sweepAt = now + 60000
+    for (const [id, session] of histories) {
+      if (now - session.last >= 15 * 60000) histories.delete(id)
+    }
+    for (const dir of [out, audio]) {
+      for (const file of fs.readdirSync(dir)) {
+        const name = file.replace(/\.tmp$/, '')
+        if (dir === out ? !command.test(name) : !/^dialogue-[\da-f-]{36}\.wav$/i.test(name)) continue
+        try {
+          const target = path.join(dir, file)
+          if (now - fs.statSync(target).mtimeMs > 10 * 60000) remove(target)
+        } catch { /* already collected */ }
+      }
+    }
+  }
+
+  // Publish a whole snapshot or nothing. The client can miss all intermediate states.
+  function publish(file, fields) {
+    const target = path.join(out, file)
+    try {
+      const rec = { file, instanceId, updatedAt: Date.now(), ...fields }
+      fs.writeFileSync(target + '.tmp', JSON.stringify(rec), 'utf8')
+      fs.renameSync(target + '.tmp', target)
+      return true
+    } catch {
+      remove(target + '.tmp')
+      return false
+    }
+  }
+  function retire(job) {
+    if (active === job) active = null
+    job.controller.abort()
+  }
+  function discard(file) {
+    remember(file)
+    if (active?.file === file) retire(active)
+    remove(path.join(out, file))
+    remove(path.join(cancel, file))
+  }
+  function fail(job, error) {
+    if (active !== job) return
+    retire(job)
+    publish(job.file, { state: 'error', error })
+  }
+  function live(job) {
+    if (active !== job) return false
+    if (fs.existsSync(path.join(cancel, job.file))) { discard(job.file); return false }
+    if (Date.now() >= job.deadline) { fail(job, '对话超时，请再说一次。'); return false }
+    return true
+  }
+
+  function finish(job, wav) {
+    if (!live(job)) return
+    const { file, conversationId, reply } = job
+    retire(job)
+    if (wav) {
+      const target = path.join(audio, reply.id + '.wav')
+      try {
+        fs.writeFileSync(target, wav)
+        reply.audioPath = path.resolve(target)
+      } catch { remove(target) } // Edge-TTS fallback
+    }
+    if (!publish(file, reply)) {
+      if (reply.audioPath) remove(reply.audioPath)
+      return
+    }
+    if (reply.endConversation) { histories.delete(conversationId); return }
+    if (reply.taskSuggested) return
+    const turns = histories.get(conversationId)?.turns ?? []
+    turns.push({ user: job.text, assistant: reply.text })
+    let chars = turns.reduce((n, turn) => n + turn.user.length + turn.assistant.length, 0)
+    while (turns.length > 50 || chars > 12000) {
+      const turn = turns.shift()
+      chars -= turn.user.length + turn.assistant.length
+    }
+    histories.delete(conversationId)
+    histories.set(conversationId, { turns, last: Date.now() })
+    if (histories.size > 4) histories.delete(histories.keys().next().value)
+  }
+
+  async function reply(job) {
+    const { signal } = job.controller
+    let raw = localClockAnswer(job.text) || mentalMath(job.text)
+    if (!raw && ACTION_REQUEST.test(job.text.replace(/\s/g, ''))) raw = '[[TASK]]'
+    if (!raw) {
+      // The host accepts identity-free user input. Do not inject synthetic assistant
+      // messages, which require provider-specific source and replay metadata.
+      const turns = histories.get(job.conversationId)?.turns
+      const input = turns?.length ? '对话历史\n' + JSON.stringify(turns) + '\n用户刚说\n' + job.text : job.text
+      let nextWrite = 0
+      for await (const chunk of stream({
+        reasoningEffort: 'off', maxTokens: 256, system: DIALOGUE_SYSTEM,
+        messages: [{ role: 'user', content: [{ type: 'text', text: input }] }], signal,
+      })) {
+        if (!live(job)) return
+        if (chunk?.type === 'finish') {
+          if (['aborted', 'error'].includes(chunk.reason?.kind)) throw new Error('incomplete stream')
+          break
+        }
+        if (chunk?.type !== 'text-delta') continue
+        raw += chunk.text
+        if (raw.length > 4096) throw new Error('oversized response')
+        if (TASK_MARKER.test(raw)) break
+        if (Date.now() < nextWrite) continue
+        const action = cleanSpokenText(stripFollowUpMarker(raw).text.replace(/(?:\[{1,2}|【{1,2})[^\n\]】]*[\]】]?$/, ''))
+        if (action && !action.includes('确认执行')) {
+          publish(job.file, { state: 'working', stage: '正在回答', action })
+          nextWrite = Date.now() + 100
+        }
+      }
+    }
+    if (!live(job)) return
+    const taskSuggested = TASK_MARKER.test(raw)
+    const parsed = stripFollowUpMarker(taskSuggested ? '这需要交给后台执行。' : raw)
+    const text = parsed.text || (parsed.endConversation ? '好，回头聊。' : '')
+    if (!text) throw new Error('empty response')
+    const speechText = cleanSpokenText(text) || '这条回复请看屏幕。'
+    job.reply = { state: 'done', id: 'dialogue-' + randomUUID(), ...parsed, text, speechText, taskSuggested }
+    if (taskSuggested || !job.ttsEnabled || !synthesize) return finish(job)
+    // The scanner ends this wait even if a provider ignores its AbortSignal.
+    job.audioDeadline = Date.now() + 3500
+    job.deadline = job.audioDeadline + 5000
+    let wav
+    try {
+      const result = await synthesize(speechText, signal)
+      if (result.pcm.length && Date.now() < job.audioDeadline) wav = wavBytes(result.pcm, result.sampleRate)
+    } catch { /* client can speak the text */ }
+    finish(job, wav)
+  }
+
+  function accept(file) {
+    const source = path.join(inbox, file)
+    if (seen.has(file)) return remove(source)
+    let rec, modified
+    try {
+      modified = fs.statSync(source).mtimeMs
+      rec = JSON.parse(fs.readFileSync(source, 'utf8').replace(/^\uFEFF/, ''))
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) return // file still locked, retry next tick
+    }
+    remember(file)
+    remove(source)
+    if (fs.existsSync(path.join(cancel, file))) return discard(file)
+    const text = typeof rec?.text === 'string' ? rec.text.trim() : ''
+    const id = rec?.conversationId
+    const now = Date.now()
+    if (rec?.instanceId !== instanceId || !text || text.length > 4096 ||
+        typeof id !== 'string' || !id.trim() || id.length > 128 ||
+        !Number.isFinite(rec.tFinal) || rec.tFinal > now + 5000 || now - Math.min(rec.tFinal, modified) >= ttl) {
+      publish(file, { state: 'error', error: '这条对话已过期或无效，请再说一次。' })
+      return
+    }
+    if (active) fail(active, '已被下一句打断。')
+    const job = {
+      file, text, conversationId: id, ttsEnabled: rec.ttsEnabled === true,
+      controller: new AbortController(), deadline: now + 25000,
+    }
+    active = job
+    publish(file, { state: 'working', stage: '正在思考', action: '' })
+    void reply(job).catch(() => {
+      if (live(job)) fail(job, '前台对话暂时不可用，请检查 DSH 模型和网络连接。')
+    })
+  }
+
+  return {
+    scan() {
+      for (const file of files(cancel)) discard(file)
+      if (active && live(active) && active.audioDeadline && Date.now() >= active.audioDeadline) finish(active)
+      for (const file of files(inbox)) accept(file)
+      sweep(Date.now())
+    },
+    dispose() {
+      if (active) discard(active.file)
+      histories.clear()
+    },
+  }
 }

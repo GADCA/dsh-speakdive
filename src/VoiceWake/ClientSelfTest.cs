@@ -30,6 +30,9 @@ internal static class ClientSelfTest
             var edit = AppSettings.Load();
             Check(edit.ReduceMotion && edit.Vad.SilenceMs == 950 && !edit.CopyTranscript, "merge local preferences");
             Check(edit.OverlayScalePercent == 82, "existing installations start compact");
+            Check(!edit.DuplexOnWake && edit.DuplexIdleSeconds == 60, "existing installations wait for an explicit chat");
+            edit.DuplexOnWake = true;
+            edit.DuplexIdleSeconds = 45;
             edit.OverlayScalePercent = 90;
             edit.Vad.SilenceMs = 1400;
             edit.ReduceMotion = false;
@@ -44,6 +47,8 @@ internal static class ClientSelfTest
                       AppSettings.Load().TtsRate == "-10%", "store overrides only and apply immediately");
                 Check(settings.OverlayScalePercent == 90 && AppSettings.Load().OverlayScalePercent == 90,
                     "resize immediately and persist the chosen scale");
+                Check(settings.DuplexOnWake && AppSettings.Load() is { DuplexOnWake: true, DuplexIdleSeconds: 45 },
+                    "persist opted-in chat and timeout");
             }
             edit.OverlayScalePercent = 100;
             settings.SavePreferences(edit);
@@ -117,6 +122,8 @@ internal static class ClientSelfTest
                     CheckCapsule(dpi, percent, Check);
             Check(CapsuleRenderer.CanvasSize(192, 100, new Size(640, 360)).Width == 640,
                 "fit a narrow monitor at large display scaling");
+            ConversationDeskSelfTest.Run(Check);
+            Check(DialogueClientSelfTest.Run() == 0, "independent dialogue mailbox");
             Console.WriteLine($"client: {passed} passed");
             return 0;
         }
@@ -154,6 +161,11 @@ internal static class ClientSelfTest
                 check(renderer.StopArea.Contains(stop) && renderer.OnBody(stop) &&
                       renderer.OnBody(new PointF(center, mid)) && !renderer.OnBody(PointF.Empty),
                     $"stop, body and transparent margins at {dpi} DPI and {percent}%");
+                var task = CapsuleRenderer.ToLogical(Point.Round(new PointF(center * scale, 15 * scale)), w);
+                var orb = CapsuleRenderer.ToLogical(Point.Round(new PointF((center - renderer.CurrentWidth / 2 + radius) * scale, mid * scale)), w);
+                check(CapsuleRenderer.TaskArea.Contains(task) && !renderer.OnBody(task) && renderer.OrbArea.Contains(orb)
+                    && !CapsuleRenderer.TaskArea.Contains(orb) && !renderer.StopArea.Contains(orb),
+                    $"task, barge-in and stop targets stay distinct at {dpi} DPI and {percent}%");
             }
             renderer.Paint(bitmap, time, energy, levels, false, reducedMotion: reducedMotion);
             var pixels = new int[w * h];

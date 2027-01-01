@@ -1,27 +1,39 @@
 # dsh-speakdive 语音桥 · `@local/voice-wake-bridge`
 
-这是 [dsh-speakdive](../README.md) 在 DeepSeek Harness Desktop 中运行的 Host 插件。它接收 VoiceWake 已经识别好的文字，在本地处理简单指令，或交给固定的 DSH「语音助手」会话。唤醒、转写、浮窗和播放由 [VoiceWake](../src/VoiceWake/) 负责。
+这是 [dsh-speakdive](../README.md) 在 DeepSeek Harness Desktop 中运行的 Host 插件。它接收 VoiceWake 识别好的文字。**前台对话**可直接调用文字模型，**后台任务**可在本地处理简单指令或交给 DSH「语音助手」会话执行。两者可以同时进行。唤醒、转写、任务确认、浮窗和播放由 [VoiceWake](../src/VoiceWake/) 负责。
 
 插件是 Node ESM，不依赖第三方 npm 包。当前 [package.json](package.json) 声明 `engines.dsh: ^0.4.0-rc.1`，工作区使用异步 `workspaceRegistry.resolveByPath()`，详情见 [DSH 0.4 迁移记录](../docs/DSH_0.4_UPGRADE_2026-12-28.md)。
 
-## 日常使用
+## 边聊边办
+
+在 VoiceWake 1.4.0 及以上版本右键托盘点「边聊边办」，或说「你好小yi，开启边聊边办」。设置中的「唤醒后自动进入」默认关闭。说「新任务，查一下杭州西湖的骑行路线」，核对后说「确认执行」。后台工作时可以问「骑车为什么能保持平衡」，直接插话或点胶囊小球。说「做到哪了」听进度。完整入口和语音控制见[使用说明](../docs/SETUP.md#边聊边办)。
+
+- 前台只做问答。日期、时间及部分简单四则算式可在本机回答。其余问题通过 `ctx.get('llm').stream` 使用语音会话当前的模型，尚无会话时可用 DSH 默认模型。前台不创建会话，不调用工具、截屏或修改授权。
+- 需要操作电脑或联网查实时信息时，客户端可直接识别操作请求，模型也可返回 `[[TASK]]` 建议交给后台。VoiceWake 展示用户原话供确认。20 秒内说「确认执行」或点击同名按钮才提交，明确取消或另起话题会使建议失效。桥接不会自行把前台问题转为任务。
+- VoiceWake 最多暂存 3 个已确认的排队任务，等待超过 2 分钟就失效。轮到执行才写入任务目录。前台插话和重新唤醒不取消正在执行的工作。说「结束聊天」清除等待中的任务并退出免唤醒对话，已开始的任务继续。说「取消后台任务」才会请求停止后台工作并清除排队。
+
+## 普通指令和后台任务
+
+以下行为适用于普通任务目录。普通模式和「更多 → 连续对话」中，指令可直接投递到此目录。边聊边办中需要先在客户端确认。
 
 - **“现在几点了”“今天几号”“今天星期几”** 直接读取电脑的本地时间、日期和星期，无需模型。
 - **“打开记事本”“把 AG 浏览器给我点开”** 只在整句匹配应用别名时启动对应程序。Windows 接受启动请求后才回复“正在启动记事本”。这不能证明窗口已出现或应用已就绪。路径错误时会报错，不会再次交给 DSH 尝试。
 - **接着说“在里面写一份周末采购清单”或“把它最大化”** 如果上一条成功发起了本地启动，90 秒内的下一条指代性请求会带上应用名称和“尚未核实窗口状态”的说明。只在内存中暂存，不写入长期记忆。
 - **“打开记事本然后输入一段话”** 等复合指令交给 DSH。语音会话使用 `standard` 预设，保留工具、联网和电脑操作能力。常规问答可直接回答，联网搜索与网页读取每轮默认合计最多 4 次。单帧 FastEye 语音点击默认关闭。
-- **打断** 时，VoiceWake 可以按文件名取消一条指令。桥接在排队、判档、提交前和生成回复时检查取消。已经提交的任务会向 DSH 请求停止。已经执行的点击、启动或文件更改无法靠取消撤回。
+- **取消后台任务** 时，VoiceWake 按文件名请求停止。桥接在排队、判档、提交前和生成回复时检查取消。已经提交的任务会向 DSH 请求停止。已经执行的点击、启动或文件更改无法靠取消撤回。
 
 本地指令也需要插件在运行。它们不调用对话模型，但启用朗读时 VoiceWake 仍可能通过联网语音服务播报。
 
 ## 安装和重载
 
 1. 按 [安装说明](../docs/SETUP.md) 准备 VoiceWake，在 DSH 中用 `plugin_manager` 将本目录的绝对路径安装为 bundle。
-2. 启用 `include:voice-wake-bridge`。修改插件后，可通过 `plugin_manager set_plugin` 重新启用该行以触发重载。
-3. 检查 `data/voice-bridge/heartbeat.json` 中的 `version` 是否为 2，时间戳 `at` 是否持续增加。启动即写入，随后约每 5 秒更新一次。卸载或宿主退出后文件会保留，判断在线状态时需对比当前时间。
+2. 启用 `include:voice-wake-bridge`。更新后若没有热重载，可通过 `plugin_manager set_plugin` 重新启用该行，或重启 DSH。若 DSH 加载的是另一个目录的副本，请同步更新该副本。
+3. 检查 `data/voice-bridge/heartbeat.json` 中的 `version` 为 `2`、`duplex` 为 `1`，重载后 `instanceId` 已变化。启动即写入，随后约每 5 秒更新一次。卸载或宿主退出后文件会保留，判断在线状态时需确认时间戳 `at` 持续增加。
 4. 如果心跳不更新，检查 DSH 的 `list_bundles` 是否出现 `incompatible-version`，再查 `bridge.log` 中的 `voice-wake-bridge ready` 和实际 inbox 目录。插件被复制到仓库之外时，需在 [cordis.patch.yml](cordis.patch.yml) 中显式指定路径。
 
 首次启用且没有有效 `state.json` 时，插件会将 inbox 中遗留的文件移入 `skipped/`。等心跳就绪后再发送新指令。
+
+旧版 v2 客户端可继续使用原任务目录。新版客户端连接旧版 v2 插件时，普通任务仍可用，前台模型问答不可用。心跳中没有 `duplex` 时请检查插件版本。值为 `0` 时请检查 `stateDir/dialogue/` 的目录权限。客户端不会将失败的前台问题转投给具备工具权限的后台会话。
 
 ## 自定义应用
 
@@ -49,7 +61,7 @@
 | 文件 | 用途 |
 |---|---|
 | `<inboxDir>/cmd-*.json` | 每条指令用唯一文件名。必填 `text`，建议带 `tFinal` 和当前心跳的 `instanceId`，可带 `ts`、`speechEndAt`、`utteranceDoneAt`、`ttsEnabled`。建议先写临时文件再原子改名。 |
-| `heartbeat.json` | `{"at":<Unix 毫秒>,"version":2,"instanceId":"…"}`。每次加载生成新 ID。客户端把 ID 写入指令，语音桥重载后拒绝执行旧实例遗留的指令。 |
+| `heartbeat.json` | `{"at":<Unix 毫秒>,"version":2,"instanceId":"…","duplex":1}`。每次加载生成新 ID。客户端把 ID 写入指令，语音桥重载后拒绝执行旧实例遗留的指令。 |
 | `last-delivery.json` | 最新回执。含 `file`、`requestId`、`status`、`error`、`attempts`。收到有效指令即写 `accepted`，后续更新为 `delivered`、`error` 或 `cancelled`。 |
 | `progress.json` | 最新进度。按 `file` 匹配，`state` 取 `working`、`done`、`error` 或 `cancelled`。工具进度使用简短动作说明，省略原始命令和参数。 |
 | `reply.json` | 最新回复。含 `file`、`requestId`、`id`、`text`、`speechText`、`endConversation` 等，合成成功时有 `audioPath`。先按 `file` 匹配当前指令，再按 `id` 去重。若最后一个含工具结果的步骤中有明确报错，会标记 `resultUnconfirmed: true`，保留原回复并只朗读待核实提示。 |
@@ -62,6 +74,21 @@
 | `bridge.log` | 插件诊断及分段耗时。 |
 
 这些回执、进度和回复是最新值快照，允许跳过中间状态。例如快速启动可能直接读到 `delivered`。这表示指令已提交，操作结果以最终回复或错误进度为准。请求 ID 固定为 `voice-wake:<文件名>`。桥接本地串行排队，在前一条任务提交期间仍接收新文件和取消请求。
+
+### 独立前台对话
+
+心跳中的 `duplex: 1` 表示以下目录可用，均相对于 `stateDir`。前台不会写入上述任务回执、进度、回复或取消文件。
+
+| 路径 | 约定 |
+|---|---|
+| `dialogue/inbox/cmd-*.json` | 每次用新的文件名，先写临时文件再原子改名。必填当前 `instanceId`、`conversationId`（1 到 128 字符）、`text`（1 到 4096 字符）和 Unix 毫秒 `tFinal`。可带 `ttsEnabled` 等原指令字段。沿用 `commandTtlMs`，重复文件名会被忽略。 |
+| `dialogue/out/<原文件名>` | 原子替换的单轮快照，含 `file`、`instanceId`、`updatedAt`（Unix 毫秒）和 `state`。按文件名与实例匹配，允许直接读到终态。 |
+| `dialogue/cancel/<原文件名>` | 写空文件放弃该轮前台问题。客户端立即忽略迟到结果，语音桥中止该轮生成或合成。 |
+| `dialogue/tts/dialogue-<UUID>.wav` | 前台音频缓存，文件名与回复 `id` 对应。客户端只接受专用目录里匹配的 WAV。 |
+
+`working` 含 `stage`、`action`，后者可显示去除控制标记的增量回答。每次快照都是当前累计文字。`done` 含 `id`、`text`、`speechText`、`endConversation`、`followUp` 和 `taskSuggested`，预合成成功时还含 `audioPath`。`taskSuggested: true` 时只返回任务建议，不预合成确认口令。`error` 含可显示的 `error` 消息。
+
+同一时间只保留一轮前台生成。新的有效问题会打断上一轮，后台任务继续。模型等待上限约 25 秒。若启用预合成，另等最多约 3.5 秒，超时可由客户端使用文字播报。VoiceWake 在 5 秒内未收到首个快照、45 秒内未收到终态、连接失效或实例变化时会放弃本轮，不自动重放。
 
 ## 配置和恢复
 
@@ -90,7 +117,9 @@
 
 ## 回复与隐私
 
-- 主模型可以返回隐藏标记 `[[END_CONVERSATION]]`。另有独立语言模型结合最近三轮上下文判断是否结束，默认继续监听。旧 `[[FOLLOW_UP]]` 标记仍会清理。具体流程见 [自动续听](../docs/CONVERSATION_END.md)。
+- 普通任务的主模型可以返回隐藏标记 `[[END_CONVERSATION]]`。另有独立语言模型结合最近三轮上下文判断是否结束，默认继续监听。旧 `[[FOLLOW_UP]]` 标记仍会清理。前台对话单独处理结束标记，后台的结束信号不会关闭正在进行的前台聊天。具体流程见[自动续听](../docs/CONVERSATION_END.md)。
+- 前台按 `conversationId` 在内存里保留最近 50 轮、合计最多 12000 字符的问答，最多保留 4 个对话。上下文随下一次前台问题发送给模型。空闲约 15 分钟、收到该对话的结束标记或插件重载后清理。客户端退出聊天后下次使用新 ID。前台不读写语音会话的长期记忆。
+- 客户端读取终态或取消时会尝试清理对应回复文件。桥接运行期间定期清理 `dialogue/out/` 和 `dialogue/tts/` 中超过 10 分钟的快照和语音。异常退出时本机可能仍有明文内容。
 - 正文和朗读文本分开，链接、代码等会从朗读文本中去除。完整句可在模型生成期间预取语音。关闭 `deepseekTts` 只停用桥接预合成，客户端仍可尝试 Edge-TTS。单条 `ttsEnabled: false` 会同时阻止预取和常规合成，客户端也应关闭播放。
 - 默认权限很高。该语音会话自动允许 CUA 的应用访问请求，其他会话不受影响。需要收紧时，可改为 `permissionPreset: workspace-write` 和 `autoApproveCuaAccess: false`。这会使部分操作需要手动批准。
 - 语音转写、上下文、工具结果和截图可能发送给模型服务。朗读服务可能单独计费。归档、日志、记忆和音频可能含私人信息，不应提交到版本库或公开分享。

@@ -16,6 +16,8 @@ internal sealed class SettingsForm : Form
     private readonly SettingSwitch _followUp, _copy, _reduce, _followScreen, _cue, _mute, _speech;
     private readonly SettingNumber _wait, _initialWait, _silence, _early, _threshold, _rate;
     private readonly VoicePicker _voice;
+    private readonly SettingSwitch _duplex;
+    private readonly SettingNumber _idle;
     private readonly ScalePicker _scale;
     private readonly UpdatePage _updates;
     private readonly RadioButton _updatesTab;
@@ -66,6 +68,25 @@ internal sealed class SettingsForm : Form
         var input = Group(general, "输入与提示", 1);
         _copy = SwitchRow(input, 0, "自动复制指令", "将识别结果复制到剪贴板，替换原有内容。", settings.CopyTranscript);
         _cue = SwitchRow(input, 1, "唤醒提示音", "听到唤醒词时播放一声短提示音。", settings.PlayCueSound);
+
+        var duplex = Page("边聊边办", "\uE9D5", out _);
+        var mode = Group(duplex, "实时对话", 0);
+        _duplex = SwitchRow(mode, 0, "唤醒后自动进入", "免唤醒接着说，播报时可插话。也可从托盘单次开启。", settings.DuplexOnWake);
+        _idle = Number(mode, 1, "空闲后退出", "停止免唤醒收音，已开始的后台任务继续。", settings.DuplexIdleSeconds, 10, 300, 5, 0, "秒");
+        var guide = Group(duplex, "试着这样说", 1);
+        void Example(int line, string title, string detail)
+        {
+            var label = Caption(title, 9.6f);
+            label.ForeColor = Ink;
+            label.Location = new Point(14, line * RowHeight + 11);
+            var hint = Caption(detail, 8.7f);
+            hint.Location = new Point(14, line * RowHeight + 34);
+            guide.Controls.AddRange([label, hint]);
+        }
+        Example(0, "「新任务，整理下载目录」", "核对指令后说「确认执行」。后台可以操作电脑，其他人也可能被听到。");
+        Example(1, "「做到哪了」「停止播报」「结束聊天」", "点小球也能插话。要停止后台工作，请明确说「取消后台任务」。");
+        guide.Controls.Add(new Panel { Bounds = new(16, RowHeight, ContentWidth - 32, 1), BackColor = Line });
+        _search.Add("边聊边办", "全双工 插话 打断 并行 后台任务 任务进度 确认执行", _tab, _duplex);
 
         var display = Page("悬浮窗", "\uE7F4", out _);
         var sample = new CapsuleSample { Bounds = new Rectangle(26, 65, ContentWidth, 107) };
@@ -144,9 +165,9 @@ internal sealed class SettingsForm : Form
         logo.Image = icon;
         logo.Disposed += (_, _) => icon.Dispose();
         var prefs = Caption("偏好设置", 8.5f);
-        prefs.Location = new Point(18, 112);
+        prefs.Location = new Point(18, 101);
         var app = Caption("应用", 8.5f);
-        app.Location = new Point(18, 299);
+        app.Location = new Point(18, 297);
         _version.Text = "当前版本  " + _updates.CurrentVersion;
         _version.AutoSize = true;
         _version.LinkBehavior = LinkBehavior.HoverUnderline;
@@ -170,7 +191,7 @@ internal sealed class SettingsForm : Form
         var item = new SettingsTab(glyph)
         {
             Text = title, Appearance = Appearance.Button, BackColor = Side, TabIndex = _pageCount + 1,
-            Bounds = new(10, _pageCount == 4 ? 322 : 135 + _pageCount * 36, 152, 33),
+            Bounds = new(10, _pageCount == 5 ? 320 : 122 + _pageCount * 33, 152, 31),
             Font = new Font(Font.FontFamily, 9.5f), Cursor = Cursors.Hand
         };
         item.CheckedChanged += (_, _) =>
@@ -347,6 +368,7 @@ internal sealed class SettingsForm : Form
         var edited = new AppSettings
         {
             FollowUpAlways = _followUp.Checked, FollowUpWaitMs = (int)(_wait.Value * 1000),
+            DuplexOnWake = _duplex.Checked, DuplexIdleSeconds = (int)_idle.Value,
             OverlayScalePercent = _scale.Percent, FollowActiveScreen = _followScreen.Checked, ReduceMotion = _reduce.Checked, CopyTranscript = _copy.Checked,
             PlayCueSound = _cue.Checked, MuteOtherSpeakersWhileListening = _mute.Checked, TtsEnabled = _speech.Checked,
             TtsVoice = _voice.VoiceId,

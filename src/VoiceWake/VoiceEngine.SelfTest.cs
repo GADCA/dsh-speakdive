@@ -147,5 +147,173 @@ public sealed partial class VoiceEngine
         engine._state = EngineState.Recognizing;
         engine.AcceptTranscript(engine.ListeningGeneration, "好的，停止吧");
         check("continuous stop stays local", notice == "已结束连续对话" && !engine.FastEyeMode && delivered.Count == 2);
+        CheckDuplexLogic(check);
+    }
+
+    // Synthetic microphone and render buffers only. No driver, microphone, TTS or model.
+    private static void CheckDuplexLogic(Action<string, bool> check)
+    {
+        var vad = new VadSettings { SilenceMs = 1100, EarlySilenceMs = 480 };
+        foreach (var fragment in new[] { "然后", "可以查一下那个……", "让我想想。", "还有，", "第一、", "如果", "呃", "就是", "等我想想" })
+            check("duplex holds a hesitation: " + fragment, UtterancePolicy.EndpointMs(vad, false, true, fragment) == 3000);
+        check("ordinary and continuous retain their own pause rules",
+            UtterancePolicy.EndpointMs(vad, false, false, "然后") == vad.SilenceMs &&
+            UtterancePolicy.EndpointMs(vad, true, false, "然后") == vad.FastEyeSilenceMs);
+        check("a complete question respects user early silence",
+            UtterancePolicy.EndpointMs(vad, false, true, "如果下雨，怎么办？") == 480 &&
+            UtterancePolicy.EndpointMs(vad, false, true, "然后？") == 480);
+        check("no fresh ASR does not extend the turn", UtterancePolicy.EndpointMs(vad, false, true, "") == 1100);
+        vad.EarlySilenceMs = 0;
+        vad.SilenceMs = 4000;
+        check("duplex preserves long custom pauses and disabled early silence",
+            UtterancePolicy.EndpointMs(vad, false, true, "等我想想") == 4000 &&
+            UtterancePolicy.EndpointMs(vad, false, true, "在吗？") == 4000);
+        static float[] Tone(int rate, int ms, double hz, double gain = .08, int startMs = 0) =>
+            Enumerable.Range(0, rate * ms / 1000).Select(i =>
+            {
+                double t = i / (double)rate + startMs * .001;
+                return (float)(gain * (.7 * Math.Sin(2 * Math.PI * hz * t) + .3 * Math.Sin(2 * Math.PI * (hz * 2.1 + 37) * t)));
+            }).ToArray();
+
+        using var engine = new VoiceEngine(new AppSettings())
+        {
+            _state = EngineState.Showing, _keywordState = EngineState.Listening,
+            _captureOnline = true, _asrReady = true, _ringMax = 40000
+        };
+        var texts = new List<string>();
+        engine.FinalText += texts.Add;
+        int wakes = 0;
+        engine.StateChanged += (s, _) => { if (s == EngineState.Woken) wakes++; };
+        var near = Tone(16000, 160, 267);
+        var quiet = new float[1600];
+        engine.SetAssistantWorking(true);
+        engine.Process(near, 16000);
+        check("wake-free conversation requires opt-in", wakes == 0 && !engine.DuplexMode);
+        engine.SetDuplexMode(true);
+        for (int i = 0; i < 300; i++) engine.Process(quiet, 16000);
+        check("silent duplex does not reserve microphone focus or mute playback",
+            !engine.BeginFollowUp() && wakes == 0 && engine._ring.Count <= 4480 && engine.State == EngineState.Showing);
+        engine.Process(near[..640], 16000);
+        check("an onset briefly defers a late reply", !engine.SetTtsSpeaking(true));
+        engine.Process(quiet, 16000);
+        check("a click does not interrupt", wakes == 0);
+        engine.Process(near, 16000);
+        check("working assistant accepts a direct question with onset preserved", wakes == 1 &&
+            engine.State == EngineState.Woken && !engine.FollowUpActive && engine._utt.TakeLast(near.Length).SequenceEqual(near));
+        engine._state = EngineState.Recognizing;
+        engine.AcceptTranscript(engine.ListeningGeneration, "你好小易，现在几点？");
+        check("duplex wake prefix is removed", texts.SequenceEqual(new[] { "现在几点？" }));
+        check("foreground playback can coexist with task", engine.SetTtsSpeaking(true, "现在是下午三点。") && engine._assistantWorking);
+        int starts = 0;
+        bool Start(DuplexReference reply) =>
+            engine.StartPlaybackAsync(reply, () => starts++, default).GetAwaiter().GetResult();
+        var output = engine.PlaybackReference!;
+        check("playback locks only at output start", !engine._ttsSpeaking && Start(output) && engine._ttsSpeaking);
+        engine.Process(near, 16000);
+        check("no tap means wake-word or manual interruption only", wakes == 1 && !engine.DuplexBargeInReady);
+
+        // Delayed, attenuated and inverted copy of a 24 kHz TTS reply, sampled by a 16 kHz mic.
+        var pcm = System.Runtime.InteropServices.MemoryMarshal.AsBytes(Tone(24000, 360, 181).AsSpan()).ToArray();
+        var source = new NAudio.Wave.BufferedWaveProvider(NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(24000, 1));
+        source.AddSamples(pcm, 0, pcm.Length);
+        var copy = new byte[pcm.Length];
+        check("TTS tap passes original samples intact",
+            output.Tap(source).Read(copy, 0, copy.Length) == pcm.Length && copy.SequenceEqual(pcm));
+        var echo = Tone(16000, 160, 181, -.04, 75);
+        engine.Process(echo, 16000);
+        check("delayed playback echo does not wake", wakes == 1 && engine.DuplexBargeInReady);
+        var mixed = near.Zip(echo, (voice, reflected) => voice + .32f * reflected).ToArray();
+        engine.Process(mixed, 16000);
+        check("near speech over playback interrupts without a wake phrase",
+            wakes == 2 && engine.State == EngineState.Woken && !engine.FollowUpActive);
+        engine.SetTtsSpeaking(false);
+        engine._state = EngineState.Recognizing;
+        engine.AcceptTranscript(engine.ListeningGeneration, "现在是下午三点");
+        check("ASR echo guard cannot submit the assistant's own response", texts.Count == 1 && !engine.DuplexBargeInReady);
+        engine.SetTtsSpeaking(true);
+        output.Append(near, 16000, 1);
+        check("old player cannot prime a later interruption", !engine.DuplexBargeInReady);
+        check("manual interruption works without playback reference", engine.BeginManualListening());
+        engine.SetTtsSpeaking(false);
+        engine.SetDuplexMode(false);
+        check("leaving duplex preserves an explicit manual input", engine.State == EngineState.Woken);
+        engine.CancelListening();
+        engine.SetAssistantWorking(false);
+        engine.SetDuplexMode(true);
+        engine.Process(near, 16000);
+        engine._state = EngineState.Recognizing;
+        engine.AcceptTranscript(engine.ListeningGeneration, "取消");
+        check("idle duplex leaves stop and cancellation semantics to TrayContext",
+            texts.Count == 2 && texts[^1] == "取消" && engine.DuplexMode);
+        long queued = engine.ListeningGeneration;
+        engine.SetDuplexMode(false);
+        check("leaving duplex retires a queued UI transcript", queued != engine.ListeningGeneration);
+        engine.SetDuplexMode(true);
+        engine.SetTtsSpeaking(true);
+        engine.SetTtsSpeaking(false);
+        engine.Process(near, 16000);
+        check("display-only replies have no acoustic tail", engine.State == EngineState.Woken);
+        engine._state = EngineState.Recognizing;
+        long generation = engine.ListeningGeneration;
+        engine.SetDuplexMode(false);
+        engine.AcceptTranscript(generation, "迟到的输入");
+        check("leaving duplex invalidates only automatic input", texts.Count == 2 && engine.State == EngineState.Listening);
+        engine.SetAssistantWorking(true);
+        engine.SetDuplexMode(true);
+        engine.BeginManualListening();
+        long manual = engine.ListeningGeneration;
+        engine._state = EngineState.Recognizing;
+        engine.CloseConversation();
+        engine.AcceptTranscript(manual, "不该提交");
+        check("closing retires manual ASR without cancelling desktop work",
+            manual != engine.ListeningGeneration && engine.State == EngineState.Listening &&
+            texts.Count == 2 && !engine.DuplexMode && engine._assistantWorking);
+        engine.SetDuplexMode(true);
+        engine.BeginWake(manual: false);
+        long explicitWake = engine.ListeningGeneration;
+        engine._state = EngineState.Recognizing;
+        engine.AcceptTranscript(explicitWake, "问个问题");
+        engine._state = EngineState.Listening; // the UI callback may be delayed past the overlay timeout
+        engine.CloseConversation();
+        check("closing retires a queued explicit wake after showing expires",
+            texts.Count == 3 && explicitWake != engine.ListeningGeneration && engine.State == EngineState.Listening);
+        engine.SetDuplexMode(true);
+        engine.SetTtsSpeaking(true);
+        var preparing = engine.PlaybackReference!;
+        engine.Process(near[..640], 16000);
+        var pending = engine.StartPlaybackAsync(preparing, () => starts++, default);
+        engine.Process(near[640..], 16000);
+        check("speech while synthesizing wins at the first buffer",
+            !pending.GetAwaiter().GetResult() && starts == 1 && engine.State == EngineState.Woken);
+        engine.CancelListening();
+        check("stale first buffer cannot restart when idle", !Start(preparing) && starts == 1);
+        engine.SetTtsSpeaking(false);
+        engine.SetTtsSpeaking(true);
+        var retry = engine.PlaybackReference!;
+        try { engine.StartPlaybackAsync(retry, () => starts++, new CancellationToken(true)).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { }
+        check("cancelled buffer never starts", !engine._ttsSpeaking && starts == 1);
+        try { engine.StartPlaybackAsync(retry, () => throw new IOException(), default).GetAwaiter().GetResult(); }
+        catch (IOException) { }
+        check("output failure leaves duplex listening", !engine._ttsSpeaking && engine.DuplexMode);
+        check("new reply may play", Start(retry));
+        engine.EndPlayback(output);
+        check("previous output callback cannot release a new player", engine._ttsSpeaking);
+        engine.EndPlayback(retry);
+        engine.Process(near, 16000);
+        check("a stopped player keeps its acoustic tail", engine.State == EngineState.Listening);
+        engine._playbackEndedAt = DateTime.UtcNow.AddMilliseconds(-500);
+        engine.Process(near, 16000);
+        check("speech between sentences suppresses the next one", engine.State == EngineState.Woken && !Start(retry));
+        engine.CloseConversation();
+        engine.SetAssistantWorking(false);
+        engine.SetDuplexMode(true);
+        engine.SetUserPaused(true);
+        engine.Process(near, 16000);
+        engine.SetUserPaused(false);
+        check("pause disarms wake-free detection", !engine.DuplexMode && engine.State == EngineState.Listening);
+        engine.SetDuplexMode(true);
+        engine.MarkCaptureOffline();
+        check("mic loss disarms duplex", !engine.DuplexMode && engine.State == EngineState.Error);
     }
 }

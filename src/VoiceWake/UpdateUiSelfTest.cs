@@ -52,6 +52,7 @@ internal static class UpdateUiSelfTest
         {
             Environment.SetEnvironmentVariable("VOICEWAKE_ROOT", root.FullName);
             AppPaths.FindRoot();
+            TrayContext.RunConversationUiSelfTest(root);
             var release = new Releases();
             using var http = new HttpClient(release);
             var service = new UpdateService(root.FullName, http, "1.3.0");
@@ -137,6 +138,9 @@ internal static class UpdateUiSelfTest
             Visit("对话与输入", "自动续听");
             follow.Checked = !original;
             VerifyDraft(true);
+            Visit("边聊边办", "唤醒后自动进入");
+            if (((CheckBox)Editor("唤醒后自动进入")).Checked)
+                throw new InvalidOperationException("Hands-free mode must be opt-in");
             Visit("悬浮窗", "减少动效");
             Visit("声音与播报", "朗读回复");
             var speech = (CheckBox)Editor("朗读回复");

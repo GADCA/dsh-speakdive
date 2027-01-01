@@ -56,6 +56,23 @@ internal static class UtterancePolicy
         return waitMs >= timeout;
     }
 
+    // A conservative suffix heuristic on the newest ASR snapshot, not a semantic endpoint
+    // model. Never extend a question or infer a pause from a connector mid-sentence.
+    private static readonly Regex Unfinished = new(
+        @"(?:然后|还有|如果|那个|就是|比如|但是|因为|让我想想|等我想想|我想一想|呃+|嗯+|(?:^|[，,。；;、\s])第[一二三四五六七八九十])[\s，,。.、…：:；;]*$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    internal static int EndpointMs(VadSettings vad, bool continuous, bool duplex, string latestPartial)
+    {
+        bool extended = continuous && !duplex;
+        int normal = extended ? vad.FastEyeSilenceMs : vad.SilenceMs;
+        int early = extended ? vad.FastEyeEarlySilenceMs : vad.EarlySilenceMs;
+        if (latestPartial.Length == 0) return normal;
+        if (duplex && Unfinished.IsMatch(latestPartial)) return Math.Max(normal, 3000);
+        return early > 0 && latestPartial[^1] is '。' or '！' or '？' or '!' or '?' or '…'
+            ? Math.Min(normal, early) : normal;
+    }
+
     public static float InputLevel(double rms)
     {
         // -54 .. -12 dBFS: make soft speech visible without animating digital silence.

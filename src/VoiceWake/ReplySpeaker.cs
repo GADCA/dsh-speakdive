@@ -18,22 +18,28 @@ internal sealed class ReplySpeaker
     private readonly string _rate;
     private readonly string _helper;
     private readonly string _cacheDir;
+    private readonly DuplexReference? _reference;
+    private readonly VoiceEngine? _engine;
     private string _python;
 
-    public ReplySpeaker(string voice, string rate, string helper, string cacheDir, string python)
+    public ReplySpeaker(string voice, string rate, string helper, string cacheDir, string python, VoiceEngine? duplex = null)
     {
         _voice = string.IsNullOrWhiteSpace(voice) ? "zh-CN-XiaoxiaoNeural" : voice;
         _rate = string.IsNullOrWhiteSpace(rate) ? "+0%" : rate;
         _helper = helper;
         _cacheDir = cacheDir;
         _python = python;
+        // Bind this player to its own reply. A cancelled player's final buffer must
+        // never become the playback reference for a subsequent reply.
+        _engine = duplex;
+        _reference = duplex?.PlaybackReference;
     }
 
     public string Voice => _voice;
     public string Python => _python;
 
     /// <summary>Find a python that can `import edge_tts`. Tries the configured path, PATH, then common installs.</summary>
-    public static string FindPython(string configured)
+    public static string FindPython(string configured, CancellationToken ct = default)
     {
         var cands = new List<string>();
         if (!string.IsNullOrWhiteSpace(configured)) cands.Add(configured);
@@ -45,13 +51,14 @@ internal sealed class ReplySpeaker
             ".dsh", "dsh-runtimes", "dsh-primary-runtime", "dependencies", "python", "python.exe"));
         foreach (var c in cands)
         {
+            ct.ThrowIfCancellationRequested();
             if (c != "python" && c != "py" && !File.Exists(c)) continue;
-            if (CanRun(c)) return c;
+            if (CanRun(c, ct)) return c;
         }
         return "";
     }
 
-    private static bool CanRun(string exe)
+    private static bool CanRun(string exe, CancellationToken ct)
     {
         try
         {
@@ -67,6 +74,7 @@ internal sealed class ReplySpeaker
             psi.ArgumentList.Add("import edge_tts");
             using var p = Process.Start(psi);
             if (p == null) return false;
+            using var stop = ct.Register(() => { try { p.Kill(true); } catch { } });
             if (!p.WaitForExit(8000)) { try { p.Kill(); } catch { } return false; }
             return p.ExitCode == 0;
         }
@@ -79,7 +87,7 @@ internal sealed class ReplySpeaker
         var sentences = SplitSentences(text);
         if (sentences.Count == 0) return;
         // No Python probe at startup or when the bridge supplies a ready-to-play WAV.
-        _python = await Task.Run(() => FindPython(_python), ct).ConfigureAwait(false);
+        _python = await Task.Run(() => FindPython(_python, ct), ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         if (_python.Length == 0) throw new InvalidOperationException("Edge 备用语音不可用");
 
@@ -150,8 +158,9 @@ internal sealed class ReplySpeaker
         return mp3;
     }
 
-    private static async Task PlayAsync(string mp3, CancellationToken ct)
+    private async Task PlayAsync(string mp3, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using (var reader = new AudioFileReader(mp3))
         using (var output = new WaveOutEvent())
@@ -161,11 +170,33 @@ internal sealed class ReplySpeaker
                 if (e.Exception != null) tcs.TrySetException(e.Exception);
                 else tcs.TrySetResult(true);
             };
-            output.Init(reader);
-            using (ct.Register(() => { try { output.Stop(); } catch { } tcs.TrySetCanceled(); }))
+            if (_reference != null)
             {
-                output.Play();
-                await tcs.Task.ConfigureAwait(false);
+                output.DesiredLatency = 120;
+                output.NumberOfBuffers = 3;
+                output.Init(_reference.Tap(reader));
+            }
+            else output.Init(reader);
+            var gate = new object();
+            void Play()
+            {
+                lock (gate)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    output.Play();
+                }
+            }
+            using (ct.Register(() =>
+            {
+                lock (gate) { try { output.Stop(); } catch { } }
+                tcs.TrySetCanceled(ct);
+            }))
+            {
+                if (_reference == null) Play();
+                else if (!await _engine!.StartPlaybackAsync(_reference, Play, ct).ConfigureAwait(false))
+                    throw new OperationCanceledException("Voice input superseded playback.", ct);
+                try { await tcs.Task.ConfigureAwait(false); }
+                finally { if (_reference != null) _engine!.EndPlayback(_reference); }
             }
         }
     }

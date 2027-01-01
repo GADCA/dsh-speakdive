@@ -8,7 +8,8 @@ namespace VoiceWake;
 
 internal enum CapsuleState { Listen, Transcribe, Submit, Work, Reply, Notice }
 
-internal readonly record struct CapsuleContent(CapsuleState State, string Title, string Caption, bool PinnedReply = false)
+internal readonly record struct CapsuleContent(CapsuleState State, string Title, string Caption, bool PinnedReply = false,
+    string? TaskStatus = null)
 {
     public bool HasStop => State != CapsuleState.Notice;
     public bool IsListening => State == CapsuleState.Listen;
@@ -68,6 +69,8 @@ internal sealed class CapsuleRenderer : IDisposable
         _ => .87f
     };
     public RectangleF StopArea => new(Center + CurrentWidth / 2 - 52, Mid - 21, 42, 42);
+    public RectangleF OrbArea => new(Center - CurrentWidth / 2 + 10, Mid - 23, 46, 46);
+    public static RectangleF TaskArea => new(Center - 126, 2, 252, 26);
     public bool OnBody(PointF point)
     {
         float dx = Math.Max(0, Math.Abs(point.X - Center) - CurrentWidth / 2 + Radius);
@@ -119,6 +122,7 @@ internal sealed class CapsuleRenderer : IDisposable
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.TextRenderingHint = TextRenderingHint.AntiAlias;
         g.ScaleTransform(scale, scale);
+        if (!string.IsNullOrEmpty(_content.TaskStatus)) DrawTask(g, _content.TaskStatus);
         float r = 21.7f + 0.52f * MathF.Sin(time * 1.9f) + energy * 1.55f;
         _orb.Draw(g, left + 37, Mid - .85f * MathF.Sin(time * 1.6f), r, time, scale);
 
@@ -136,6 +140,22 @@ internal sealed class CapsuleRenderer : IDisposable
         }
         g.DrawString(_sub, _caption, muted, new RectangleF(x, y + 3, space, 20), _format);
         if (_content.HasStop) DrawButton(g, hot);
+    }
+
+    private void DrawTask(Graphics g, string status)
+    {
+        var r = TaskArea;
+        using var path = Rounded(r, r.Height / 2);
+        using var fill = new SolidBrush(Color.FromArgb(246, 241, 247, 255));
+        using var border = new Pen(Color.FromArgb(176, 173, 203, 241), 1);
+        using var ink = new SolidBrush(Color.FromArgb(37, 68, 110));
+        using var accent = new SolidBrush(Color.FromArgb(39, 103, 219));
+        g.FillPath(fill, path);
+        g.DrawPath(border, path);
+        g.FillEllipse(accent, r.Left + 12, r.Top + 10, 6, 6);
+        g.DrawString(status, _caption, ink, new RectangleF(r.Left + 25, r.Top, r.Width - 50, r.Height), _format);
+        using var arrow = new Pen(ink, 1.4f);
+        g.DrawLines(arrow, new PointF[] { new(r.Right - 17, 11), new(r.Right - 13, 15), new(r.Right - 17, 19) });
     }
 
     private static void DrawLevels(Graphics g, ReadOnlySpan<float> levels, float x, float cy, float opacity)
