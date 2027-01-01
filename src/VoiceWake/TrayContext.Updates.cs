@@ -91,6 +91,8 @@ internal sealed partial class TrayContext
     private string? RestartBlocker()
     {
         if (_exiting) return "助手正在退出。";
+        if (_libraryWindow is { Busy: true } or { Enabled: false } || _preferences is { Enabled: false })
+            return "请先完成资料编辑、导入或问答，再点击重启并安装。";
         if (_previewing) return "请等悬浮窗预览结束，再点击重启并安装。";
         if (_continuous) return "请先从托盘停止连续对话，再点击重启并安装。";
         if (_desk.Active || _desk.Proposal != null || _dialogue.Active != null || PendingNote)

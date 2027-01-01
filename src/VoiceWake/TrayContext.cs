@@ -81,6 +81,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _menu.Start.Click += (_, _) => ListenNow();
         _menu.Preferences.Click += (_, _) => ShowPreferences();
         _menu.Memories.Click += (_, _) => ShowMemory();
+        _menu.Library.Click += (_, _) => OpenLibrary();
         _menu.Preview.Click += (_, _) => Preview();
         _menu.Share.Checked = !_settings.YieldToOtherMicApps;
         _menu.Share.Click += (_, _) => _engine.SetYieldToOtherMicApps(!_menu.Share.Checked);
@@ -119,6 +120,7 @@ internal sealed partial class TrayContext : ApplicationContext
         if (args.Contains("--paused")) _engine.SetUserPaused(true);
         _engine.Start();
         InitializeUpdates(args);
+        StartReminders();
         if (!string.IsNullOrWhiteSpace(Program.SimulateText))
             Task.Delay(1800).ContinueWith(_ => Ui(() => OnFinalText(Program.SimulateText!)));
     }
@@ -393,6 +395,7 @@ internal sealed partial class TrayContext : ApplicationContext
         ++_replyEpoch;
         _replyFollowUp = (followUpFlag || parsed.Flagged) && !endConversationFlag;
         _replyEndConversation = endConversationFlag;
+        _lastLookup = null;
         _lastReply = string.IsNullOrWhiteSpace(parsed.Text) ? text : parsed.Text;
         _lastSummary = text;
         _menu.Read.Enabled = true;
@@ -637,6 +640,7 @@ internal sealed partial class TrayContext : ApplicationContext
             {
                 var settings = new SettingsForm(_settings, CreateUpdatePage(), _startupThreshold);
                 _preferences = settings;
+                settings.LibraryRequested += () => OpenLibrary();
                 settings.FormClosed += (_, _) => _preferences = null;
                 settings.Saved += () =>
                 {
@@ -657,6 +661,7 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void ShowLastReply()
     {
+        if (_lastLookup is { } query) { OpenLibrary(query: query, id: _lastClipId); return; }
         if (_lastReply.Length == 0) return;
         _reader?.Close();
         var reader = new ReplyForm(_lastReply);
@@ -701,6 +706,8 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void ExitApp()
     {
+        if (_libraryWindow is { Busy: true } editing) { editing.Present(); return; }
+        if (_preferences is { Enabled: false } || _libraryWindow is { Enabled: false }) return;
         // A cancelled draft-discard prompt must also cancel Quit, before any services stop.
         if (_preferences is { } preferences)
         {
@@ -708,6 +715,9 @@ internal sealed partial class TrayContext : ApplicationContext
             if (!preferences.IsDisposed) return;
         }
         _exiting = true;
+        _reminderTimer?.Dispose();
+        _reminder?.Dispose();
+        _libraryWindow?.Close();
         ShutdownUpdates();
         _poll.Dispose();
         InterruptVoice();

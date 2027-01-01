@@ -34,6 +34,7 @@ internal sealed class SettingsForm : Form
     private RadioButton _tab = null!;
 
     internal event Action? Saved;
+    internal event Action? LibraryRequested;
     internal bool UpdateBusy => _updates.Checking;
 
     public SettingsForm(AppSettings settings, UpdatePage updates, float? startupThreshold = null)
@@ -143,7 +144,7 @@ internal sealed class SettingsForm : Form
         var references = Toggle(false);
         references.Location = new Point(480, 20);
         references.AccessibleName = "允许模型参考";
-        references.AccessibleDescription = "关闭后，新版语音桥不再从记忆库中提取资料，仍可在本机查看和修改。";
+        references.AccessibleDescription = "关闭后停止模型参考记忆和随手记问答，仍可在本机查看和修改。";
         var label = Caption("允许模型参考", 9.2f);
         label.Location = new Point(389, 23);
         label.Cursor = Cursors.Hand;
@@ -156,6 +157,9 @@ internal sealed class SettingsForm : Form
         how.LinkClicked += (_, _) =>
         {
             using var guide = new ReplyForm(
+                "「随手记，车停在 B2 区 18 号」\n核对后说「确认收藏」。下次问「我的车停在哪里」。\n\n" +
+                "「随手记，明天下午三点开组会」\n识别到时间会标为待办，助手运行时到期提醒。\n\n" +
+                "「收藏剪贴板」或「收藏刚才的回答」\n先打开预览，手动保存。也可以说「打开知识库」「我昨天收藏了什么」「问收藏，组会有哪些安排」。\n\n" +
                 "「记住，我喜欢喝乌龙茶」\n核对内容后，20 秒内说「确认记住」或「取消」。\n\n" +
                 "「我喜欢喝什么」\n在本机查找。也可以问「你还记得我的昵称吗」。\n\n" +
                 "「把刚才那条改成我喜欢喝花茶」\n查到一条记忆后，30 秒内可更正。核对后说「确认修改」。\n\n" +
@@ -164,7 +168,14 @@ internal sealed class SettingsForm : Form
                 "记忆库 · 语音用法");
             guide.ShowDialog(this);
         };
-        memoryHost.Controls.AddRange([_memory, label, references, how]);
+        var library = new LinkLabel
+        {
+            Text = "打开随手记  ↗", LinkColor = Blue, ActiveLinkColor = Ink, AutoSize = true,
+            LinkBehavior = LinkBehavior.HoverUnderline, Location = new Point(185, 24)
+        };
+        library.LinkClicked += (_, _) => LibraryRequested?.Invoke();
+        memoryHost.Controls.AddRange([_memory, label, references, how, library]);
+        _search.Add("随手记", "知识库 收藏 资料 导入 文件 问答 截图 速记 提醒 待办", _memoryTab, library);
         references.Click += (_, _) =>
         {
             try { MemoryLocation.AllowReferences = references.Checked; }
@@ -379,6 +390,12 @@ internal sealed class SettingsForm : Form
     internal void RefreshMemory()
     {
         if (_memoryTab.Checked) _memory.RefreshBook();
+    }
+
+    internal void AddFromClip(Clip item)
+    {
+        OpenMemory();
+        _memory.AddFromClip(item);
     }
 
     private void RefreshFooter()

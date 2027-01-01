@@ -214,7 +214,13 @@ internal sealed class MemoryPage : UserControl
         _icon.Visible = _empty.Visible = _detail.Visible = true;
     }
 
-    private void Edit(MemoryEntry? entry, bool delete = false)
+    internal void AddFromClip(Clip clip)
+    {
+        string draft = string.Join(" ", clip.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Edit(null, initial: draft.Length <= 240 ? draft : clip.Title);
+    }
+
+    private void Edit(MemoryEntry? entry, bool delete = false, string? initial = null)
     {
         if (_snapshot == null) return;
         var start = _snapshot;
@@ -244,7 +250,7 @@ internal sealed class MemoryPage : UserControl
                 return null;
             }
             catch (Exception ex) { return MessageFor(ex); }
-        });
+        }, initial);
         if (delete) editor.ConfirmDelete(this);
         else editor.ShowDialog(this);
     }

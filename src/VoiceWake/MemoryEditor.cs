@@ -17,7 +17,8 @@ internal sealed class MemoryEditor : Form
     private readonly Label _message = Caption("", 8.7f);
     private readonly Label _count = Caption("", 8.7f);
 
-    internal MemoryEditor(MemoryEntry? entry, string section, string[] sections, Func<string, string?, string?> commit)
+    internal MemoryEditor(MemoryEntry? entry, string section, string[] sections, Func<string, string?, string?> commit,
+        string? initial = null)
     {
         _entry = entry;
         _commit = commit;
@@ -58,7 +59,7 @@ internal sealed class MemoryEditor : Form
             Text = "删除记忆", Visible = entry != null, AutoSize = true, Location = new(19, 260), TabIndex = 4
         };
         delete.LinkClicked += (_, _) => ConfirmDelete(this);
-        _body.Text = entry?.Body ?? "";
+        _body.Text = entry?.Body ?? initial ?? "";
         void ValidateDraft()
         {
             string text = _body.Text.Trim();

@@ -3,13 +3,15 @@ namespace VoiceWake;
 internal sealed partial class TrayContext
 {
     private MemoryConversation? _notebook;
-    private MemoryConversation Notebook => _notebook ??= new MemoryConversation(() => MemoryLocation.Open(_settings));
+    private MemoryConversation Notebook => _notebook ??= new MemoryConversation(() => MemoryLocation.Open(_settings),
+        query => _clips?.Recall(query));
     private MemoryAnswer? _memoryAnswer, _activeNote;
-    private bool PendingNote => _notebook?.Pending == true;
+    private bool PendingNote => _notebook?.Pending == true || _clips?.Pending == true;
 
     private void CloseNote()
     {
         _notebook?.Clear();
+        _clips?.Clear();
         _memoryAnswer = _activeNote = null;
     }
 
@@ -21,16 +23,25 @@ internal sealed partial class TrayContext
 
     private bool HandleMemory(string text)
     {
-        var answer = Notebook.Handle(text, Environment.TickCount64);
+        var tick = Environment.TickCount64;
+        var turn = (_clips ??= new ClipConversation(Library)).Handle(text, tick);
+        if (turn != null) _notebook?.Clear();
+        var answer = turn != null ? turn.Answer : Notebook.Handle(text, tick);
         if (answer == null && MemoryConversation.WantsContext(text) && !MemoryLocation.AllowReferences)
             answer = new("已关闭模型参考记忆", "设置 · 记忆库", "请先在记忆库开启允许模型参考。");
-        if (answer == null) return false;
+        if (answer == null && turn == null) return false;
         InterruptVoice();
         _desk.Decline();
         _repeatable = null;
         _paused = null;
         _sideTurn = _desk.Active;
         TaskChanged();
+        if (answer == null)
+        {
+            RenderStandby();
+            OpenLibrary(turn!.Command, turn.Query);
+            return true;
+        }
         if (answer.OpenPage)
         {
             ShowMemory();
@@ -38,7 +49,11 @@ internal sealed partial class TrayContext
             return true;
         }
         _memoryAnswer = answer;
-        if (answer.Changed) _preferences?.RefreshMemory();
+        if (answer.Changed)
+        {
+            if (turn == null) _preferences?.RefreshMemory();
+            else _libraryWindow?.RefreshLibrary();
+        }
         _poll.Interval = 80;
         return true;
     }
@@ -50,6 +65,8 @@ internal sealed partial class TrayContext
         if (!_engine.SetTtsSpeaking(true, answer.Speech)) return;
         _memoryAnswer = null;
         _activeNote = answer;
+        _lastLookup = answer.LibraryQuery;
+        _lastClipId = answer.ClipId;
         _lastReply = answer.Detail.Length > 0 ? answer.Detail : answer.Title;
         _lastSummary = answer.Title;
         _menu.Read.Enabled = true;

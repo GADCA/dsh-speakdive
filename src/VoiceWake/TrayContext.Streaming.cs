@@ -91,6 +91,7 @@ internal sealed partial class TrayContext
                 audio.Publish(chat.speechParts!, final);
                 if (final)
                 {
+                    _lastLookup = null;
                     _lastReply = chat.text!;
                     _lastSummary = DisplayReply(_lastReply);
                     _replyEndConversation = chat.endConversation;
@@ -100,6 +101,7 @@ internal sealed partial class TrayContext
                 }
                 else if (!string.IsNullOrWhiteSpace(chat.action))
                 {
+                    _lastLookup = null;
                     _lastReply = chat.action;
                     _lastSummary = DisplayReply(_lastReply);
                 }

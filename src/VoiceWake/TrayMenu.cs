@@ -11,6 +11,7 @@ internal sealed class TrayMenu : ContextMenuStrip
     internal readonly ToolStripMenuItem Continuous = new("连续对话") { CheckOnClick = true };
     internal readonly ToolStripMenuItem Duplex = new("边聊边办");
     internal readonly ToolStripMenuItem Tasks = new("后台任务");
+    internal readonly ToolStripMenuItem Library = new("随手记");
     internal readonly ToolStripMenuItem Read = new("查看最近回复") { Enabled = false };
     internal readonly ToolStripMenuItem Preferences = new("设置");
     internal readonly ToolStripMenuItem Memories = new("记忆库");
@@ -42,7 +43,7 @@ internal sealed class TrayMenu : ContextMenuStrip
         _glyphs = new()
         {
             [Start] = "\uE720", [Stop] = "\uE71A", [Pause] = "\uE769", [Continuous] = "\uE8EE",
-            [Duplex] = "\uE8F2", [Tasks] = "\uE9D5", [Memories] = "\uE82D",
+            [Duplex] = "\uE8F2", [Tasks] = "\uE9D5", [Memories] = "\uE82D", [Library] = "\uE70B",
             [Read] = "\uE8BD", [Preferences] = "\uE713", [updates] = "\uE895", [_more] = "\uE712",
             [Preview] = "\uE7F4", [Autostart] = "\uE7E8", [Share] = "\uE72D",
             [DataFolder] = "\uE8B7", [Logs] = "\uE8A5", [Quit] = "\uF3B1"
@@ -50,7 +51,7 @@ internal sealed class TrayMenu : ContextMenuStrip
         _more.DropDown = _secondary;
         _more.DropDownItems.AddRange([Memories, Continuous, Preview, Autostart, Share, new ToolStripSeparator(), DataFolder, Logs]);
         Items.AddRange([_header, new ToolStripSeparator(), Start, Stop, Pause, Duplex, Tasks, Read,
-            new ToolStripSeparator(), Preferences, updates, _more, new ToolStripSeparator(), Quit]);
+            new ToolStripSeparator(), Library, Preferences, updates, _more, new ToolStripSeparator(), Quit]);
         Configure(this, 158);
         Configure(_secondary, 146);
         SetStatus("正在启动");

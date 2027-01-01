@@ -3,11 +3,11 @@ using System.Text.RegularExpressions;
 namespace VoiceWake;
 
 internal sealed record MemoryAnswer(string Title, string Caption, string Speech, string Detail = "",
-    bool OpenPage = false, bool Changed = false);
+    bool OpenPage = false, bool Changed = false, string? LibraryQuery = null, string? ClipId = null);
 
 // Keep voice requests local. A confirmation is bound to the exact snapshot, target,
 // operation, and utterance. No generated text or tool call passes through this parser.
-internal sealed class MemoryConversation(Func<MemoryBook> open)
+internal sealed class MemoryConversation(Func<MemoryBook> open, Func<string, MemoryAnswer?>? lookupClips = null)
 {
     private sealed record Change(MemorySnapshot Snapshot, string? Id, string Section, string? Body,
         string Confirmation, long Deadline);
@@ -24,7 +24,7 @@ internal sealed class MemoryConversation(Func<MemoryBook> open)
         return true;
     }
 
-    private const string Prefix = @"^(?:麻烦你|请你|请|麻烦)?(?:你)?(?:帮我|替我|给我)?";
+    internal const string Prefix = @"^(?:(?:麻烦你|请你|请|麻烦|你)" + Separator + @")?(?:(?:帮我|替我|给我)" + Separator + ")?";
     private const string Book = @"(?:长期记忆|记忆库|小本本|记忆)";
     private const string Separator = @"[\s，,：:。]*";
     private static readonly Regex Remember = new(Prefix +
@@ -39,7 +39,7 @@ internal sealed class MemoryConversation(Func<MemoryBook> open)
     private static readonly Regex Direct = new(
         @"^(?:我(?:的)?(?:生日|昵称|名字|姓名|称呼|口味|(?:饮食|咖啡)?偏好|喜好|职业|家乡|母校|专业|常用的?(?:编辑器|软件|语言))(?:是|叫|有|在)?(?:什么(?:时候)?|哪些|哪里|哪天|几月几[日号]|几号|啥|哪一个|哪个)|" +
         @"我叫(?:什么|啥)(?:名字)?|我(?:最|平时|一般)?(?:爱|喜欢|不吃|不爱|不喜欢|习惯|常用)(?:吃|喝|用|看|听)?(?:什么|啥|哪些)(?:饮料|茶|咖啡|食物|编辑器|软件|音乐|颜色)?|你(?:应该|该|要)?怎么称呼我)[呢啊呀吗]?$");
-    private static readonly Regex Sensitive = new(@"密码|验证码|口令|私钥|密钥|身份证号|银行卡号|信用卡号|api[\s_-]*key|access[\s_-]*token|password|sk-[a-z0-9]{12}", RegexOptions.IgnoreCase);
+    internal static readonly Regex Sensitive = new(@"密码|验证码|口令|私钥|密钥|身份证号|银行卡号|信用卡号|api[\s_-]*key|access[\s_-]*token|password|sk-[a-z0-9]{12}", RegexOptions.IgnoreCase);
     private static readonly Regex CustomRequest = new(
         @"^(?:请|麻烦)?(?:你)?(?:帮我|给我)?(?:根据|按照?|结合|参考|基于|用)(?:一下)?(?:我的?(?:个人|饮食|平时的?)?(?:偏好|口味|喜好|习惯|记忆库?|小本本|长期记忆|记住的内容)|你(?:对我|记住)的(?:了解|记忆|偏好)|记忆库|小本本)");
 
@@ -128,12 +128,16 @@ internal sealed class MemoryConversation(Func<MemoryBook> open)
         return exact.Length > 0 ? exact : MemoryBook.Search(snapshot, query);
     }
 
-    private MemoryAnswer List(MemorySnapshot snapshot, string query, long now = 0)
+    private MemoryAnswer List(MemorySnapshot snapshot, string query, long now = 0, bool includeClips = false)
     {
         bool all = query.Length == 0;
         if (!all && Sensitive.IsMatch(query)) return Unsafe();
         MemoryEntry[] hits = all ? snapshot.Entries : Find(snapshot, query);
-        if (hits.Length == 0) return all ? Notice("记忆库还是空的。", "试试说「记住，我喜欢喝茶」") : Miss();
+        if (hits.Length == 0)
+        {
+            if (all) return Notice("记忆库还是空的。", "试试说「记住，我喜欢喝茶」");
+            return (includeClips ? lookupClips?.Invoke(query) : null) ?? Miss();
+        }
         if (all)
         {
             var counts = hits.GroupBy(e => e.Section).Take(12).Select(g => $"{g.Key}　{g.Count()} 条");
@@ -223,7 +227,7 @@ internal sealed class MemoryConversation(Func<MemoryBook> open)
             var query = Regex.Replace(recall.Groups[1].Value, @"(?:了吗|吗|呢|呀|啊)$", "").Trim();
             if (query is "什么" or "什么了" or "哪些" or "我什么") return List(open().Read(), "");
             if (query.Length < 2 || query is "了没" or "了吗") return Notice("你想查哪条记忆？");
-            return List(open().Read(), query, now);
+            return List(open().Read(), query, now, includeClips: Regex.IsMatch(key, Prefix + "(?:还记得|还记不记得|记不记得)"));
         }
         return null;
     }

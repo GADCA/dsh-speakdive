@@ -151,6 +151,26 @@ internal sealed partial class TrayContext
         EndChat(false);
         Local("确认删除");
         Check(MemoryLocation.Open(_settings).Read().Entries.Length == 1, "confirmation survived exit");
+        Local("随手记，车停在B2区18号");
+        Check(PendingNote && Library.Read().Length == 0, "unconfirmed collection");
+        Local("确认执行");
+        Local("确认收藏");
+        Check(!PendingNote && Library.Read().Length == 0, "task confirmation crossed over");
+        Local("帮我记一下，车停在B2区18号");
+        Local("确认收藏");
+        Check(Library.Read().Length == 1 && !PendingNote, "save voice clip");
+        Local("我的车停在哪里");
+        Check(_lastReply.Contains("B2") && _lastLookup != null, "parking lookup");
+        Local("你还记得停车位吗");
+        Check(_lastReply.Contains("B2") && _lastLookup != null, "personal recall can find a clip");
+        Local("你帮我，随手记一下，我的密码是测试");
+        Check(!PendingNote && _lastReply.Contains("不适合"), "spoken private command escaped");
+        Local("记住，我喜欢骑车");
+        Local("随手记，明天下午三点开组会");
+        Local("确认记住");
+        Local("确认收藏");
+        Check(Library.Read().Length == 1 && MemoryLocation.Open(_settings).Read().Entries.Length == 1,
+            "a pending confirmation survived a different command");
         Console.WriteLine("Memory tray: local CRUD, target, task separation, disclosure and opt-in passed.");
     }
 }

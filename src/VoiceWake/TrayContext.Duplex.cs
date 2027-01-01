@@ -243,7 +243,7 @@ internal sealed partial class TrayContext
     {
         long tick = Environment.TickCount64;
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (_notebook?.Expire(tick) == true && !_inputBusy)
+        if ((_notebook?.Expire(tick) == true || _clips?.Expire(tick) == true) && !_inputBusy)
         {
             if (_activeNote != null) CancelReplySpeech();
             _memoryAnswer = new("确认已过期，未更改记忆。", "请重新说一遍", "确认已过期。");

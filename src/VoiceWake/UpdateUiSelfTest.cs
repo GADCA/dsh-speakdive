@@ -54,6 +54,8 @@ internal static class UpdateUiSelfTest
             AppPaths.FindRoot();
             TrayContext.RunConversationUiSelfTest(root);
             MemoryUiSelfTest.Run();
+            LibraryUiSelfTest.Run();
+            LibraryAskForm.SelfTest();
             var release = new Releases();
             using var http = new HttpClient(release);
             var service = new UpdateService(root.FullName, http, "1.3.0");

@@ -22,14 +22,16 @@ internal sealed class DialogueClient
         { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     public string? Active { get; private set; }
 
-    internal DialogueClient(string data)
+    private readonly bool _knowledge;
+    internal DialogueClient(string data, bool knowledge = false)
     {
         var bridge = Path.GetFullPath(Path.Combine(data, "voice-bridge"));
         _heartbeat = Path.Combine(bridge, "heartbeat.json");
-        _folder = Path.Combine(bridge, "dialogue");
+        _knowledge = knowledge;
+        _folder = Path.Combine(bridge, knowledge ? "knowledge" : "dialogue");
     }
 
-    private sealed record Beat(int version, int duplex, long at, string? instanceId, int memory = 0, string? memoryDir = null);
+    private sealed record Beat(int version, int duplex, long at, string? instanceId, int memory = 0, string? memoryDir = null, int knowledge = 0);
 
     private static FileStream Open(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -58,7 +60,7 @@ internal sealed class DialogueClient
     }
 
     public string Submit(string text, bool ttsEnabled, long speechEndAt, long utteranceDoneAt, string conversationId,
-        bool streamSpeech = false, string? memoryDirectory = null)
+        bool streamSpeech = false, string? memoryDirectory = null, string[]? excerpts = null)
     {
         if (Active != null) throw new InvalidOperationException("上一句对话仍在处理中");
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
@@ -67,6 +69,10 @@ internal sealed class DialogueClient
         var now = DateTimeOffset.Now;
         long tFinal = now.ToUnixTimeMilliseconds();
         var beat = Heartbeat(tFinal) ?? throw new InvalidOperationException("前台对话不可用，请检查或重载新版语音桥");
+        if (_knowledge && beat.knowledge != 1) throw new InvalidOperationException("请重载新版语音桥以使用资料问答。");
+        if (_knowledge != (excerpts != null) || _knowledge && (ttsEnabled || streamSpeech || memoryDirectory != null ||
+            text.Length > 240 || excerpts!.Length is < 1 or > 3 || excerpts.Any(s => string.IsNullOrWhiteSpace(s) || s.Length > 700)))
+            throw new InvalidOperationException("请重新选取资料片段。");
         if (memoryDirectory != null && (beat.memory != 1 || !MatchesDirectory(memoryDirectory, beat.memoryDir)))
             throw new InvalidOperationException("请重载新版语音桥，并核对记忆库目录。");
         var name = $"cmd-{now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.json";
@@ -75,7 +81,7 @@ internal sealed class DialogueClient
             ts = now.ToString("yyyy-MM-dd HH:mm:ss"), text, tFinal, speechEndAt, utteranceDoneAt,
             ttsEnabled, instanceId = beat.instanceId, conversationId,
             streamSpeech = ttsEnabled && streamSpeech ? 1 : (int?)null,
-            useMemory = memoryDirectory != null ? true : (bool?)null
+            useMemory = memoryDirectory != null ? true : (bool?)null, excerpts
         };
         string inbox = Path.Combine(_folder, "inbox");
         Directory.CreateDirectory(inbox);
@@ -119,6 +125,7 @@ internal sealed class DialogueClient
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
         finally
         {
+            if (_knowledge) TryDelete(Path.Combine(_folder, "inbox", file));
             var path = Path.Combine(_folder, "out", file);
             if (Read(path, file, out bool invalid) != null || invalid) TryDelete(path);
         }

@@ -131,6 +131,9 @@ internal static class ClientSelfTest
             SpeechStreamSelfTest.Run(Check).GetAwaiter().GetResult();
             MemoryBookSelfTest.Run(Check);
             MemoryConversationSelfTest.Run(Check);
+            ClipLibrarySelfTest.Run(Check);
+            ClipImportSelfTest.Run(Check);
+            ClipConversationSelfTest.Run(Check);
             Check(DialogueClientSelfTest.Run() == 0, "independent dialogue mailbox");
             Console.WriteLine($"client: {passed} passed");
             return 0;

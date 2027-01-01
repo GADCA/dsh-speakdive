@@ -44,6 +44,7 @@ internal static class CapsulePreview
         Frame("capsule-speaking", new(CapsuleState.Reply, "月亮本身并不会发光。", "第 2 句 · 点小球插话",
             TaskStatus: "后台 · 第 2 步 · 正在整理资料"), 1.2f, 0);
         Frame("capsule-memory", new(CapsuleState.Reply, "我喜欢喝不加糖的乌龙茶", "说「确认记住」或「取消」"), 1.2f, 0);
+        Frame("capsule-collection", new(CapsuleState.Reply, "车停在 B2 区 18 号", "说「确认收藏」或「取消」"), 1.2f, 0);
         Frame("capsule-personal", new(CapsuleState.Reply, "试试冷泡乌龙茶吧。", "参考了 1 条记忆 · 点小球插话"), 1.2f, 0);
         if (!animation) return;
         float phase = 0, energy = 0;
