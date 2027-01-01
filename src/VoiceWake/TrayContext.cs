@@ -104,7 +104,11 @@ internal sealed partial class TrayContext : ApplicationContext
 
         _engine.StateChanged += (st, detail) => InputUi(() => OnStateChanged(st, detail));
         _engine.PartialText += text => InputUi(() => _overlay.ShowPartial(text));
-        _engine.FinalText += text => InputUi(() => OnFinalText(text));
+        _engine.FinalText += text =>
+        {
+            bool handsFree = _engine.LastInputHandsFree;
+            InputUi(() => OnFinalText(text, handsFree));
+        };
         _engine.Notice += text => InputUi(() =>
         {
             _overlay.ShowNotice(text);
@@ -250,6 +254,7 @@ internal sealed partial class TrayContext : ApplicationContext
     // The user's voice owns the foreground. Never send a desktop cancellation on a wake.
     private void InterruptVoice()
     {
+        _awaitResume = null;
         _dialogue.Cancel();
         _desk.DropQuestion();
         CancelReplySpeech();
@@ -273,21 +278,31 @@ internal sealed partial class TrayContext : ApplicationContext
         else EndChat();
     }
 
-    private void OnFinalText(string text)
+    private void OnFinalText(string text, bool handsFree = false)
     {
         _previewing = false;
         ++_previewId;
-        _lastActivity = Environment.TickCount64;
         ApplyListeningMute(EngineState.Showing, false);
+        if (handsFree && !_desk.Active) return;
+        if (handsFree && ConversationDesk.IsAside(text, _settings.DuplexNoiseGuard))
+        {
+            // No clipboard write, request, or approval for a bystander's aside.
+            _desk.Decline();
+            TaskChanged();
+            RenderStandby();
+            return;
+        }
+        _lastActivity = Environment.TickCount64;
+        var route = ConversationDesk.Route(text, _desk.Proposal != null, DateTime.Now);
+        if (_desk.Active && HandleStreamControl(route, text)) return;
         InterruptVoice();
         if (_settings.CopyTranscript)
         {
             try { Clipboard.SetText(text); } catch (Exception) { Log.Warn("clipboard unavailable"); }
         }
-        var route = ConversationDesk.Route(text, _desk.Proposal != null, DateTime.Now);
         if (route.Intent == VoiceIntent.Begin) { StartChat(); return; }
         if (_desk.Active || _sideTurn || _assistantWorking || _desk.Proposal != null ||
-            route.Intent is VoiceIntent.Quiet or VoiceIntent.Confirm or VoiceIntent.Status or VoiceIntent.Result or VoiceIntent.StopWork or VoiceIntent.ClearQueue)
+            route.Intent is VoiceIntent.Quiet or VoiceIntent.Resume or VoiceIntent.Confirm or VoiceIntent.Status or VoiceIntent.Result or VoiceIntent.StopWork or VoiceIntent.ClearQueue)
         {
             _sideTurn = true;
             RouteSpeech(route);
@@ -351,7 +366,8 @@ internal sealed partial class TrayContext : ApplicationContext
         }
     }
 
-    private bool OnAssistantReply(string rawText, bool followUpFlag, bool endConversationFlag, string audioPath, string? spokenText, bool unconfirmed)
+    private bool OnAssistantReply(string rawText, bool followUpFlag, bool endConversationFlag, string audioPath,
+        string? spokenText, bool unconfirmed, BridgeClient.SpeechPart[]? parts = null, bool partial = false, bool silent = false)
     {
         var parsed = FollowUp.StripMarker(rawText);
         string text = DisplayReply(parsed.Text, unconfirmed);
@@ -364,11 +380,12 @@ internal sealed partial class TrayContext : ApplicationContext
         _lastReply = string.IsNullOrWhiteSpace(parsed.Text) ? text : parsed.Text;
         _lastSummary = text;
         _menu.Read.Enabled = true;
-        ShowAnswer(text, _settings.TtsEnabled);
+        bool audible = _settings.TtsEnabled && !silent;
+        ShowAnswer(text, audible);
         _replySpeaking = true;
         UpdateStatusText();
 
-        if (!_settings.TtsEnabled)
+        if (!audible)
         {
             FinishReply(false);
             return true;
@@ -376,7 +393,12 @@ internal sealed partial class TrayContext : ApplicationContext
         var cts = new CancellationTokenSource();
         _replyCts = cts;
         var previous = _replyTask ?? Task.CompletedTask;
-        _replyTask = SpeakReplyAfterAsync(previous, speakText, _replyEpoch, cts, audioPath);
+        if (parts is { Length: > 0 })
+        {
+            _speechStream = new SpeechStream();
+            _speechStream.Publish(parts, !partial);
+        }
+        _replyTask = SpeakReplyAfterAsync(previous, speakText, _replyEpoch, cts, audioPath, _speechStream);
         return true;
     }
 
@@ -391,17 +413,38 @@ internal sealed partial class TrayContext : ApplicationContext
     /// Serialize reply audio: wait for the canceled predecessor, then play the newest reply.
     /// CancelReplySpeech() stops WaveOut/Edge-TTS immediately, so two replies never overlap.
     /// </summary>
-    private async Task SpeakReplyAfterAsync(Task previous, string text, int epoch, CancellationTokenSource cts, string audioPath = "")
+    private async Task SpeakReplyAfterAsync(Task previous, string text, int epoch, CancellationTokenSource cts,
+        string audioPath, SpeechStream? stream)
     {
+        var speaker = new ReplySpeaker(_settings.TtsVoice, _settings.TtsRate,
+            Path.Combine(AppPaths.Root, "scripts", "edge_tts_helper.py"), Path.Combine(_bridge.Folder, "tts-cache"), _settings.TtsPython, _engine);
+        var origin = _engine.LastSpeechEndUtcMs;
+        long queued = Environment.TickCount64;
+        int sentenceNumber = 0;
+        speaker.AudioStarted = sentence =>
+        {
+            int number = ++sentenceNumber;
+            if (number == 1)
+            {
+                long elapsed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - origin;
+                Log.Info($"tts: playback started; segmented={stream != null}, queuedMs={Environment.TickCount64 - queued}, sinceSpeechMs={(elapsed is >= 0 and < 60000 ? elapsed : -1)}");
+            }
+            if (stream != null && sentence != null) Ui(() => CaptionSentence(epoch, sentence, number));
+        };
         try { await previous.ConfigureAwait(false); } catch { /* superseded */ }
         bool ok = false;
         Exception? error = null;
         try
         {
             if (cts.IsCancellationRequested) { cts.Dispose(); return; }
-            var speaker = new ReplySpeaker(_settings.TtsVoice, _settings.TtsRate,
-                Path.Combine(AppPaths.Root, "scripts", "edge_tts_helper.py"), Path.Combine(_bridge.Folder, "tts-cache"), _settings.TtsPython, _engine);
-            if (!string.IsNullOrWhiteSpace(audioPath) && File.Exists(audioPath))
+            if (_overlay.Offscreen)
+            {
+                if (_offlineStreamPlayer == null || stream == null)
+                    throw new InvalidOperationException("No offline playback fixture");
+                await _offlineStreamPlayer(stream, cts.Token).ConfigureAwait(false);
+            }
+            else if (stream != null) await speaker.SpeakStreamAsync(stream, cts.Token).ConfigureAwait(false);
+            else if (!string.IsNullOrWhiteSpace(audioPath) && File.Exists(audioPath))
             {
                 Log.Info("tts: playing pre-synthesized audio " + Path.GetFileName(audioPath));
                 await speaker.PlayAudioFileAsync(audioPath, cts.Token).ConfigureAwait(false);
@@ -432,6 +475,7 @@ internal sealed partial class TrayContext : ApplicationContext
     /// <summary>Stop the current reply audio and invalidate its continuation (new reply / barge-in).</summary>
     private void CancelReplySpeech()
     {
+        RetireStream(interrupted: true);
         _replyEpoch++;
         var old = _replyCts;
         _replyCts = null;
@@ -450,6 +494,7 @@ internal sealed partial class TrayContext : ApplicationContext
     private void FinishReply(bool spoke)
     {
         if (!_replySpeaking) return;
+        RetireStream();
         int epoch = _replyEpoch;
         Log.Info(spoke ? "assistant reply spoken" : "assistant reply shown (no audio)");
         _replySpeaking = false;

@@ -41,6 +41,8 @@ internal static class CapsulePreview
         Frame("capsule-listen", listen, 0, .65f);
         Frame("capsule-duplex", new(CapsuleState.Listen, "月亮为什么有不同的形状？", "边聊边办 · 正在听",
             TaskStatus: "后台 · 第 2 步 · 正在整理资料"), .8f, .55f);
+        Frame("capsule-speaking", new(CapsuleState.Reply, "月亮本身并不会发光。", "第 2 句 · 点小球插话",
+            TaskStatus: "后台 · 第 2 步 · 正在整理资料"), 1.2f, 0);
         if (!animation) return;
         float phase = 0, energy = 0;
         for (int i = 0; i < 144; ++i)

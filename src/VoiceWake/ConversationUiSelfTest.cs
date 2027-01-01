@@ -15,6 +15,7 @@ public sealed partial class VoiceEngine
 
 internal sealed partial class TrayContext
 {
+    private Func<SpeechStream, CancellationToken, Task>? _offlineStreamPlayer;
     // Skip the production constructor (capture, visible icon, global listeners and timers).
     private TrayContext(AppSettings offlineSettings)
     {
@@ -82,6 +83,10 @@ internal sealed partial class TrayContext
         var work = ConfirmTask();
         OnFinalText("为什么天空是蓝色的");
         var first = _dialogue.Active ?? throw new InvalidOperationException("No first question");
+        _settings.DuplexNoiseGuard = true;
+        OnFinalText("嗯……", handsFree: true);
+        OnFinalText("我刚才不是跟你说的。", handsFree: true);
+        Check(_dialogue.Active == first && _bridge.Active == work, "an aside replaced the question or interrupted the task");
         _engine.SimulateInputState(EngineState.Woken);
         _engine.SimulateInputState(EngineState.Listening);
         Check(_dialogue.Active == first && !File.Exists(Path.Combine(dialogue, "cancel", first)),
@@ -150,5 +155,8 @@ internal sealed partial class TrayContext
             "legacy bridge fallback handed a question to desktop tools");
         EndChat(false);
         Check(!_overlay.Visible && !_tray.Visible && _replyTask == null, "test enabled UI or sound");
+        Write(Path.Combine(bridge, "heartbeat.json"),
+            new { version = 2, duplex = 1, instanceId, at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+        CheckStreaming(dialogue, instanceId);
     }
 }

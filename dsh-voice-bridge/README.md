@@ -84,11 +84,13 @@
 | `dialogue/inbox/cmd-*.json` | 每次用新的文件名，先写临时文件再原子改名。必填当前 `instanceId`、`conversationId`（1 到 128 字符）、`text`（1 到 4096 字符）和 Unix 毫秒 `tFinal`。可带 `ttsEnabled` 等原指令字段。沿用 `commandTtlMs`，重复文件名会被忽略。 |
 | `dialogue/out/<原文件名>` | 原子替换的单轮快照，含 `file`、`instanceId`、`updatedAt`（Unix 毫秒）和 `state`。按文件名与实例匹配，允许直接读到终态。 |
 | `dialogue/cancel/<原文件名>` | 写空文件放弃该轮前台问题。客户端立即忽略迟到结果，语音桥中止该轮生成或合成。 |
-| `dialogue/tts/dialogue-<UUID>.wav` | 前台音频缓存，文件名与回复 `id` 对应。客户端只接受专用目录里匹配的 WAV。 |
+| `dialogue/tts/dialogue-<UUID>.wav` | 前台音频缓存，文件名与回复或分段的 `id` 对应。客户端只接受专用目录里匹配的 WAV。 |
 
 `working` 含 `stage`、`action`，后者可显示去除控制标记的增量回答。每次快照都是当前累计文字。`done` 含 `id`、`text`、`speechText`、`endConversation`、`followUp` 和 `taskSuggested`，预合成成功时还含 `audioPath`。`taskSuggested: true` 时只返回任务建议，不预合成确认口令。`error` 含可显示的 `error` 消息。
 
-同一时间只保留一轮前台生成。新的有效问题会打断上一轮，后台任务继续。模型等待上限约 25 秒。若启用预合成，另等最多约 3.5 秒，超时可由客户端使用文字播报。VoiceWake 在 5 秒内未收到首个快照、45 秒内未收到终态、连接失效或实例变化时会放弃本轮，不自动重放。
+VoiceWake 1.5.0 在前台请求中同时设置 `streamSpeech: 1` 和 `ttsEnabled: true` 时，语音桥 1.3.0 可在 `working` 和 `done` 中返回累计数组 `speechParts`。每段含唯一的 `id`（`dialogue-<UUID>`）、`text` 和可选的 `audioPath`。最多 8 段，同时合成最多 2 段，按顺序追加。客户端可跳过中间快照，只播放新增部分。已有段不允许改写，终态朗读内容须与分段相符。无此请求参数时沿用整段协议，旧版桥不返回分段时客户端仍可播放整段。
+
+同一时间只保留一轮前台生成。新的有效问题会打断上一轮，后台任务继续。模型等待上限约 25 秒。单段预合成等待约 1.8 秒，超时后剩余内容交由客户端合成。模型结束后预合成总共再等最多约 3.5 秒。VoiceWake 在 5 秒内未收到首个快照、45 秒内未收到终态、连接失效或实例变化时会放弃本轮，不自动重放。
 
 ## 配置和恢复
 

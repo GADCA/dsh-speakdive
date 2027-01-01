@@ -45,6 +45,8 @@
   "followUpWaitMs": 5000,
   "followUpAlways": true,
   "duplexOnWake": false,
+  "duplexStreamSpeech": true,
+  "duplexNoiseGuard": false,
   "duplexIdleSeconds": 60,
   "followUpStopWords": [
     "不用了",

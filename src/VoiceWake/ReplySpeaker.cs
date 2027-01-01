@@ -21,6 +21,8 @@ internal sealed class ReplySpeaker
     private readonly DuplexReference? _reference;
     private readonly VoiceEngine? _engine;
     private string _python;
+    private bool _probed;
+    internal Action<string?>? AudioStarted { get; set; }
 
     public ReplySpeaker(string voice, string rate, string helper, string cacheDir, string python, VoiceEngine? duplex = null)
     {
@@ -86,21 +88,20 @@ internal sealed class ReplySpeaker
     {
         var sentences = SplitSentences(text);
         if (sentences.Count == 0) return;
-        // No Python probe at startup or when the bridge supplies a ready-to-play WAV.
-        _python = await Task.Run(() => FindPython(_python, ct), ct).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        if (_python.Length == 0) throw new InvalidOperationException("Edge 备用语音不可用");
-
-        Task<string>? pending = SynthAsync(sentences[0], ct);
-        for (int i = 0; i < sentences.Count; i++)
-        {
-            ct.ThrowIfCancellationRequested();
-            var mp3 = await pending!.ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
-            pending = i + 1 < sentences.Count ? SynthAsync(sentences[i + 1], ct) : null;
-            await PlayAsync(mp3, ct).ConfigureAwait(false);
-        }
+        var stream = new SpeechStream();
+        stream.Publish(sentences.Select(s => new BridgeClient.SpeechPart { text = s }).ToArray(), true);
+        await SpeakStreamAsync(stream, ct).ConfigureAwait(false);
     }
+
+    internal Task SpeakStreamAsync(SpeechStream stream, CancellationToken ct) =>
+        stream.PlayAsync(
+            (part, token) => part.audioPath is { Length: > 0 } file && File.Exists(file)
+                ? Task.FromResult(file) : SynthAsync(part.text!, token),
+            (part, path, token) =>
+            {
+                if (_reference != null) _engine!.UpdateSpokenText(_reference, part.text!);
+                return PlayAsync(path, token, part.text);
+            }, ct);
 
     /// <summary>Play a pre-synthesized PCM/WAV reply (used when the bridge had DeepSeek TTS ready first).</summary>
     public Task PlayAudioFileAsync(string path, CancellationToken ct = default)
@@ -112,10 +113,34 @@ internal sealed class ReplySpeaker
         var mp3 = Path.Combine(_cacheDir, key + ".mp3");
         if (File.Exists(mp3) && new FileInfo(mp3).Length > 800) return mp3;
 
+        if (!_probed)
+        {
+            _python = await Task.Run(() => FindPython(_python, ct), ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (_python.Length == 0) throw new InvalidOperationException("Edge 备用语音不可用");
+            _probed = true;
+        }
         Directory.CreateDirectory(_cacheDir);
-        var txt = Path.Combine(_cacheDir, key + ".txt");
-        await File.WriteAllTextAsync(txt, sentence, new UTF8Encoding(false), ct).ConfigureAwait(false);
+        // A partial file left behind by an interrupted request must never be a cache hit.
+        string temp = Path.Combine(_cacheDir, Guid.NewGuid().ToString("N"));
+        string txt = temp + ".txt", output = temp + ".mp3";
+        try
+        {
+            await File.WriteAllTextAsync(txt, sentence, new UTF8Encoding(false), ct).ConfigureAwait(false);
+            await RunHelperAsync(txt, output, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            File.Move(output, mp3, overwrite: true);
+            return mp3;
+        }
+        finally
+        {
+            foreach (var path in new[] { txt, output })
+                try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
 
+    private async Task RunHelperAsync(string txt, string mp3, CancellationToken ct)
+    {
         var psi = new ProcessStartInfo
         {
             FileName = _python,
@@ -141,24 +166,19 @@ internal sealed class ReplySpeaker
         {
             await proc.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            try { proc.Kill(true); } catch { }
-            throw;
-        }
         catch (OperationCanceledException)
         {
-            try { proc.Kill(true); } catch { }
+            // Allow Windows to close the helper's temporary files before cleanup.
+            try { proc.Kill(true); proc.WaitForExit(500); } catch { }
+            ct.ThrowIfCancellationRequested();
             throw new TimeoutException("edge-tts synthesis timed out");
         }
         var err = await errTask.ConfigureAwait(false);
         if (proc.ExitCode != 0 || !File.Exists(mp3) || new FileInfo(mp3).Length < 500)
             throw new InvalidOperationException($"edge-tts failed (exit {proc.ExitCode}): {err.Trim()}");
-        try { File.Delete(txt); } catch { }
-        return mp3;
     }
 
-    private async Task PlayAsync(string mp3, CancellationToken ct)
+    private async Task PlayAsync(string mp3, CancellationToken ct, string? sentence = null)
     {
         ct.ThrowIfCancellationRequested();
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -195,7 +215,11 @@ internal sealed class ReplySpeaker
                 if (_reference == null) Play();
                 else if (!await _engine!.StartPlaybackAsync(_reference, Play, ct).ConfigureAwait(false))
                     throw new OperationCanceledException("Voice input superseded playback.", ct);
-                try { await tcs.Task.ConfigureAwait(false); }
+                try
+                {
+                    AudioStarted?.Invoke(sentence);
+                    await tcs.Task.ConfigureAwait(false);
+                }
                 finally { if (_reference != null) _engine!.EndPlayback(_reference); }
             }
         }

@@ -25,12 +25,20 @@ internal sealed class BridgeClient
         _priorReply = Read("reply.json")?.id;
     }
 
+    internal sealed class SpeechPart
+    {
+        public string? id { get; set; }
+        public string? text { get; set; }
+        public string? audioPath { get; set; }
+    }
+
     internal sealed class Event
     {
         public string? file { get; set; }
         public string? id { get; set; }
         public string? text { get; set; }
         public string? speechText { get; set; }
+        public SpeechPart[]? speechParts { get; set; }
         public string? audioPath { get; set; }
         public bool followUp { get; set; }
         public bool endConversation { get; set; }
@@ -49,7 +57,10 @@ internal sealed class BridgeClient
         try
         {
             using var file = new FileStream(Path.Combine(Folder, name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            return JsonSerializer.Deserialize<Event>(file);
+            var ev = JsonSerializer.Deserialize<Event>(file);
+            // Only DialogueClient can validate and authorize sentence playback.
+            if (ev != null) ev.speechParts = null;
+            return ev;
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return null; }
     }

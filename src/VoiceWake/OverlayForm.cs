@@ -151,6 +151,9 @@ internal sealed class OverlayForm : Form
     public void ShowConversation(string title, string detail, bool thinking = false) =>
         UpdateContent(new(thinking ? CapsuleState.Work : CapsuleState.Listen, title, detail));
 
+    public void ShowSentence(string text, int number) =>
+        UpdateContent(new(CapsuleState.Reply, text, $"第 {number} 句 · 点小球插话"));
+
     public void SetTask(string? text)
     {
         if (_task == text) return;

@@ -31,6 +31,9 @@ internal static class ClientSelfTest
             Check(edit.ReduceMotion && edit.Vad.SilenceMs == 950 && !edit.CopyTranscript, "merge local preferences");
             Check(edit.OverlayScalePercent == 82, "existing installations start compact");
             Check(!edit.DuplexOnWake && edit.DuplexIdleSeconds == 60, "existing installations wait for an explicit chat");
+            Check(edit.DuplexStreamSpeech && !edit.DuplexNoiseGuard, "streaming and guard defaults");
+            edit.DuplexStreamSpeech = false;
+            edit.DuplexNoiseGuard = true;
             edit.DuplexOnWake = true;
             edit.DuplexIdleSeconds = 45;
             edit.OverlayScalePercent = 90;
@@ -49,6 +52,8 @@ internal static class ClientSelfTest
                     "resize immediately and persist the chosen scale");
                 Check(settings.DuplexOnWake && AppSettings.Load() is { DuplexOnWake: true, DuplexIdleSeconds: 45 },
                     "persist opted-in chat and timeout");
+                Check(settings.DuplexNoiseGuard && !settings.DuplexStreamSpeech &&
+                    AppSettings.Load() is { DuplexNoiseGuard: true, DuplexStreamSpeech: false }, "save new speech preferences");
             }
             edit.OverlayScalePercent = 100;
             settings.SavePreferences(edit);
@@ -123,6 +128,7 @@ internal static class ClientSelfTest
             Check(CapsuleRenderer.CanvasSize(192, 100, new Size(640, 360)).Width == 640,
                 "fit a narrow monitor at large display scaling");
             ConversationDeskSelfTest.Run(Check);
+            SpeechStreamSelfTest.Run(Check).GetAwaiter().GetResult();
             Check(DialogueClientSelfTest.Run() == 0, "independent dialogue mailbox");
             Console.WriteLine($"client: {passed} passed");
             return 0;

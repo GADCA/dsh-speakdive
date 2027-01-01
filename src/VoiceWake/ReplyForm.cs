@@ -5,10 +5,10 @@ internal sealed class ReplyForm : Form
 {
     private readonly System.Windows.Forms.Timer _feedback = new() { Interval = 2000 };
 
-    internal ReplyForm(string reply)
+    internal ReplyForm(string reply, string title = "最近回复")
     {
         SuspendLayout();
-        Text = "最近回复 · SpeakDive";
+        Text = title + " · SpeakDive";
         ShowIcon = false;
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 9f);
@@ -22,7 +22,7 @@ internal sealed class ReplyForm : Form
 
         var heading = new Label
         {
-            Text = "最近回复", Dock = DockStyle.Top, Height = 44,
+            Text = title, Dock = DockStyle.Top, Height = 44,
             Font = new Font(Font.FontFamily, 14f, FontStyle.Bold)
         };
         string text = reply.ReplaceLineEndings();
@@ -31,7 +31,7 @@ internal sealed class ReplyForm : Form
             Text = text, ReadOnly = true, DetectUrls = false, Dock = DockStyle.Fill,
             Font = new Font(Font.FontFamily, 11f), BackColor = BackColor, ForeColor = ForeColor,
             ScrollBars = RichTextBoxScrollBars.Vertical, BorderStyle = BorderStyle.None,
-            AccessibleName = "完整回复", TabIndex = 0
+            AccessibleName = title == "最近回复" ? "完整回复" : title, TabIndex = 0
         };
         Shown += (_, _) => message.Select(0, 0);
 

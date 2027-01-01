@@ -53,6 +53,7 @@ internal sealed partial class TrayContext
         InterruptVoice();
         _desk.Close();
         _repeatable = null;
+        _paused = null;
         _overlay.Duplex = _autoSession = _sideTurn = false;
         EndContinuous();
         _engine.CloseConversation();
@@ -164,9 +165,19 @@ internal sealed partial class TrayContext
             case VoiceIntent.Quiet:
                 _sideTurn = _desk.Active;
                 _announceAfter = now + 2500;
+                _paused = null;
                 RenderStandby();
                 break;
+            case VoiceIntent.Resume:
+                if (_paused is { } bookmark && bookmark.Remaining() is { } tail)
+                {
+                    _resuming = _desk.Answer = tail;
+                    _paused = null;
+                }
+                else Say("没有暂停的内容。");
+                break;
             case VoiceIntent.Replay:
+                _paused = null;
                 if (_repeatable is { } previous) _desk.Answer = previous;
                 else Say("还没有可以重播的回答。");
                 break;
@@ -184,10 +195,12 @@ internal sealed partial class TrayContext
             case VoiceIntent.Local: Say(request.Text); break;
             case VoiceIntent.Suggest: OfferTask(request.Text); break;
             case VoiceIntent.Ask:
+                _paused = null;
                 try
                 {
                     _dialogue.Submit(request.Text, _settings.TtsEnabled, _engine.LastSpeechEndUtcMs,
-                        _engine.LastUtteranceFinishedUtcMs, _desk.Id);
+                        _engine.LastUtteranceFinishedUtcMs, _desk.Id, _desk.Active && _settings.DuplexStreamSpeech);
+                    _silentTurn = null;
                     _desk.Question = request.Text;
                     _poll.Interval = 80;
                     TaskChanged();
@@ -232,18 +245,7 @@ internal sealed partial class TrayContext
             TaskChanged();
             if (_canPresent && _dialogue.Active == null && _desk.Answer == null) Say("等待超时，过期的任务没有执行。");
         }
-        if (!_inputBusy && _state is not (EngineState.Woken or EngineState.Recognizing) && _dialogue.Poll(now) is { } chat)
-        {
-            if (chat.state == "working")
-            {
-                if (_canPresent)
-                    _overlay.ShowConversation(string.IsNullOrEmpty(chat.action) ? _desk.Question : chat.action,
-                        chat.stage ?? "正在回答", true);
-            }
-            else if (chat.state == "error") Say(chat.error ?? "暂时无法回答。");
-            else if (chat.taskSuggested) OfferTask(_desk.Question);
-            else _desk.Answer = chat;
-        }
+        if (!_inputBusy && _state is not (EngineState.Woken or EngineState.Recognizing)) PollForeground(now);
 
         var task = _bridge.Poll(now, !_desk.Active && !_sideTurn && _canPresent &&
             _engine.State is EngineState.Listening or EngineState.Showing);
@@ -306,10 +308,14 @@ internal sealed partial class TrayContext
                 if (string.IsNullOrEmpty(audio) || !File.Exists(audio))
                     spoken = "后台任务有结果了。" + Shorten(summary, 90);
             }
-            if (!OnAssistantReply(text, ready.followUp, ready.endConversation, audio, spoken, ready.resultUnconfirmed)) return;
+            var parts = isTask ? null : ready.speechParts;
+            if (!OnAssistantReply(text, ready.followUp, ready.endConversation, audio, spoken, ready.resultUnconfirmed,
+                parts, silent: !isTask && ready.file != null && ready.file == _silentTurn)) return;
             // Replaying speech must not repeat a desktop effect or re-arm an old confirmation.
-            if (_desk.Active && _desk.Proposal == null && !ready.endConversation && ready.error == null)
-                _repeatable = new() { text = text, speechText = spoken, audioPath = audio, resultUnconfirmed = ready.resultUnconfirmed };
+            if (_desk.Active && _desk.Proposal == null && !ready.endConversation && ready.error == null &&
+                !ReferenceEquals(ready, _resuming))
+                _repeatable = new() { text = text, speechText = spoken, audioPath = audio, resultUnconfirmed = ready.resultUnconfirmed, speechParts = parts };
+            _resuming = null;
             _desk.Presented(ready);
             _showStandby = false;
         }

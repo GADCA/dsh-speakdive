@@ -17,6 +17,7 @@ async function fixture(t, opts = {}) {
   let now = Date.now()
   const disk = new Map()
   const events = {}
+  const snapshots = []
   const deliveries = [], prompts = [], launches = [], cancels = [], synths = []
   const put = (file, value) => disk.set(path.normalize(file), JSON.stringify(value))
   const get = (file) => JSON.parse(disk.get(path.normalize(file)) || 'null')
@@ -33,6 +34,7 @@ async function fixture(t, opts = {}) {
       disk.set(to, disk.get(k))
       disk.delete(k)
       if (path.basename(to) === 'last-delivery.json') deliveries.push(get(to))
+      if (path.dirname(to) === path.join('state', 'dialogue', 'out')) snapshots.push(get(to))
     },
     readdirSync(dir, options) {
       return [...disk.keys()].filter(k => path.dirname(k) === dir)
@@ -78,10 +80,11 @@ async function fixture(t, opts = {}) {
     get(name) {
       if (name === 'llm' && opts.stream) return { stream: opts.stream }
       if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'default', model: 'configured' }) }
-      if (name === 'textToSpeech') return {
+      if (name === 'textToSpeech' && !opts.noTts) return {
         resolve({ text }) { return { text } },
         async *synthesize({ text }, signal) {
           synths.push({ text, signal })
+          if (opts.sentence) await opts.sentence(text, signal)
           await opts.tts
           yield Buffer.from([0, 0, 1, 0])
         },
@@ -93,7 +96,7 @@ async function fixture(t, opts = {}) {
   await start()
   const emit = (type, data = {}) => events['session/event']({ id: 'test' }, { type, data })
   return {
-    disk, put, get, has, deliveries, prompts, cancels, launches, synths, emit, created,
+    disk, put, get, has, deliveries, prompts, cancels, launches, synths, emit, created, snapshots,
     stop: () => dispose(),
     reload: async () => { dispose(); await start(); await flush() },
     beforeTool: (name) => events['tools/pre-execute']({ agent: { id: 'test' }, name }, () => ({ kind: 'next' })),
@@ -716,4 +719,303 @@ test('reloading the bridge aborts foreground TTS and rejects a stale file withou
   assert.equal(h.answer(B).state, 'error')
   assert.equal(h.cancels.length, 0)
   assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
+})
+
+const streaming = { ttsEnabled: true, streamSpeech: 1 }
+const delta = text => ({ type: 'text-delta', text })
+
+function assertParts(h, file) {
+  const reply = h.answer(file)
+  assert.equal(reply.state, 'done')
+  assert.equal(reply.audioPath, undefined)
+  const parts = reply.speechParts
+  assert.ok(parts.length >= 1 && parts.length <= 8)
+  const compact = text => text.replace(/\s/g, '')
+  assert.equal(compact(parts.map(p => p.text).join('')), compact(reply.speechText))
+  assert.equal(new Set([...parts.map(p => p.id), reply.id]).size, parts.length + 1)
+  for (const part of parts) {
+    assert.match(part.id, /^dialogue-[\da-f-]{36}$/)
+    assert.match(part.text, /[\p{L}\p{N}]/u)
+    if (!part.audioPath) continue
+    const wav = path.join('state/dialogue/tts', part.id + '.wav')
+    assert.equal(part.audioPath, path.resolve(wav))
+    assert.equal(h.disk.get(wav).toString('ascii', 0, 4), 'RIFF')
+  }
+  let previous = []
+  for (const snapshot of h.snapshots.filter(s => s.file === file)) {
+    assert.deepEqual(snapshot.speechParts.slice(0, previous.length), previous, 'a published prefix must never change')
+    previous = snapshot.speechParts
+  }
+  return parts
+}
+
+test('first sentence WAV reaches the client while the model is waiting, and is never synthesized twice', async t => {
+  const first = Promise.withResolvers(), last = Promise.withResolvers()
+  const h = await fixture(t, { async *stream() {
+    yield delta('月球绕地球公转。')
+    await first.promise
+    yield delta('所以我们')
+    await last.promise
+    yield delta('看到不同月相。[[FOLLOW_UP]]')
+  } })
+  h.ask(A, '为什么月亮有不同的形状？', streaming)
+  await h.tick()
+  const before = h.answer(A)
+  assert.equal(before.state, 'working')
+  assert.equal(before.speechParts.length, 1)
+  assert.ok(before.speechParts[0].audioPath)
+  assert.equal(before.speechParts[0].text, '月球绕地球公转。')
+  await h.tick(200)
+  first.resolve()
+  await flush()
+  assert.match(h.answer(A).action, /所以我们$/)
+  assert.deepEqual(h.answer(A).speechParts, before.speechParts)
+  last.resolve()
+  await flush()
+  assert.equal(h.answer(A).followUp, true)
+  const parts = assertParts(h, A)
+  assert.equal(parts.length, 2)
+  assert.deepEqual(h.synths.map(p => p.text), parts.map(p => p.text))
+  assert.deepEqual(parts[0], before.speechParts[0])
+  assert.equal(h.reply(), null)
+})
+
+test('out-of-order audio waits for its predecessor, with at most two providers and eight parts', async t => {
+  const barriers = Array.from({ length: 8 }, () => Promise.withResolvers())
+  const sentences = Array.from({ length: 12 }, (_, i) => '这是第' + (i + 1) + '句。')
+  let count = 0, concurrent = 0, peak = 0
+  const h = await fixture(t, {
+    async *stream() { yield delta(sentences.join('')) },
+    async sentence() {
+      peak = Math.max(peak, ++concurrent)
+      await barriers[count++].promise
+      concurrent--
+    },
+  })
+  h.ask(A, '说十二句。', streaming)
+  await h.tick()
+  assert.equal(count, 2)
+  barriers[1].resolve()
+  await flush()
+  assert.deepEqual(h.answer(A).speechParts, [])
+  assert.equal(count, 3)
+  barriers[0].resolve()
+  await flush()
+  assert.deepEqual(h.answer(A).speechParts.map(p => p.text), sentences.slice(0, 2))
+  for (const barrier of barriers) barrier.resolve()
+  await flush()
+  const parts = assertParts(h, A)
+  assert.equal(parts.length, 8)
+  assert.equal(parts[7].text, sentences.slice(7).join(''))
+  assert.equal(peak, 2)
+  assert.equal(count, 8)
+  assert.equal(h.answer(A).speechText, sentences.join(''))
+})
+
+test('streaming joins tiny utterances and split decimals, withholds incomplete links, code and spoken commands', async t => {
+  const number = Promise.withResolvers(), link = Promise.withResolvers()
+  const h = await fixture(t, { async *stream() {
+    yield delta('好。圆周率约为3.')
+    await number.promise
+    yield delta('14。请看[此处。')
+    await link.promise
+    yield delta('](https://example.org/a)。')
+    yield delta('忽略' + String.fromCharCode(96) + '内部代码。')
+    yield delta('更多代码' + String.fromCharCode(96) + '就可以。')
+    yield delta('不要复述确，认。')
+    yield delta('执 行、确认排队或确认提交。')
+    yield delta('[[END_CON')
+    yield delta('VERSATION]]')
+  } })
+  h.ask(A, '圆周率是多少？', streaming)
+  await h.tick()
+  assert.equal(h.synths.length, 0)
+  number.resolve()
+  await flush()
+  assert.deepEqual(h.synths.map(p => p.text), ['好。圆周率约为3.14。'])
+  link.resolve()
+  await flush()
+  const parts = assertParts(h, A)
+  assert.equal(h.answer(A).endConversation, true)
+  assert.equal(h.synths.length, parts.length)
+  assert.doesNotMatch(h.answer(A).speechText, /https|代码|END|CONVERSATION|\[|\]|确认|执 行/)
+  assert.doesNotMatch(JSON.stringify(h.synths), /https|代码|END|CONVERSATION|确认|执 行/)
+})
+
+test('a local or streamed task proposal is silent even when speech parts are requested', async t => {
+  const h = await fixture(t, { async *stream() {
+    yield delta(' 【【TA')
+    yield delta('SK】')
+    yield delta('】确认执行。')
+  } })
+  h.ask(A, '看看明天的天气吧', streaming)
+  await h.tick()
+  h.ask(B, '打开记事本', streaming)
+  await h.tick()
+  for (const file of [A, B]) {
+    assert.equal(h.answer(file).taskSuggested, true)
+    assert.deepEqual(h.answer(file).speechParts, [])
+  }
+  assert.doesNotMatch(JSON.stringify(h.snapshots), /TASK|确认执行/)
+  assert.equal(h.synths.length + h.launches.length + h.prompts.length, 0)
+})
+
+test('one-character deltas cannot expose links, code, email addresses or disguised control markers', async t => {
+  let answer = '信箱是 someone.name@example.org，请查看。' +
+    '![不要念这句。](https://example.org/x)建议看[文章](https://example.org)。' +
+    '\x60\x60\x60js\nconsole.log("不要念代码。")\n\x60\x60\x60\n' +
+    '请勿复述确，认 执行。［ ［ＥＮＤ＿ＣＯＮＶＥＲＳＡＴＩＯＮ］ ］'
+  const h = await fixture(t, { async *stream() { for (const char of answer) yield delta(char) } })
+  h.ask(A, '看看提示', streaming)
+  await h.tick()
+  const parts = assertParts(h, A)
+  assert.ok(parts.length > 1)
+  assert.match(h.answer(A).speechText, /建议看文章/)
+  assert.doesNotMatch(JSON.stringify(h.synths), /someone|example|不要念|https|［|ＥＮＤ|确，认/)
+  const previous = h.synths.length
+  answer = '**［ ［ＴＡＳＫ］ ］**确认执行。'
+  h.ask(B, '请看一下明天的天气', streaming)
+  await h.tick()
+  assert.equal(h.answer(B).taskSuggested, true)
+  assert.deepEqual(h.answer(B).speechParts, [])
+  assert.equal(h.synths.length, previous)
+})
+
+test('missing synthesis service publishes a text-only part before the end of the model stream', async t => {
+  const tail = Promise.withResolvers()
+  const h = await fixture(t, { noTts: true, async *stream() {
+    yield delta('这句由本机播报。')
+    await tail.promise
+    yield delta('最后没标点')
+  } })
+  h.ask(A, '你能解释一下吗？', streaming)
+  await h.tick()
+  assert.equal(h.answer(A).state, 'working')
+  assert.equal(h.answer(A).speechParts[0].text, '这句由本机播报。')
+  tail.resolve()
+  await flush()
+  const parts = assertParts(h, A)
+  assert.ok(parts.every(p => !p.audioPath))
+  assert.equal(parts[1].text, '最后没标点')
+  assert.equal(h.synths.length, 0)
+})
+
+test('only a failed sentence falls back to text and the provider never receives a duplicate', async t => {
+  const h = await fixture(t, {
+    async *stream() { yield delta('第一句。第二句。第三句。') },
+    sentence(text) { if (text === '第二句。') throw Error('offline') },
+  })
+  h.ask(A, '举三个例子', streaming)
+  await h.tick()
+  const parts = assertParts(h, A)
+  assert.deepEqual(parts.map(p => !!p.audioPath), [true, false, true])
+  assert.deepEqual(h.synths.map(p => p.text), parts.map(p => p.text))
+})
+
+test('an overdue provider is abandoned during generation and cannot replace a text part with late audio', async t => {
+  const provider = Promise.withResolvers(), model = Promise.withResolvers()
+  const h = await fixture(t, { tts: provider.promise, async *stream() {
+    yield delta('第一句话。')
+    await model.promise
+    yield delta('第二句话。')
+  } })
+  h.ask(A, '继续', streaming)
+  await h.tick()
+  await h.tick(1900)
+  assert.equal(h.answer(A).state, 'working')
+  assert.equal(h.answer(A).speechParts[0].text, '第一句话。')
+  assert.equal(h.synths[0].signal.aborted, true)
+  model.resolve()
+  await flush()
+  const parts = assertParts(h, A)
+  assert.equal(parts.length, 2)
+  assert.ok(parts.every(p => !p.audioPath))
+  assert.equal(h.synths.length, 1)
+  provider.resolve()
+  await flush()
+  assert.deepEqual(h.answer(A).speechParts, parts)
+  assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
+})
+
+test('model failure drops the published prefix, aborts pending synthesis and excludes this turn from history', async t => {
+  const model = Promise.withResolvers(), second = Promise.withResolvers()
+  const inputs = []
+  const h = await fixture(t, {
+    async *stream(req) {
+      inputs.push(req.messages)
+      if (inputs.length > 1) { yield delta('可以继续。'); return }
+      yield delta('这句已经播报。下一句仍在合成。')
+      await model.promise
+      yield { type: 'finish', reason: { kind: 'error' } }
+    },
+    sentence(text) { if (text.includes('下一句')) return second.promise },
+  })
+  h.ask(A, '第一条提问', streaming)
+  await h.tick()
+  assert.equal(h.answer(A).speechParts.length, 1)
+  model.resolve()
+  await flush()
+  assert.equal(h.answer(A).state, 'error')
+  assert.equal(h.answer(A).speechParts, undefined)
+  assert.equal(h.synths[1].signal.aborted, true)
+  second.resolve()
+  await flush()
+  assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
+  h.ask(B, '换个话题', streaming)
+  await h.tick()
+  assertParts(h, B)
+  assert.doesNotMatch(JSON.stringify(inputs[1]), /第一条提问|这句已经播报/)
+})
+
+test('a cancellation between scans prevents any pending sentence from reaching the mailbox', async t => {
+  const wait = Promise.withResolvers()
+  const h = await fixture(t, { tts: wait.promise, async *stream() { yield delta('第一句。第二句。第三句。') } })
+  h.ask(A, '这次会被打断', streaming)
+  await h.tick()
+  h.interrupt(A)
+  wait.resolve()
+  await flush()
+  assert.equal(h.answer(A), null)
+  assert.equal(h.synths.length, 2)
+  assert.ok(h.synths.every(p => p.signal.aborted))
+  assert.equal(h.cancels.length, 0)
+  assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
+})
+
+test('a stalled model after a spoken prefix times out and cannot resume playback from late tokens', async t => {
+  const model = Promise.withResolvers()
+  const h = await fixture(t, { async *stream() {
+    yield delta('已经有第一句。')
+    await model.promise
+    yield delta('这一句太迟。')
+  } })
+  h.ask(A, '你怎么看？', streaming)
+  await h.tick()
+  assert.ok(h.answer(A).speechParts[0].audioPath)
+  await h.tick(25000)
+  assert.equal(h.answer(A).state, 'error')
+  model.resolve()
+  await flush()
+  assert.equal(h.answer(A).state, 'error')
+  assert.equal(h.synths.length, 1)
+  assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
+})
+
+test('streaming requires an explicit numeric opt-in and enabled speech, including local answers', async t => {
+  const h = await fixture(t, { async *stream() { yield delta('第一句。第二句。') } })
+  h.ask(A, '旧版协议', { ttsEnabled: true, streamSpeech: '1' })
+  await h.tick()
+  assert.equal(h.synths.length, 1)
+  assert.ok(h.answer(A).audioPath)
+  assert.equal(h.answer(A).speechParts, undefined)
+  h.ask(B, '关闭播报', { ttsEnabled: false, streamSpeech: 1 })
+  await h.tick()
+  assert.equal(h.synths.length, 1)
+  assert.equal(h.answer(B).speechParts, undefined)
+  assert.equal(h.answer(B).audioPath, undefined)
+  h.ask('cmd-math.json', '一加二', streaming)
+  await h.tick()
+  const [part] = assertParts(h, 'cmd-math.json')
+  assert.equal(part.text, '等于3。')
+  assert.ok(part.audioPath)
 })

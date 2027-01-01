@@ -107,6 +107,8 @@ public sealed class AppSettings
     public bool FollowUpAlways { get; set; } = true;
     // Opt-in only. A fresh launch still waits for a deliberate wake or tray gesture.
     public bool DuplexOnWake { get; set; }
+    public bool DuplexStreamSpeech { get; set; } = true;
+    public bool DuplexNoiseGuard { get; set; }
     private int _duplexIdleSeconds = 60;
     public int DuplexIdleSeconds
     {
@@ -185,6 +187,8 @@ public sealed class AppSettings
         }
         Set("followUpAlways", s => s.FollowUpAlways, v => FollowUpAlways = v);
         Set("duplexOnWake", s => s.DuplexOnWake, v => DuplexOnWake = v);
+        Set("duplexStreamSpeech", s => s.DuplexStreamSpeech, v => DuplexStreamSpeech = v);
+        Set("duplexNoiseGuard", s => s.DuplexNoiseGuard, v => DuplexNoiseGuard = v);
         Set("duplexIdleSeconds", s => s.DuplexIdleSeconds, v => DuplexIdleSeconds = v);
         Set("followUpWaitMs", s => s.FollowUpWaitMs, v => FollowUpWaitMs = v);
         Set("playCueSound", s => s.PlayCueSound, v => PlayCueSound = v);

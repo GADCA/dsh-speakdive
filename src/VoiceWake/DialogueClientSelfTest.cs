@@ -25,7 +25,7 @@ internal static class DialogueClientSelfTest
             void Post(string path, object data) => File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(data));
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             void Online(string instance, long at) => Post(heartbeat, new { instanceId = instance, at, version = 2, duplex = 1 });
-            string Ask(bool tts = true) => client.Submit("讲个笑话", tts, 123, 456, "chat-1");
+            string Ask(bool tts = true, bool stream = false) => client.Submit("讲个笑话", tts, 123, 456, "chat-1", stream);
             bool Rejected()
             {
                 try { Ask(); return false; }
@@ -49,7 +49,8 @@ internal static class DialogueClientSelfTest
                 var rec = command.RootElement;
                 Check(rec.GetProperty("text").GetString() == "讲个笑话" && rec.GetProperty("ttsEnabled").GetBoolean() &&
                     rec.GetProperty("conversationId").GetString() == "chat-1" && rec.GetProperty("instanceId").GetString() == "one" &&
-                    rec.GetProperty("speechEndAt").GetInt64() == 123 && rec.GetProperty("utteranceDoneAt").GetInt64() == 456,
+                    rec.GetProperty("speechEndAt").GetInt64() == 123 && rec.GetProperty("utteranceDoneAt").GetInt64() == 456 &&
+                    !rec.TryGetProperty("streamSpeech", out _),
                     "conversation envelope");
             }
             Directory.CreateDirectory(Path.Combine(folder, "out"));
@@ -90,6 +91,112 @@ internal static class DialogueClientSelfTest
             Check(client.Poll(now) is { taskSuggested: true } && !Directory.Exists(Path.Combine(root.FullName, "inbox")),
                 "a suggestion never grants consent to execute");
 
+            // Streamed replies are cumulative snapshots. The client may miss any number of writes.
+            BridgeClient.SpeechPart Part(string text, bool audio = false)
+            {
+                string key = "dialogue-" + Guid.NewGuid().ToString("D");
+                return new() { id = key, text = text, audioPath = audio ? PathFor("tts", key + ".wav") : null };
+            }
+            bool Requested(string file)
+            {
+                using var cmd = JsonDocument.Parse(File.ReadAllBytes(PathFor("inbox", file)));
+                return cmd.RootElement.TryGetProperty("streamSpeech", out var flag) && flag.GetInt32() == 1;
+            }
+            void Snapshot(string file, string state, object? speechParts, string? speechText = null, bool taskSuggested = false) =>
+                Post(PathFor("out", file), new { file, instanceId = "one", state, id, stage = "正在回答",
+                    action = "第一句。第二句。", text = "完整回答", speechText, speechParts, taskSuggested });
+            var first = Part("第一句。", true);
+            var second = Part("第二句。");
+            var pair = new[] { first, second };
+            const string full = "第一句。 第二句。";
+            string stream = Ask(stream: true);
+            Check(Requested(stream), "streaming is explicitly requested");
+            Snapshot(stream, "working", Array.Empty<object>());
+            Check(client.Poll(now)?.speechParts is { Length: 0 }, "empty initial stream");
+            Snapshot(stream, "working", new[] { first });
+            var head = client.Poll(now);
+            Check(head?.speechParts is [{ audioPath: not null }] && head.speechParts[0].audioPath == first.audioPath &&
+                client.Poll(now) == null, "audio arrival without a text change, delivered once");
+            head!.speechParts![0].text = "local queue copy";
+            Snapshot(stream, "working", pair);
+            Check(client.Poll(now)?.speechParts is [{ text: "第一句。" }, { text: "第二句。", audioPath: null }],
+                "immutable accepted prefix and client synthesis fallback");
+            Snapshot(stream, "done", pair, full);
+            Check(client.Poll(now) is { state: "done", speechParts.Length: 2, audioPath: null } && client.Active == null,
+                "final prefix with whitespace normalization");
+            Snapshot(Ask(stream: true), "done", pair, full);
+            Check(client.Poll(now)?.speechParts is [{ text: "第一句。" }, { text: "第二句。" }],
+                "all working snapshots skipped");
+            var eight = Enumerable.Range(1, 8).Select(i => Part($"第{i}句。")).ToArray();
+            Snapshot(Ask(stream: true), "done", eight, string.Concat(eight.Select(p => p.text)));
+            Check(client.Poll(now)?.speechParts?.Length == 8, "all eight slots usable");
+            Snapshot(Ask(stream: true), "done", Array.Empty<object>(), "建议", taskSuggested: true);
+            Check(client.Poll(now) is { taskSuggested: true, speechParts.Length: 0 }, "task suggestion without playback");
+            var silent = Ask(tts: false, stream: true);
+            Snapshot(silent, "done", pair, full);
+            Check(!Requested(silent) && client.Poll(now) is { state: "done", audioPath: null, speechParts: null },
+                "silent request ignores unsolicited audio");
+            Snapshot(Ask(), "done", pair, full);
+            Check(client.Poll(now) is { state: "done", speechText: full, speechParts: null }, "legacy request ignores parts");
+            Reply(Ask(stream: true), wav);
+            Check(client.Poll(now) is { state: "done", speechParts: null, audioPath: not null },
+                "legacy bridge whole reply");
+
+            void Invalid(object? parts, string name, bool prefix = false, string state = "working", bool suggestion = false)
+            {
+                var file = Ask(stream: true);
+                if (prefix)
+                {
+                    Snapshot(file, "working", new[] { first });
+                    Check(client.Poll(now)?.speechParts?.Length == 1, name + " primed");
+                }
+                Snapshot(file, state, parts, full, suggestion);
+                Check(client.Poll(now) is { state: "error", speechParts: null, audioPath: null, speechText: null } &&
+                    client.Active == null && File.Exists(PathFor("cancel", file)), name);
+            }
+            Invalid(new[] { second }, "prefix identity changed", prefix: true);
+            Invalid(new[] { new { first.id, text = "另一句。", first.audioPath } }, "prefix text changed", prefix: true);
+            Invalid(new[] { new { first.id, first.text } }, "prefix path changed", prefix: true);
+            Invalid(Array.Empty<object>(), "prefix rollback", prefix: true);
+            Invalid(new[] { first }, "final text mismatch", prefix: true, state: "done");
+            Invalid(pair, "task suggestions cannot contain playable parts", state: "done", suggestion: true);
+            Invalid(new[] { new { id, text = full } }, "reply id must not be used for a part", state: "done");
+            Invalid(new[] { first, first }, "duplicate part id");
+            Invalid(new[] { new { id = "dialogue-../other", text = "说话" } }, "bad segment id");
+            Invalid(new[] { new { first.id, first.text, audioPath = wav } }, "another segment's audio");
+            Invalid(new[] { new { first.id, first.text, audioPath = Path.Combine(bridge, "tts", first.id + ".wav") } },
+                "wrong audio directory");
+            Invalid(new[] { Part("！？") }, "punctuation is not speech");
+            Invalid(new[] { Part(new string('句', 4097)) }, "unbounded speech");
+            Invalid(new[] { Part("请确认。"), Part("执 行") }, "confirmation across parts");
+            Invalid(new[] { Part("好，确认排队") }, "queue confirmation");
+            Invalid(new[] { Part("确[认]提交") }, "submit confirmation");
+            Invalid(new[] { Part("回答[[END_CONVERSATION]]") }, "hidden marker");
+            Invalid(new[] { Part("【【TASK") }, "partial task marker");
+            Invalid(Enumerable.Range(0, 9).Select(i => Part($"第{i}句")), "too many parts");
+            Invalid(new object?[] { null }, "null part");
+            Invalid("malformed", "wrong shape");
+            Invalid(new[] { new { text = 42 } }, "wrong field type");
+            var downgrade = Ask(stream: true);
+            Snapshot(downgrade, "working", pair);
+            client.Poll(now);
+            Reply(downgrade, wav);
+            Check(client.Poll(now) is { state: "error", audioPath: null, speechParts: null },
+                "never replay a whole reply after streaming");
+            var stopped = Ask(stream: true);
+            Snapshot(stopped, "working", pair);
+            client.Poll(now);
+            Check(client.Cancel() && File.Exists(PathFor("cancel", stopped)), "interrupt active stream");
+            Snapshot(stopped, "done", pair, full);
+            var failure = Ask(stream: true);
+            Check(client.Poll(now) == null, "late speech cannot leak into next turn");
+            Snapshot(failure, "working", pair);
+            client.Poll(now);
+            Post(PathFor("out", failure), new { file = failure, instanceId = "one", state = "error",
+                error = "确认执行", speechParts = pair });
+            Check(client.Poll(now) is { state: "error", error: "暂时无法回答", speechParts: null, speechText: null } &&
+                client.Active == null, "stream error cannot authorize more speech");
+
             string c = Ask();
             Post(PathFor("out", c), new { file = c, instanceId = "one", state = "error", error = "暂不可用" });
             Check(client.Poll(now) is { state: "error", error: "暂不可用" } && client.Active == null, "bridge error");
@@ -122,8 +229,8 @@ internal static class DialogueClientSelfTest
                 !File.Exists(Path.Combine(bridge, "cancel", work)), "foreground interruption leaves background active");
             string chat = Ask();
             Reply(interrupted, wav);
-            Post(Path.Combine(bridge, "reply.json"), new { file = work, id = "final", text = "整理完毕" });
-            Check(client.Poll(now) == null && background.Poll(now)?.text == "整理完毕" && client.Active == chat,
+            Post(Path.Combine(bridge, "reply.json"), new { file = work, id = "final", text = "整理完毕", speechParts = pair });
+            Check(client.Poll(now) == null && background.Poll(now) is { text: "整理完毕", speechParts: null } && client.Active == chat,
                 "background completion and retired answer cannot steal current chat");
             Reply(chat, wav);
             Check(client.Poll(now)?.text == "好" && background.Poll(now, true) == null &&

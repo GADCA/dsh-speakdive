@@ -100,8 +100,21 @@ public sealed partial class VoiceEngine : IDisposable
     public bool FollowUpActive { get { lock (_gate) return _followUp; } }
     public bool FastEyeMode { get { lock (_gate) return _fastEyeMode; } }
     public bool DuplexMode { get { lock (_gate) return _duplexMode; } }
+    internal bool LastInputHandsFree { get; private set; }
     public bool DuplexBargeInReady { get { lock (_gate) return _duplexMode && _ttsSpeaking && _reference?.Ready == true; } }
     internal DuplexReference? PlaybackReference { get { lock (_gate) return _reference; } }
+
+    // A streaming reply may be spoken a sentence at a time. A cancelled segment
+    // cannot change the text captured for the current interruption.
+    internal void UpdateSpokenText(DuplexReference current, string text)
+    {
+        lock (_gate)
+        {
+            if (!_duplexMode || !ReferenceEquals(current, _reference) ||
+                current.Generation != _listeningGeneration || string.IsNullOrWhiteSpace(text)) return;
+            _speakingText = text;
+        }
+    }
 
     /// <summary>Retire every input belonging to the closing chat in one critical section,
     /// including manual wakes and completed transcripts still queued on the UI thread.
@@ -354,24 +367,28 @@ public sealed partial class VoiceEngine : IDisposable
 
     private void DetectDuplexInput(float[] mono, int sr, double rms)
     {
-        if (_ttsSpeaking && _reference?.Ready != true ||
-            !_ttsSpeaking && (DateTime.UtcNow - _playbackEndedAt).TotalMilliseconds < 110)
+        bool playbackOrTail = _ttsSpeaking || (DateTime.UtcNow - _playbackEndedAt).TotalMilliseconds < 110;
+        if (playbackOrTail && _reference?.Ready != true)
         {
-            // Never treat a missing/stale reference or the output tail as a new user turn.
+            // A sentence boundary can still have a usable reference. Otherwise
+            // preserve the conservative post-playback gap.
             _ring.Clear();
             _duplex.Reset();
             return;
         }
         _ring.AddRange(mono);
-        int keep = sr * (_ttsSpeaking ? 200 : 280) / 1000;
+        // The threshold may be crossed midway through a capture block. Preserve
+        // the beginning of that block plus the preceding evidence windows.
+        int keep = Math.Max(sr * (playbackOrTail ? 200 : 280) / 1000,
+            Math.Min(sr / 2, mono.Length + sr * (_s.DuplexNoiseGuard ? 160 : 120) / 1000));
         if (_ring.Count > keep) _ring.RemoveRange(0, _ring.Count - keep);
-        if (!_duplex.Detect(mono, sr, _noiseFloor, _ttsSpeaking, _reference)) return;
+        if (!_duplex.Detect(mono, sr, _noiseFloor, playbackOrTail, _reference, _s.DuplexNoiseGuard)) return;
 
         // Preserve the user's first syllable. Only the microphone pre-roll is copied here.
         var onset = _ring.ToArray();
         StartInput(includesWake: false, followUp: false);
         _duplexInput = true;
-        _interruptedText = _ttsSpeaking ? _speakingText : "";
+        _interruptedText = playbackOrTail ? _reference!.PlayedText : "";
         _utt.AddRange(onset);
         _speechStartedAt = _wakeAt;
         _inputLevel = UtterancePolicy.InputLevel(rms);
@@ -715,6 +732,7 @@ public sealed partial class VoiceEngine : IDisposable
         }
 
         _followUp = false;
+        LastInputHandsFree = _duplexInput;
         _duplexInput = _duplexMode; // Includes explicit wakes whose final text is now queued for this chat.
         _interruptedText = "";
         _followUpWaitMs = 0;
@@ -964,6 +982,7 @@ public sealed partial class VoiceEngine : IDisposable
                     // device start leaves the gate open for a new question.
                     reply.Clear();
                     play();
+                    reply.PlayedText = _speakingText;
                     _ttsSpeaking = true;
                     _duplex.Reset();
                     _ring.Clear();
@@ -982,8 +1001,13 @@ public sealed partial class VoiceEngine : IDisposable
             if (!ReferenceEquals(_reference, reply) || !_ttsSpeaking) return;
             _ttsSpeaking = false;
             _playbackEndedAt = DateTime.UtcNow;
-            _duplex.Reset();
-            _ring.Clear();
+            // An onset straddling two streamed sentences still gets priority
+            // over the next player. Keep only evidence backed by a fresh tap.
+            if (!_duplex.Candidate || !reply.Ready)
+            {
+                _duplex.Reset();
+                _ring.Clear();
+            }
             ResetKws();
         }
     }

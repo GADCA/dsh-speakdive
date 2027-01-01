@@ -154,11 +154,28 @@ public sealed partial class VoiceEngine
     private static void CheckDuplexLogic(Action<string, bool> check)
     {
         var vad = new VadSettings { SilenceMs = 1100, EarlySilenceMs = 480 };
-        foreach (var fragment in new[] { "然后", "可以查一下那个……", "让我想想。", "还有，", "第一、", "如果", "呃", "就是", "等我想想" })
+        foreach (var fragment in new[]
+        {
+            "然后", "可以查一下那个……", "让我想想。", "还有，", "第一、", "如果", "呃", "就是", "等我想想",
+            "我想让你", "那个，我想问一下。", "请先把这份报告", "能不能帮我把这个", "我有三个要求",
+            "第一点是", "第二个问题", "还有，第三项。", "要带苹果、香蕉、", "需要以下几点：", "等我想一下",
+            "如果明天下雨的话", "嗯，因为我昨天忘了", "虽然这个文件能打开。", "一方面工作比较忙", "我先说下，所以"
+        })
             check("duplex holds a hesitation: " + fragment, UtterancePolicy.EndpointMs(vad, false, true, fragment) == 3000);
+        foreach (var complete in new[]
+        {
+            "现在几点", "现在几点了", "请问今天星期几", "这件事怎么办", "还需要多久", "你知道为什么吗",
+            "如果明天下雨怎么办", "如果明天下雨，我们打车。", "如果下雨就打车。", "因为下雨所以取消。", "第三个问题解决了吗",
+            "请把这份报告发给我。", "帮我选这个。", "然后呢", "等一下！", "取消。"
+        })
+            check("duplex accepts a completed phrase: " + complete, UtterancePolicy.EndpointMs(vad, false, true, complete) == 480);
+        foreach (var neutral in new[] { "好", "停", "继续", "结束聊天", "我还在说", "你知道吗，", "我选第一个", "这个问题怎么样解决" })
+            check("duplex keeps ordinary waiting time: " + neutral, UtterancePolicy.EndpointMs(vad, false, true, neutral) == 1100);
         check("ordinary and continuous retain their own pause rules",
             UtterancePolicy.EndpointMs(vad, false, false, "然后") == vad.SilenceMs &&
-            UtterancePolicy.EndpointMs(vad, true, false, "然后") == vad.FastEyeSilenceMs);
+            UtterancePolicy.EndpointMs(vad, true, false, "然后") == vad.FastEyeSilenceMs &&
+            UtterancePolicy.EndpointMs(vad, false, false, "现在几点") == vad.SilenceMs &&
+            UtterancePolicy.EndpointMs(vad, true, false, "我想让你。") == vad.FastEyeEarlySilenceMs);
         check("a complete question respects user early silence",
             UtterancePolicy.EndpointMs(vad, false, true, "如果下雨，怎么办？") == 480 &&
             UtterancePolicy.EndpointMs(vad, false, true, "然后？") == 480);
@@ -167,7 +184,8 @@ public sealed partial class VoiceEngine
         vad.SilenceMs = 4000;
         check("duplex preserves long custom pauses and disabled early silence",
             UtterancePolicy.EndpointMs(vad, false, true, "等我想想") == 4000 &&
-            UtterancePolicy.EndpointMs(vad, false, true, "在吗？") == 4000);
+            UtterancePolicy.EndpointMs(vad, false, true, "在吗？") == 4000 &&
+            UtterancePolicy.EndpointMs(vad, false, true, "现在几点") == 4000);
         static float[] Tone(int rate, int ms, double hz, double gain = .08, int startMs = 0) =>
             Enumerable.Range(0, rate * ms / 1000).Select(i =>
             {
@@ -186,6 +204,24 @@ public sealed partial class VoiceEngine
         engine.StateChanged += (s, _) => { if (s == EngineState.Woken) wakes++; };
         var near = Tone(16000, 160, 267);
         var quiet = new float[1600];
+        static bool Triggers(float[] samples, bool guard = false, int rate = 16000) =>
+            new DuplexGate().Detect(samples, rate, .0015, false, null, guard);
+        var low = Tone(16000, 160, 191, .020);
+        var moderate = Tone(16000, 160, 191, .036);
+        var random = new Random(617);
+        var burst = Enumerable.Range(0, 1600).Select(i =>
+            (float)(.25 * Math.Exp(-i / 500d) * (random.NextDouble() - .5))).ToArray();
+        var clicks = new float[3200];
+        for (int i = 0; i < clicks.Length; i += 73) clicks[i] = .8f;
+        var beep = Enumerable.Range(0, 3200).Select(i => (float)(.08 * Math.Sin(2 * Math.PI * 440 * i / 16000))).ToArray();
+        check("short broadband burst does not interrupt", !Triggers(burst) && !Triggers(burst, true));
+        check("pure beeps and clicks do not interrupt", !Triggers(beep) && !Triggers(clicks));
+        check("guard rejects low level speech-like sound", Triggers(low) && !Triggers(low, true));
+        check("guard waits an extra frame for an uncertain onset",
+            !Triggers(moderate[..1280], true) && Triggers(moderate[..1920], true));
+        check("a strong short syllable needs no extra delay", Triggers(near[..1280], true));
+        check("guard handles ordinary mic sample rates", Triggers(Tone(44100, 160, 146), true, 44100)
+            && Triggers(Tone(48000, 160, 230), true, 48000));
         engine.SetAssistantWorking(true);
         engine.Process(near, 16000);
         check("wake-free conversation requires opt-in", wakes == 0 && !engine.DuplexMode);
@@ -244,7 +280,7 @@ public sealed partial class VoiceEngine
         engine._state = EngineState.Recognizing;
         engine.AcceptTranscript(engine.ListeningGeneration, "取消");
         check("idle duplex leaves stop and cancellation semantics to TrayContext",
-            texts.Count == 2 && texts[^1] == "取消" && engine.DuplexMode);
+            texts.Count == 2 && texts[^1] == "取消" && engine.DuplexMode && engine.LastInputHandsFree);
         long queued = engine.ListeningGeneration;
         engine.SetDuplexMode(false);
         check("leaving duplex retires a queued UI transcript", queued != engine.ListeningGeneration);
@@ -273,6 +309,7 @@ public sealed partial class VoiceEngine
         long explicitWake = engine.ListeningGeneration;
         engine._state = EngineState.Recognizing;
         engine.AcceptTranscript(explicitWake, "问个问题");
+        check("keyword input is not a hands-free onset", !engine.LastInputHandsFree);
         engine._state = EngineState.Listening; // the UI callback may be delayed past the overlay timeout
         engine.CloseConversation();
         check("closing retires a queued explicit wake after showing expires",
@@ -308,6 +345,41 @@ public sealed partial class VoiceEngine
         engine.CloseConversation();
         engine.SetAssistantWorking(false);
         engine.SetDuplexMode(true);
+        engine._s.DuplexNoiseGuard = true;
+        engine.Process(low, 16000);
+        check("guard applies only to automatic onset", engine.State == EngineState.Listening && engine.BeginManualListening());
+        engine._state = EngineState.Recognizing;
+        engine.AcceptTranscript(engine.ListeningGeneration, "好");
+        check("manual single syllable is preserved", !engine.LastInputHandsFree && texts[^1] == "好");
+        engine.SetTtsSpeaking(true, "旧片段。");
+        var stream = engine.PlaybackReference!;
+        engine.UpdateSpokenText(stream, "第一句话。");
+        check("first stream segment can play", Start(stream));
+        engine.EndPlayback(stream);
+        engine.UpdateSpokenText(stream, "现在开始第二句话。");
+        engine.UpdateSpokenText(output, "过期播放器。");
+        check("old player cannot overwrite current speech", engine._speakingText == "现在开始第二句话。" && Start(stream));
+        stream.Append(Tone(24000, 360, 181), 24000, 1);
+        engine.Process(echo, 16000);
+        check("guard rejects reflected audio in a new segment", engine.State == EngineState.Showing);
+        engine.Process(mixed[..960], 16000);
+        engine.EndPlayback(stream);
+        engine.UpdateSpokenText(stream, "准备播出的第三句话。");
+        var nextPart = engine.StartPlaybackAsync(stream, () => starts++, default);
+        engine.Process(mixed[960..], 16000);
+        check("speech across a streamed sentence boundary prevents the next player", !nextPart.GetAwaiter().GetResult());
+        check("guard preserves first syllable across blocks while playing",
+            engine.State == EngineState.Woken && engine._utt.TakeLast(mixed.Length).SequenceEqual(mixed));
+        engine.UpdateSpokenText(stream, "来晚的下一段。");
+        engine.EndPlayback(stream);
+        engine.SetTtsSpeaking(false);
+        engine._state = EngineState.Recognizing;
+        engine.AcceptTranscript(engine.ListeningGeneration, "现在开始第二句话");
+        check("interruption compares against the actual segment", texts.Count == 4 && engine.State == EngineState.Listening);
+        engine.Process(near[..1280], 16000);
+        engine._state = EngineState.Recognizing;
+        engine.AcceptTranscript(engine.ListeningGeneration, "停");
+        check("guard leaves short automatic commands intact", engine.LastInputHandsFree && texts[^1] == "停");
         engine.SetUserPaused(true);
         engine.Process(near, 16000);
         engine.SetUserPaused(false);

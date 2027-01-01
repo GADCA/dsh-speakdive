@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace VoiceWake;
 
-internal enum VoiceIntent { Begin, End, Quiet, Replay, Status, StopWork, ClearQueue, Result, Ask, Suggest, Confirm, Decline, Local }
+internal enum VoiceIntent { Begin, End, Quiet, Resume, Replay, Status, StopWork, ClearQueue, Result, Ask, Suggest, Confirm, Decline, Local }
 internal readonly record struct VoiceRoute(VoiceIntent Intent, string Text = "");
 
 /// <summary>Only a local, exact confirmation promotes a conversational request to desktop work.
@@ -152,6 +152,17 @@ internal sealed class ConversationDesk
         return entries.Count == 0 ? "暂无任务。说「新任务」并描述要做的事。" : string.Join("\n\n", entries);
     }
 
+    // Only applied to wake-free input. Keep this list deliberately narrow. A
+    // sentence like “我在想，为什么会下雨” may well be a real question.
+    internal static bool IsAside(string raw, bool noiseGuard)
+    {
+        string words = FollowUp.NormalizeStopText(raw);
+        if (Regex.IsMatch(words, @"^(?:刚才|我刚才|我|刚刚|这句|那句|刚才那句)?(?:不是跟你说的|没在跟你说话|没跟你说话|没问你|在自言自语|自言自语呢|只是自言自语)[啊呀呢哦]*$"))
+            return true;
+        return noiseGuard && !raw.Contains('？') && !raw.Contains('?') &&
+            Regex.IsMatch(words, @"^(?:[嗯唔呃额啊噢哦唉哎哈]{1,6}|那个那个|就是那个)$");
+    }
+
     internal static VoiceRoute Route(string raw, bool pending, DateTime now)
     {
         string text = raw.Trim();
@@ -170,6 +181,7 @@ internal sealed class ConversationDesk
         if (pending && key is "取消" or "算了" or "不用了" or "不要执行" or "取消确认" or "不执行") return new(VoiceIntent.Decline);
         if (key is "再说一遍" or "重复一下" or "重播" or "重新播报" or "刚才说什么" or "刚才你说什么" or "再念一遍")
             return new(VoiceIntent.Replay);
+        if (key is "继续播报" or "接着播报" or "继续朗读" or "接着念" or "继续念") return new(VoiceIntent.Resume);
         if (key is "别说了" or "停止播报" or "停一下" or "先停一下" or "暂停播报" or "先别说话" or "打住" or "等一下" or "让我说" or "别念了")
             return new(VoiceIntent.Quiet);
         if (key is "结束聊天" or "退出" or "结束对话" or "退出边聊边办" or "关闭边聊边办" or "结束边聊边办" or "关闭全双工" or "停止对话" or "退出连续对话" || FollowUp.LooksLikeStopWord(text))

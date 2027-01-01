@@ -141,6 +141,11 @@ internal static class UpdateUiSelfTest
             Visit("边聊边办", "唤醒后自动进入");
             if (((CheckBox)Editor("唤醒后自动进入")).Checked)
                 throw new InvalidOperationException("Hands-free mode must be opt-in");
+            var streaming = (CheckBox)Editor("分句播报");
+            var guard = (CheckBox)Editor("减少误打断");
+            if (!streaming.Checked || guard.Checked || !guard.Visible ||
+                !Descendants(form).OfType<LinkLabel>().Any(link => link.Visible && link.Text == "使用示例"))
+                throw new InvalidOperationException("Incorrect streaming or interference defaults");
             Visit("悬浮窗", "减少动效");
             Visit("声音与播报", "朗读回复");
             var speech = (CheckBox)Editor("朗读回复");
@@ -149,7 +154,7 @@ internal static class UpdateUiSelfTest
             foreach (bool enabled in new[] { !initialSpeech, initialSpeech })
             {
                 speech.Checked = enabled;
-                if (!voice.Visible || voice.Enabled != enabled)
+                if (!voice.Visible || voice.Enabled != enabled || streaming.Enabled != enabled)
                     throw new InvalidOperationException("Voice selection must follow speech playback");
             }
             Visit("唤醒与识别", "唤醒阈值");
@@ -182,6 +187,12 @@ internal static class UpdateUiSelfTest
             if (!save.Enabled) throw new InvalidOperationException("Restoring a default must count as a new edit");
             save.PerformClick();
             VerifyDraft(false);
+            Visit("边聊边办", "分句播报");
+            guard.Checked = true;
+            streaming.Checked = false;
+            save.PerformClick();
+            if (AppSettings.Load() is not { DuplexNoiseGuard: true, DuplexStreamSpeech: false })
+                throw new InvalidOperationException("Duplex controls failed to persist");
             form.Close();
 
             release.Offline = true;

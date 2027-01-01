@@ -16,7 +16,7 @@ internal sealed class SettingsForm : Form
     private readonly SettingSwitch _followUp, _copy, _reduce, _followScreen, _cue, _mute, _speech;
     private readonly SettingNumber _wait, _initialWait, _silence, _early, _threshold, _rate;
     private readonly VoicePicker _voice;
-    private readonly SettingSwitch _duplex;
+    private readonly SettingSwitch _duplex, _streamSpeech, _noiseGuard;
     private readonly SettingNumber _idle;
     private readonly ScalePicker _scale;
     private readonly UpdatePage _updates;
@@ -73,20 +73,29 @@ internal sealed class SettingsForm : Form
         var mode = Group(duplex, "实时对话", 0);
         _duplex = SwitchRow(mode, 0, "唤醒后自动进入", "免唤醒接着说，播报时可插话。也可从托盘单次开启。", settings.DuplexOnWake);
         _idle = Number(mode, 1, "空闲后退出", "停止免唤醒收音，已开始的后台任务继续。", settings.DuplexIdleSeconds, 10, 300, 5, 0, "秒");
-        var guide = Group(duplex, "试着这样说", 1);
-        void Example(int line, string title, string detail)
+        var flow = Group(duplex, "说话与聆听", 1);
+        _streamSpeech = SwitchRow(flow, 0, "分句播报", "第一句准备好就开始说。关闭后，等完整回答生成再播报。", settings.DuplexStreamSpeech);
+        _noiseGuard = SwitchRow(flow, 1, "减少误打断", "过滤较弱的声音和单独的语气词。轻声说话时可能漏听。", settings.DuplexNoiseGuard);
+        var examples = new LinkLabel
         {
-            var label = Caption(title, 9.6f);
-            label.ForeColor = Ink;
-            label.Location = new Point(14, line * RowHeight + 11);
-            var hint = Caption(detail, 8.7f);
-            hint.Location = new Point(14, line * RowHeight + 34);
-            guide.Controls.AddRange([label, hint]);
-        }
-        Example(0, "「新任务，整理下载目录」", "核对指令后说「确认执行」。后台可以操作电脑，其他人也可能被听到。");
-        Example(1, "「做到哪了」「停止播报」「结束聊天」", "点小球也能插话。要停止后台工作，请明确说「取消后台任务」。");
-        guide.Controls.Add(new Panel { Bounds = new(16, RowHeight, ContentWidth - 32, 1), BackColor = Line });
+            Text = "使用示例", LinkColor = Blue, ActiveLinkColor = Ink,
+            LinkBehavior = LinkBehavior.HoverUnderline, AutoSize = true, Location = new Point(460, 26)
+        };
+        examples.LinkClicked += (_, _) =>
+        {
+            using var help = new ReplyForm(
+                "从托盘开启「边聊边办」，或唤醒后说「开启边聊边办」。\n\n" +
+                "「新任务，帮我查一下杭州周末的天气」\n核对原话后，在 20 秒内说「确认执行」。后台能操作电脑，旁人说话也可能被听到。\n\n" +
+                "「为什么会下雨」\n后台查资料时可以继续问。直接开口或点小球插话。\n\n" +
+                "分句播报时说「暂停播报」，再说「继续播报」从中断的那句接着听。说「再说一遍」从头重听。\n\n" +
+                "「做到哪了」查看任务进度。\n「停止播报」只停当前回答。\n「结束聊天」退出免唤醒，后台继续。\n「取消后台任务」请求停止执行并清除排队。",
+                "边聊边办 · 使用示例");
+            help.ShowDialog(this);
+        };
+        duplex.Controls.Add(examples);
         _search.Add("边聊边办", "全双工 插话 打断 并行 后台任务 任务进度 确认执行", _tab, _duplex);
+        _search.Add("分句朗读", "边说边想 流式 首句 延迟", _tab, _streamSpeech);
+        _search.Add("抗干扰", "旁人 噪音 杂音 自言自语", _tab, _noiseGuard);
 
         var display = Page("悬浮窗", "\uE7F4", out _);
         var sample = new CapsuleSample { Bounds = new Rectangle(26, 65, ContentWidth, 107) };
@@ -115,9 +124,9 @@ internal sealed class SettingsForm : Form
         _speech.CheckedChanged += (_, _) =>
         {
             if (!_speech.Checked) _rate.CancelInvalidInput();
-            _voice.Enabled = _rate.Enabled = _speech.Checked;
+            _voice.Enabled = _rate.Enabled = _streamSpeech.Enabled = _speech.Checked;
         };
-        _voice.Enabled = _rate.Enabled = _speech.Checked;
+        _voice.Enabled = _rate.Enabled = _streamSpeech.Enabled = _speech.Checked;
 
         var recognition = Page("唤醒与识别", "\uE720", out _);
         var wake = Group(recognition, "唤醒", 0);
@@ -369,6 +378,7 @@ internal sealed class SettingsForm : Form
         {
             FollowUpAlways = _followUp.Checked, FollowUpWaitMs = (int)(_wait.Value * 1000),
             DuplexOnWake = _duplex.Checked, DuplexIdleSeconds = (int)_idle.Value,
+            DuplexStreamSpeech = _streamSpeech.Checked, DuplexNoiseGuard = _noiseGuard.Checked,
             OverlayScalePercent = _scale.Percent, FollowActiveScreen = _followScreen.Checked, ReduceMotion = _reduce.Checked, CopyTranscript = _copy.Checked,
             PlayCueSound = _cue.Checked, MuteOtherSpeakersWhileListening = _mute.Checked, TtsEnabled = _speech.Checked,
             TtsVoice = _voice.VoiceId,

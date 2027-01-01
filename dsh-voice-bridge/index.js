@@ -2344,6 +2344,58 @@ function mentalMath(text) {
   return prefix + Number((a / b).toFixed(6)) + '。'
 }
 
+// Match the client's checks for spaced and full-width control delimiters.
+function controlBrackets(text) {
+  return text.replace(/[［］]/g, c => c.normalize('NFKC'))
+    .replace(/([\[\]【】])\s*\1/g, '$1$1')
+}
+
+function isDialogueProposal(job, raw) {
+  if (TASK_MARKER.test(raw)) return true
+  if (!job.speech) return false
+  const prefix = controlBrackets(raw.slice(0, 128).normalize('NFKC')).replace(/^[\s*_\x60>"“「]+/, '')
+  return TASK_MARKER.test(prefix)
+}
+
+// A spoken prefix cannot be edited. Withhold open Markdown constructs (even if
+// their labels contain sentence punctuation) and never read confirmation words.
+function dialogueSpoken(text, partial = false) {
+  text = controlBrackets(text).replace(/\[\[[\s\S]*?(?:\]\]|$)|【【[\s\S]*?(?:】】|$)|\]\]|】】/g, ' ')
+    .replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)|~~~[\s\S]*?(?:~~~|$)|\x60[^\x60]*(?:\x60|$)/g, ' ')
+  if (partial) {
+    text = text.replace(/!?\[[^\]\n]*(?:\](?:\([^)\n]*)?)?$|<[^>\n]*$|!$/g, '')
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]*$/, '')
+  }
+  return cleanSpokenText(text)
+    .replace(/确[^\p{L}\p{N}]*认[^\p{L}\p{N}]*(?:执[^\p{L}\p{N}]*行|排[^\p{L}\p{N}]*队|提[^\p{L}\p{N}]*交)/gu, '该口令')
+}
+
+function queueSentences(speech, text, final = false) {
+  if (!text.startsWith(speech.prefix)) {
+    // A malformed markup sequence may change meaning as tokens arrive. Never
+    // restart at character zero: that could speak an already played part twice.
+    if (final) throw new Error('inconsistent spoken prefix')
+    return
+  }
+  function add(end) {
+    const part = { id: 'dialogue-' + randomUUID(), text: text.slice(speech.prefix.length, end).trim() }
+    speech.queue.push({ part })
+    speech.prefix = text.slice(0, end)
+  }
+  // Reserve the eighth slot for the remaining answer. A trailing period may be
+  // inside a decimal or email address. Merge tiny interjections into the next sentence.
+  const boundaries = /[。！？!?…]+[”’」』）"]*|\.(?=\s)/g
+  boundaries.lastIndex = speech.prefix.length
+  for (const match of text.matchAll(boundaries)) {
+    if (speech.queue.length >= 7) break
+    const end = match.index + match[0].length
+    const words = text.slice(speech.prefix.length, end).replace(/[^\p{L}\p{N}]/gu, '')
+    if (words.length < 3 || /确(?:认[执排提]?)?$/.test(words)) continue
+    add(end)
+  }
+  if (final && /[\p{L}\p{N}]/u.test(text.slice(speech.prefix.length))) add(text.length)
+}
+
 function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, synthesize, wavBytes, log }) {
   const base = path.join(stateDir, 'dialogue')
   const inbox = path.join(base, 'inbox')
@@ -2404,9 +2456,22 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
       return false
     }
   }
-  function retire(job) {
+  function working(job) {
+    publish(job.file, {
+      state: 'working', stage: job.action ? '正在回答' : '正在思考', action: job.action,
+      speechParts: job.speech?.ready,
+    })
+    job.nextWrite = Date.now() + 100
+  }
+  function clearSpeech(job) {
+    for (const part of job.speech?.ready ?? []) {
+      if (part.audioPath) remove(path.join(audio, part.id + '.wav'))
+    }
+  }
+  function retire(job, keepAudio = false) {
     if (active === job) active = null
     job.controller.abort()
+    if (!keepAudio) clearSpeech(job)
   }
   function discard(file) {
     remember(file)
@@ -2426,19 +2491,69 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
     return true
   }
 
+  function saveAudio(part, wav) {
+    const target = path.join(audio, part.id + '.wav')
+    try {
+      fs.writeFileSync(target, wav)
+      part.audioPath = path.resolve(target)
+    } catch { remove(target) } // Edge-TTS fallback
+  }
+
+  // At most two syntheses run concurrently. Only the consecutive ready prefix
+  // becomes visible, so a slow first sentence cannot reorder playback.
+  async function renderPart(job, entry) {
+    const signal = AbortSignal.any([job.controller.signal, entry.controller.signal])
+    let wav
+    try {
+      const result = await synthesize(entry.part.text, signal)
+      if (result.pcm.length && !signal.aborted) wav = wavBytes(result.pcm, result.sampleRate)
+    } catch { /* missing service or failed sentence: let the client speak its text */ }
+    if (signal.aborted || !live(job)) return
+    if (Date.now() < entry.until && Date.now() < job.speech.until) {
+      entry.wav = wav
+      entry.done = true
+    }
+    pumpSpeech(job)
+  }
+  function pumpSpeech(job) {
+    const speech = job.speech
+    const { queue, ready } = speech
+    const now = Date.now()
+    // A provider might ignore abort. Once a deadline expires, stop issuing
+    // more requests for this turn and publish text immediately, including its tail.
+    if (now >= speech.until || queue.some(e => e.controller && !e.done && now >= e.until)) speech.fallback = true
+    let running = 0
+    for (const entry of queue) {
+      if (entry.done) continue
+      if (speech.fallback) {
+        entry.controller?.abort()
+        entry.done = true
+      } else if (++running <= 2 && !entry.controller) {
+        entry.controller = new AbortController()
+        entry.until = now + 1800
+        void renderPart(job, entry)
+      }
+    }
+    const previous = ready.length
+    while (queue[ready.length]?.done) {
+      const entry = queue[ready.length]
+      if (entry.wav) saveAudio(entry.part, entry.wav)
+      entry.wav = null
+      ready.push(entry.part)
+    }
+    if (job.reply && ready.length === queue.length) finish(job)
+    else if (ready.length > previous) working(job)
+  }
+
   function finish(job, wav) {
     if (!live(job)) return
     const { file, conversationId, reply } = job
-    retire(job)
-    if (wav) {
-      const target = path.join(audio, reply.id + '.wav')
-      try {
-        fs.writeFileSync(target, wav)
-        reply.audioPath = path.resolve(target)
-      } catch { remove(target) } // Edge-TTS fallback
-    }
+    retire(job, true)
+    if (wav) saveAudio(reply, wav)
+    if (job.speech) reply.speechParts = job.speech.ready
     if (!publish(file, reply)) {
       if (reply.audioPath) remove(reply.audioPath)
+      clearSpeech(job)
       return
     }
     if (reply.endConversation) { histories.delete(conversationId); return }
@@ -2464,35 +2579,53 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
       // messages, which require provider-specific source and replay metadata.
       const turns = histories.get(job.conversationId)?.turns
       const input = turns?.length ? '对话历史\n' + JSON.stringify(turns) + '\n用户刚说\n' + job.text : job.text
-      let nextWrite = 0
       for await (const chunk of stream({
         reasoningEffort: 'off', maxTokens: 256, system: DIALOGUE_SYSTEM,
         messages: [{ role: 'user', content: [{ type: 'text', text: input }] }], signal,
       })) {
         if (!live(job)) return
+        if (chunk?.type === 'error') throw new Error('failed stream')
         if (chunk?.type === 'finish') {
-          if (['aborted', 'error'].includes(chunk.reason?.kind)) throw new Error('incomplete stream')
+          if (['aborted', 'error'].includes(chunk.reason?.kind ?? chunk.reason)) throw new Error('incomplete stream')
           break
         }
         if (chunk?.type !== 'text-delta') continue
         raw += chunk.text
         if (raw.length > 4096) throw new Error('oversized response')
-        if (TASK_MARKER.test(raw)) break
-        if (Date.now() < nextWrite) continue
+        if (isDialogueProposal(job, raw)) break
+        if (job.speech) {
+          const spoken = dialogueSpoken(stripFollowUpMarker(raw).text, true)
+          if (spoken) job.action = spoken
+          queueSentences(job.speech, spoken)
+          pumpSpeech(job)
+          if (spoken && Date.now() >= job.nextWrite) working(job)
+          continue
+        }
+        if (Date.now() < job.nextWrite) continue
         const action = cleanSpokenText(stripFollowUpMarker(raw).text.replace(/(?:\[{1,2}|【{1,2})[^\n\]】]*[\]】]?$/, ''))
         if (action && !action.includes('确认执行')) {
-          publish(job.file, { state: 'working', stage: '正在回答', action })
-          nextWrite = Date.now() + 100
+          job.action = action
+          working(job)
         }
       }
     }
     if (!live(job)) return
-    const taskSuggested = TASK_MARKER.test(raw)
+    const taskSuggested = isDialogueProposal(job, raw)
     const parsed = stripFollowUpMarker(taskSuggested ? '这需要交给后台执行。' : raw)
     const text = parsed.text || (parsed.endConversation ? '好，回头聊。' : '')
     if (!text) throw new Error('empty response')
-    const speechText = cleanSpokenText(text) || '这条回复请看屏幕。'
-    job.reply = { state: 'done', id: 'dialogue-' + randomUUID(), ...parsed, text, speechText, taskSuggested }
+    const speechText = (job.speech ? dialogueSpoken(text) : cleanSpokenText(text)) || '这条回复请看屏幕。'
+    const result = { state: 'done', id: 'dialogue-' + randomUUID(), ...parsed, text, speechText, taskSuggested }
+    if (job.speech && !taskSuggested) {
+      queueSentences(job.speech, speechText, true)
+      // Setting job.reply signals that a pending renderPart may publish done.
+      // Only set it after validating and queuing the entire final text.
+      job.reply = { ...result, speechText: job.speech.prefix }
+      job.speech.until = Date.now() + 3500
+      job.deadline = job.speech.until + 5000
+      return pumpSpeech(job)
+    }
+    job.reply = result
     if (taskSuggested || !job.ttsEnabled || !synthesize) return finish(job)
     // The scanner ends this wait even if a provider ignores its AbortSignal.
     job.audioDeadline = Date.now() + 3500
@@ -2530,10 +2663,13 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
     if (active) fail(active, '已被下一句打断。')
     const job = {
       file, text, conversationId: id, ttsEnabled: rec.ttsEnabled === true,
-      controller: new AbortController(), deadline: now + 25000,
+      controller: new AbortController(), deadline: now + 25000, action: '', nextWrite: 0,
     }
+    if (job.ttsEnabled && rec.streamSpeech === 1)
+      job.speech = { queue: [], ready: [], prefix: '', until: Infinity, fallback: !synthesize }
     active = job
-    publish(file, { state: 'working', stage: '正在思考', action: '' })
+    working(job)
+    job.nextWrite = 0 // the first text delta should be visible immediately
     void reply(job).catch(() => {
       if (live(job)) fail(job, '前台对话暂时不可用，请检查 DSH 模型和网络连接。')
     })
@@ -2542,7 +2678,10 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
   return {
     scan() {
       for (const file of files(cancel)) discard(file)
-      if (active && live(active) && active.audioDeadline && Date.now() >= active.audioDeadline) finish(active)
+      if (active && live(active)) {
+        if (active.speech) pumpSpeech(active)
+        else if (active.audioDeadline && Date.now() >= active.audioDeadline) finish(active)
+      }
       for (const file of files(inbox)) accept(file)
       sweep(Date.now())
     },

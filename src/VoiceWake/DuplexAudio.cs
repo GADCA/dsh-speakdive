@@ -12,6 +12,9 @@ namespace VoiceWake;
 internal sealed class DuplexReference(long generation)
 {
     internal long Generation { get; } = generation;
+    // Written under VoiceEngine's input lock only when a segment actually starts.
+    // The next prepared sentence may arrive while the previous sound is decaying.
+    internal string PlayedText { get; set; } = "";
     internal const int Rate = 4000;
     private readonly float[] _history = new float[Rate * 6 / 10];
     private int _count;
@@ -74,7 +77,7 @@ internal sealed class DuplexReference(long generation)
 
     // Short normalized correlation rejects attenuated, delayed and polarity-inverted copies.
     // This is a conservative double-talk gate, not an adaptive echo canceller.
-    internal bool AllowsSpeech(ReadOnlySpan<float> mic, double energy)
+    internal bool AllowsSpeech(ReadOnlySpan<float> mic, double energy, bool noiseGuard)
     {
         Span<float> samples = stackalloc float[_history.Length];
         lock (_history)
@@ -83,6 +86,7 @@ internal sealed class DuplexReference(long generation)
             samples = samples[.._count];
             _history.AsSpan(0, _count).CopyTo(samples);
         }
+        double limit = noiseGuard ? .40 : .48;
         double power = 0;
         for (int i = 0; i < mic.Length; i++) power += samples[i] * samples[i];
         for (int start = 0; ; start++)
@@ -91,7 +95,7 @@ internal sealed class DuplexReference(long generation)
             {
                 double dot = 0;
                 for (int i = 0; i < mic.Length; i++) dot += mic[i] * samples[start + i];
-                if (dot * dot > .48 * .48 * energy * power) return false;
+                if (dot * dot > limit * limit * energy * power) return false;
             }
             int end = start + mic.Length;
             if (end == samples.Length) break;
@@ -109,18 +113,19 @@ internal sealed class DuplexGate
 {
     internal const int Frame = DuplexReference.Rate * 40 / 1000;
     private readonly float[] _frame = new float[Frame];
-    private int _used, _phase, _samples, _voiced;
+    private int _used, _phase, _samples, _voiced, _pitched, _strong;
     private double _sum;
     private long _candidateAt;
     internal bool Candidate => _voiced != 0 && Environment.TickCount64 - _candidateAt < 140;
 
     internal void Reset()
     {
-        _used = _phase = _samples = _voiced = 0;
+        _used = _phase = _samples = _voiced = _pitched = _strong = 0;
         _sum = 0;
     }
 
-    internal bool Detect(ReadOnlySpan<float> mono, int rate, double floor, bool speaking, DuplexReference? reference)
+    internal bool Detect(ReadOnlySpan<float> mono, int rate, double floor, bool speaking,
+        DuplexReference? reference, bool noiseGuard)
     {
         if (rate < DuplexReference.Rate || speaking && reference?.Ready != true)
         {
@@ -140,22 +145,74 @@ internal sealed class DuplexGate
             if (_used != Frame) continue;
             _used = 0;
 
-            double energy = 0;
+            double energy = 0, absolute = 0;
             int crossings = 0;
             for (int i = 0; i < Frame; i++)
             {
                 energy += _frame[i] * _frame[i];
+                absolute += Math.Abs(_frame[i]);
                 if (i != 0 && (_frame[i] > 0) != (_frame[i - 1] > 0)) crossings++;
             }
-            double threshold = Math.Max(speaking ? .014 : .008, floor * (speaking ? 4 : 3));
-            if (!(energy > Frame * threshold * threshold) || crossings is < 4 or > 65 ||
-                speaking && !reference!.AllowsSpeech(_frame, energy))
+            // Guard raises the level above both digital silence and ambient noise.
+            // Volume is only a rough cue. It cannot identify a speaker or distance.
+            double threshold = noiseGuard
+                ? Math.Max(speaking ? .022 : .014, floor * (speaking ? 5 : 4))
+                : Math.Max(speaking ? .014 : .008, floor * (speaking ? 4 : 3));
+            // The normalized absolute sum is small for a few isolated spikes,
+            // including a train of clicks whose spacing happens to be periodic.
+            if (!(energy > Frame * threshold * threshold) || crossings is < 6 or > 65 ||
+                absolute * absolute < .15 * Frame * energy || IsSingleTone(_frame) ||
+                speaking && !reference!.AllowsSpeech(_frame, energy, noiseGuard))
             {
-                _voiced = 0;
+                _voiced = _pitched = _strong = 0;
                 continue;
             }
+            if (_voiced > 0 && Environment.TickCount64 - _candidateAt > 240)
+                _voiced = _pitched = _strong = 0;
             _candidateAt = Environment.TickCount64;
-            if (++_voiced >= (speaking ? 3 : 2)) return true;
+            if (HasPitch(_frame)) _pitched++;
+            if (energy > Frame * 4 * threshold * threshold) _strong++;
+            _voiced++;
+            // A clear, short “停” can still interrupt in 80/120 ms. Less distinct
+            // sound must persist for an extra frame when the guard is enabled.
+            int needed = (speaking ? 3 : 2) + (noiseGuard && _strong < 2 ? 1 : 0);
+            if (_voiced < needed) continue;
+            if (_pitched >= (noiseGuard ? 2 : 1)) return true;
+            _voiced = _pitched = _strong = 0;
+        }
+        return false;
+    }
+
+    // A pure sinusoid obeys x[n] + x[n-2] = k*x[n-1]. Reject only an almost
+    // exact fit (notification beeps), preserving harmonics in sustained vowels.
+    private static bool IsSingleTone(ReadOnlySpan<float> samples)
+    {
+        double xx = 0, yy = 0, xy = 0;
+        for (int i = 2; i < samples.Length; i++)
+        {
+            double x = samples[i - 1], y = samples[i - 2] + samples[i];
+            xx += x * x;
+            yy += y * y;
+            xy += x * y;
+        }
+        return xx * yy - xy * xy < 1e-6 * xx * xx;
+    }
+
+    // Look for periodic energy in part of a syllable (about 75–500 Hz).
+    // Other frames may include unvoiced consonants or breath.
+    private static bool HasPitch(ReadOnlySpan<float> samples)
+    {
+        for (int lag = DuplexReference.Rate / 500; lag <= DuplexReference.Rate / 75; lag++)
+        {
+            double xx = 0, yy = 0, xy = 0;
+            for (int i = lag; i < samples.Length; i++)
+            {
+                double x = samples[i], y = samples[i - lag];
+                xx += x * x;
+                yy += y * y;
+                xy += x * y;
+            }
+            if (xy > 0 && xy * xy > .36 * .36 * xx * yy) return true;
         }
         return false;
     }
