@@ -32,7 +32,7 @@ internal sealed partial class TrayContext : ApplicationContext
     private int _previewId;
     private long _previewStart;
     private bool _previewing;
-    private Form? _reader;
+    private ReplyForm? _reader;
     private SettingsForm? _preferences;
     private long _lastProgress;
     private bool _pollWarned;
@@ -215,6 +215,8 @@ internal sealed partial class TrayContext : ApplicationContext
             case EngineState.Paused:
             case EngineState.Yielding:
             case EngineState.Starting:
+                if (st == EngineState.Listening && !_replySpeaking && _replyHold > Environment.TickCount64)
+                    _overlay.ContinueReading();
                 if (st is EngineState.Paused or EngineState.Yielding) CloseNote();
                 if ((st is EngineState.Paused or EngineState.Yielding) && _desk.Active) EndChat(announce: false);
                 if (st == EngineState.Listening && (_desk.Active || _assistantWorking) && _replyHold == 0)
@@ -333,6 +335,19 @@ internal sealed partial class TrayContext : ApplicationContext
             try { Clipboard.SetText(text); } catch (Exception) { Log.Warn("clipboard unavailable"); }
         }
         if (route.Intent == VoiceIntent.Begin) { StartChat(); return; }
+        if (route.Intent == VoiceIntent.Replay && !_desk.Active && _desk.Proposal == null)
+        {
+            QueueReplay();
+            return;
+        }
+        if (route.Intent == VoiceIntent.Local && !_desk.Active && !_sideTurn && !_assistantWorking && _desk.Proposal == null)
+        {
+            // Ordinary follow-up still belongs to the original microphone mode.
+            _desk.Answer = new() { text = route.Text };
+            _poll.Interval = 80;
+            PollConversation();
+            return;
+        }
         if (_desk.Active || _sideTurn || _assistantWorking || _desk.Proposal != null ||
             route.Intent is VoiceIntent.Quiet or VoiceIntent.Resume or VoiceIntent.Confirm or VoiceIntent.Status or VoiceIntent.Result or VoiceIntent.StopWork or VoiceIntent.ClearQueue)
         {
@@ -404,7 +419,7 @@ internal sealed partial class TrayContext : ApplicationContext
     {
         var parsed = FollowUp.StripMarker(rawText);
         string text = DisplayReply(parsed.Text, unconfirmed);
-        string speakText = spokenText == null ? text : spokenText.Trim();
+        string speakText = string.IsNullOrWhiteSpace(spokenText) ? text : spokenText.Trim();
         if (speakText.Length == 0) speakText = "点击胶囊可以查看完整内容。";
         if (!_engine.SetTtsSpeaking(true, speakText)) return false;
         ++_replyEpoch;
@@ -416,9 +431,15 @@ internal sealed partial class TrayContext : ApplicationContext
         _menu.Read.Enabled = true;
         _memoryCount = memoryCount;
         bool audible = _settings.TtsEnabled && !silent;
-        ShowAnswer(text, audible);
+        _playbackStarted = false;
+        _playbackFailure = null;
+        _canCaption = !unconfirmed && _desk.Proposal == null;
+        TrackReply(partial || !_canCaption ? null : new() { text = _lastReply, speechText = speakText,
+            audioPath = audioPath, speechParts = parts, memoryCount = memoryCount });
+        ShowAnswer(text, false, audible && _canCaption ? "正在准备语音" : null);
         _replySpeaking = true;
         UpdateStatusText();
+        SetReaderStatus();
 
         if (!audible)
         {
@@ -437,11 +458,11 @@ internal sealed partial class TrayContext : ApplicationContext
         return true;
     }
 
-    private void ShowAnswer(string text, bool spoken)
+    private void ShowAnswer(string text, bool spoken, string? status = null)
     {
         if (_desk.Proposal is { } proposal)
             _overlay.ShowConversation(proposal, _desk.Active ? "核对后说「确认执行」或「取消」" : "点任务条核对并确认");
-        else _overlay.ShowReply(text, spoken, _memoryCount);
+        else _overlay.ShowReply(text, spoken, _memoryCount, status);
     }
 
     /// <summary>
@@ -464,8 +485,10 @@ internal sealed partial class TrayContext : ApplicationContext
                 long elapsed = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - origin;
                 Log.Info($"tts: playback started; segmented={stream != null}, queuedMs={Environment.TickCount64 - queued}, sinceSpeechMs={(elapsed is >= 0 and < 60000 ? elapsed : -1)}");
             }
-            if (stream != null && sentence != null) Ui(() => CaptionSentence(epoch, sentence, number));
+            if (!privateSpeech) Ui(() => PlaybackBegan(epoch, stream, sentence, number));
         };
+        if (!privateSpeech) speaker.AudioProgress = (segment, fraction) =>
+            Ui(() => CaptionProgress(epoch, segment, fraction));
         try { await previous.ConfigureAwait(false); } catch { /* superseded */ }
         bool ok = false;
         Exception? error = null;
@@ -480,10 +503,10 @@ internal sealed partial class TrayContext : ApplicationContext
             }
             else if (privateSpeech) await speaker.SpeakMemoryAsync(text, cts.Token).ConfigureAwait(false);
             else if (stream != null) await speaker.SpeakStreamAsync(stream, cts.Token).ConfigureAwait(false);
-            else if (!string.IsNullOrWhiteSpace(audioPath) && File.Exists(audioPath))
+            else if (!string.IsNullOrWhiteSpace(audioPath))
             {
-                Log.Info("tts: playing pre-synthesized audio " + Path.GetFileName(audioPath));
-                await speaker.PlayAudioFileAsync(audioPath, cts.Token).ConfigureAwait(false);
+                Log.Info("tts: validating bridge audio");
+                await speaker.PlayAudioFileAsync(audioPath, text, cts.Token).ConfigureAwait(false);
             }
             else
             {
@@ -502,9 +525,14 @@ internal sealed partial class TrayContext : ApplicationContext
         {
             if (epoch != _replyEpoch) { cts.Dispose(); return; }
             if (ReferenceEquals(_replyCts, cts)) _replyCts = null;
-            if (error != null) Log.Warn(privateSpeech ? "Local note voice unavailable" : "tts speak failed: " + error.GetBaseException().Message);
+            if (error != null)
+            {
+                _playbackFailure = error is SpeechOutputException failure ? failure.UserMessage : "语音暂不可用";
+                Log.Warn(privateSpeech ? "Local note voice unavailable" :
+                    $"tts: failed type={error.GetBaseException().GetType().Name}, started={_playbackStarted}");
+            }
             cts.Dispose();
-            FinishReply(ok);
+            FinishReply(ok, error != null ? _playbackFailure : null);
         });
     }
 
@@ -526,9 +554,10 @@ internal sealed partial class TrayContext : ApplicationContext
             _followUpPending = false;
             _engine.SetTtsSpeaking(false);
         }
+        SetReaderStatus();
     }
 
-    private void FinishReply(bool spoke)
+    private void FinishReply(bool spoke, string? failure = null)
     {
         if (!_replySpeaking) return;
         RetireStream();
@@ -537,7 +566,11 @@ internal sealed partial class TrayContext : ApplicationContext
         _replySpeaking = false;
         _engine.SetTtsSpeaking(false);
         UpdateStatusText();
-        if (_activeNote != null) { FinishNote(spoke); return; }
+        if (_activeNote != null) { FinishNote(spoke, failure); return; }
+        if (spoke && _canCaption) _overlay.FinishCaptions(fullText: _lastSummary);
+        else if (!spoke) ShowAnswer(_lastSummary, false, failure);
+        int hold = spoke ? 1000 : Math.Max(failure == null ? 3500 : 5200, _overlay.ReadingHoldMs);
+        SetReaderStatus();
         bool followUp = _replyFollowUp;
         _replyFollowUp = false;
         bool endConversation = _replyEndConversation;
@@ -545,8 +578,7 @@ internal sealed partial class TrayContext : ApplicationContext
         if (_desk.Active || _sideTurn)
         {
             _lastActivity = Environment.TickCount64;
-            _replyHold = _lastActivity + (spoke ? 1000 : 3400);
-            if (!spoke) ShowAnswer(_lastSummary, false);
+            _replyHold = _lastActivity + hold;
             if (endConversation && _desk.Active && !_announcingTask) EndChat();
             return;
         }
@@ -554,9 +586,11 @@ internal sealed partial class TrayContext : ApplicationContext
         // In normal mode the model's hidden END_CONVERSATION marker overrides the default
         // always-follow-up setting: reply is still spoken, then auto-listening is not restarted.
         bool shouldFollowUp = _continuous || (!endConversation && (_settings.FollowUpAlways || followUp));
+        // A silent answer may need more time than the follow-up microphone.
+        // Keep reading independently; never extend the recording deadline.
+        if (!spoke) _replyHold = Environment.TickCount64 + hold;
         _followUpPending = shouldFollowUp;
-        if (!spoke) _overlay.ShowReply(_lastSummary, false);
-        Task.Delay(shouldFollowUp ? (spoke ? 190 : 40) : (spoke ? 750 : 3500)).ContinueWith(_ => Ui(() =>
+        Task.Delay(shouldFollowUp ? (spoke ? 190 : 40) : hold).ContinueWith(_ => Ui(() =>
         {
             if (epoch != _replyEpoch) return;      // superseded by newer reply or barge-in
             if (_replySpeaking) { _followUpPending = false; return; }
@@ -564,7 +598,7 @@ internal sealed partial class TrayContext : ApplicationContext
             if (_assistantWorking) return;
             if (shouldFollowUp && _engine.BeginFollowUp(_settings.FollowUpWaitMs))
             {
-                if (!spoke) _pinnedReply = _lastSummary;
+                if (!spoke || _lastSummary.Length > 18) _pinnedReply = _lastSummary;
                 if (_continuous) Log.Info("continuous follow-up started");
                 Log.Info(shouldFollowUp && _settings.FollowUpAlways
                     ? "auto follow-up -> listening (no wake word)"
@@ -573,6 +607,7 @@ internal sealed partial class TrayContext : ApplicationContext
             }
             if (shouldFollowUp) Log.Warn("follow-up requested but engine could not start listening");
             else if (endConversation) Log.Info("conversation ended by model marker -> no follow-up listening");
+            if (_replyHold > Environment.TickCount64) return;
             // The user may have already woken the mic during the short delay: do not hide that.
             if (_engine.State == EngineState.Woken || _engine.State == EngineState.Recognizing) return;
             _overlay.FadeOut();
@@ -624,7 +659,7 @@ internal sealed partial class TrayContext : ApplicationContext
             EngineState.Woken => _continuous ? "连续对话中" : "正在听",
             EngineState.Recognizing => "正在识别语音",
             _ when _desk.Active && _assistantWorking => "边聊边办 · 后台执行中",
-            _ when _replySpeaking => "正在播报",
+            _ when _replySpeaking => _playbackStarted || _activeNote != null ? "正在播报" : "正在准备语音",
             _ when _desk.Active => "边聊边办 · 可直接说话",
             _ when _assistantWorking => "正在执行任务",
             EngineState.Starting => "正在启动",
@@ -682,8 +717,11 @@ internal sealed partial class TrayContext : ApplicationContext
         if (_lastReply.Length == 0) return;
         _reader?.Close();
         var reader = new ReplyForm(_lastReply);
+        _readerEpoch = _replyEpoch;
+        reader.PlaybackRequested += ReaderPlayback;
         reader.FormClosed += (_, _) => _reader = null;
         _reader = reader;
+        SetReaderStatus();
         reader.Show();
         Program.EnsureVisible(reader);
     }
@@ -703,7 +741,7 @@ internal sealed partial class TrayContext : ApplicationContext
         await Task.Delay(2300);
         if (_exiting || id != _previewId) return;
         _overlay.ShowPreviewReply();
-        await Task.Delay(2300);
+        await Task.Delay(_overlay.ReadingHoldMs);
         if (_exiting || id != _previewId) return;
         _overlay.ShowNotice("预览结束", "没有执行任何指令", 1500);
         _previewing = false;

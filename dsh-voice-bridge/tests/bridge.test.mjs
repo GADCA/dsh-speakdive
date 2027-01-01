@@ -70,7 +70,11 @@ async function fixture(t, opts = {}) {
     t.mock.restoreAll()
     syncBuiltinESMExports()
   })
-  const agent = { id: 'test', model: { current: () => ({ provider: 'mock', model: 'voice', reasoningEffort: 'low' }), select() {} } }
+  const selections = []
+  const agent = { id: 'test', model: {
+    current: () => ({ provider: 'mock', model: 'voice', reasoningEffort: selections.at(-1)?.reasoningEffort || 'low' }),
+    select(request) { selections.push(request) },
+  } }
   const created = []
   const ctx = {
     logger: { info: value => logs.push(value) },
@@ -104,7 +108,7 @@ async function fixture(t, opts = {}) {
           synths.push({ text, signal })
           if (opts.sentence) await opts.sentence(text, signal)
           await opts.tts
-          yield Buffer.from([0, 0, 1, 0])
+          yield opts.pcm ?? Buffer.alloc(4800, Buffer.from([0, 0, 0, 8]))
         },
       }
     },
@@ -115,7 +119,7 @@ async function fixture(t, opts = {}) {
   const emit = (type, data = {}) => events['session/event']({ id: 'test' }, { type, data })
   return {
     disk, put, get, has, deliveries, prompts, cancels, launches, synths, emit, created, snapshots,
-    reads, tools, logs, notes: text => disk.set(notePath, text),
+    reads, tools, logs, selections, notes: text => disk.set(notePath, text),
     lookup: query => tools.get('voice_memory').execute({ query }),
     stop: () => dispose(),
     reload: async () => { dispose(); await start(); await flush() },
@@ -1116,6 +1120,353 @@ test('reloading the bridge aborts foreground TTS and rejects a stale file withou
 
 const streaming = { ttsEnabled: true, streamSpeech: 1 }
 const delta = text => ({ type: 'text-delta', text })
+
+test('quick-answer phrasing only speeds up eligible short questions', async t => {
+  const calls = []
+  const h = await fixture(t, { async *stream(req) {
+    calls.push(req)
+    yield delta('月球会反射阳光。')
+  } })
+  h.command(A, '请简单讲一下，月球的潮汐锁定。', { ttsEnabled: false })
+  await h.tick()
+  h.command(B, '快速回答，月亮为什么会发光？', { ttsEnabled: false })
+  await h.tick()
+  assert.equal(calls.length, 2)
+  assert.ok(calls.every(c => c.reasoningEffort === 'off' && c.maxTokens === 256))
+  assert.equal(h.prompts.length, 0)
+  h.command('cmd-live.json', '快速回答，明天的天气是什么？', { ttsEnabled: false })
+  await h.tick()
+  assert.match(calls.at(-1).system, /路由器/)
+  assert.equal(h.prompts.length, 1)
+})
+
+test('explicit foreground depth adds analysis, preserves the speech protocol, and never changes task capabilities', async t => {
+  const calls = []
+  const h = await fixture(t, { async *stream(req) {
+    calls.push(req)
+    if (req.reasoningEffort === 'high') {
+      yield { type: 'reasoning-delta', text: '不应显示的内部思考' }
+      yield delta('先给结论。' + '这里补充必要的假设和推导。'.repeat(25))
+    } else yield delta('简短的回答。')
+  } })
+  h.ask(A, '请详细推导这个物理关系', streaming)
+  await h.tick()
+  assert.equal(calls[0].reasoningEffort, 'high')
+  assert.equal(calls[0].maxTokens, 1024)
+  assert.equal(calls[0].tools, undefined)
+  assert.match(calls[0].system, /不能执行操作/)
+  assert.ok(h.answer(A).text.length > 256)
+  assert.doesNotMatch(JSON.stringify(h.snapshots), /不应显示/)
+  assertParts(h, A)
+  h.ask(B, '不用深入分析，简短说说就行')
+  await h.tick()
+  assert.equal(calls[1].reasoningEffort, 'off')
+  assert.equal(calls[1].maxTokens, 256)
+  h.ask('cmd-do.json', '请打开文档深入分析', streaming)
+  await h.tick()
+  assert.equal(h.answer('cmd-do.json').taskSuggested, true)
+  assert.equal(calls.length, 2)
+  assert.equal(h.prompts.length + h.launches.length + h.selections.length, 0)
+})
+
+test('deeper foreground answers stay cancellable, knowledge and personalised answers keep their prior scope', async t => {
+  const calls = [], pending = Promise.withResolvers()
+  const h = await fixture(t, { async *stream(req) {
+    calls.push(req)
+    if (req.reasoningEffort === 'high') await pending.promise
+    yield delta('普通回答。')
+  } })
+  h.ask(A, '请做复杂分析', streaming)
+  await h.tick()
+  await h.tick(26000)
+  assert.equal(h.answer(A).stage, '正在深入分析')
+  h.interrupt(A)
+  await h.tick()
+  assert.equal(calls[0].signal.aborted, true)
+  pending.resolve()
+  await flush()
+  assert.equal(h.answer(A), null)
+  h.ask(B, '按我的口味推荐一道菜，深入分析', { useMemory: true })
+  h.read('cmd-read.json', { text: '深入分析在哪里开会' })
+  await h.tick()
+  assert.equal(calls.length, 3)
+  assert.ok(calls.slice(1).every(c => c.reasoningEffort === 'off'))
+  assert.deepEqual(calls.slice(1).map(c => c.maxTokens).sort(), [256, 600])
+  assert.equal(h.synths.length + h.prompts.length + h.launches.length, 0)
+})
+
+// Exercise hard deadlines even when the mock provider never reads its signal.
+function deadline(t, ms) {
+  const start = globalThis.setTimeout
+  let fire
+  t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) => {
+    if (delay !== ms) return start(fn, delay, ...args)
+    fire = fn
+  })
+  return async () => { assert.ok(fire, 'expected wait budget ' + ms); fire(); await flush() }
+}
+
+test('ordinary chat is a single non-thinking completion with no agent, tools, extra judge, or session changes', async t => {
+  const calls = [], tail = Promise.withResolvers()
+  const h = await fixture(t, {
+    cold: true, config: { conversationEndCheck: true },
+    async *stream(input) {
+      calls.push(input)
+      yield delta('月光来自太阳。')
+      await tail.promise
+      yield delta('月球会反射阳光。')
+    },
+  })
+  h.command(A, '请问，月亮为什么会发光？')
+  await h.tick()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].reasoningEffort, 'off')
+  assert.equal(calls[0].tools, undefined)
+  assert.equal(calls[0].provider, 'default')
+  assert.equal(h.get('state/progress.json').stage, '正在回答')
+  assert.equal(h.get('state/progress.json').step, 0)
+  assert.equal(h.synths.length, 1)
+  tail.resolve()
+  await flush()
+  assert.equal(h.reply().text, '月光来自太阳。月球会反射阳光。')
+  assert.equal(h.reply().file, A)
+  assert.equal(h.reply().tts.prefetched, 2)
+  assert.equal(h.reply().tts.firstMs, 0)
+  assert.equal(h.synths.length, 2)
+  assert.equal(h.created.length + h.reads.length + h.prompts.length + h.selections.length, 0)
+  assert.equal(calls.length, 1)
+})
+
+test('short chat follows up briefly, expires, and does not transfer model output to a privileged task', async t => {
+  const inputs = []
+  const h = await fixture(t, { async *stream(req) {
+    inputs.push(req.messages[0].content[0].text)
+    yield delta('光的反射。')
+  } })
+  h.command(A, '什么是月光？', { ttsEnabled: false })
+  await h.tick()
+  h.command(B, '举个例子', { ttsEnabled: false })
+  await h.tick()
+  assert.match(inputs[1], /月光.*反射.*\n用户刚说\n举个例子/s)
+  h.command('cmd-full.json', '深入分析刚才的问题', { ttsEnabled: false })
+  await h.tick()
+  assert.equal(h.ack().effort, 'high')
+  assert.equal(inputs.length, 2)
+  assert.match(h.prompts[0].content[0].text, /月光/)
+  assert.doesNotMatch(h.prompts[0].content[0].text, /反射/)
+  h.emit('turn/start', { turn: 1 })
+  h.complete('任务资料。')
+  await flush()
+  h.command('cmd-brief.json', '讲个笑话', { ttsEnabled: false })
+  await h.tick()
+  assert.equal(inputs[2], '讲个笑话')
+  await h.tick(91000)
+  h.command('cmd-later.json', '聊聊天', { ttsEnabled: false })
+  await h.tick()
+  assert.equal(inputs[3], '聊聊天')
+  assert.equal(h.synths.length, 0)
+})
+
+test('an oral request to go deeper keeps the prior question and skips a second classifier', async t => {
+  const h = await fixture(t, { async *stream() { yield delta('测试短答。') } })
+  h.command(A, '为什么月球会有月相？', { ttsEnabled: false })
+  await h.tick()
+  assert.equal(h.prompts.length, 0)
+  h.command(B, '再讲深一点。', { ttsEnabled: false })
+  await h.tick()
+  assert.equal(h.ack().effort, 'high')
+  assert.equal(h.prompts.length, 1)
+  assert.match(h.prompts[0].content[0].text, /月相/)
+  assert.doesNotMatch(h.prompts[0].content[0].text, /测试短答/)
+})
+
+test('requests for depth bypass the classifier, ambiguous tasks retain routing, repeated errors increase effort', async t => {
+  const calls = []
+  const h = await fixture(t, { async *stream(req) {
+    calls.push(req)
+    yield delta('{"effort":"low"}')
+  } })
+  let turn = 0
+  for (const [text, expected] of [
+    ['为什么这个结论成立，请深入分析', 'high'], ['请仔细推理这个问题', 'high'],
+    ['请详细推导', 'high'], ['深度思考一下', 'high'], ['严谨证明这道题', 'max'],
+    ['帮我写邮件', 'low'],
+  ]) {
+    turn++
+    h.command('cmd-depth-' + turn + '.json', text, { ttsEnabled: false })
+    await h.tick()
+    assert.equal(h.ack().effort, expected)
+    assert.equal(h.prompts.length, turn)
+    h.emit('turn/start', { turn })
+    if (expected === 'low') {
+      h.emit('tool/result', { turn, message: { isError: true } })
+      h.emit('tool/result', { turn, message: { isError: true } })
+      await flush()
+      assert.equal(h.selections.at(-1).reasoningEffort, 'high')
+    }
+    h.complete('测试回复。', turn)
+    await flush()
+  }
+  assert.equal(calls.length, 1)
+  assert.match(calls[0].system, /路由器/)
+})
+
+test('ordinary chat cannot swallow requests for a tool, personal fact, live data or research', async t => {
+  const calls = []
+  const h = await fixture(t, { async *stream(req) { calls.push(req); yield delta('{"effort":"high"}') } })
+  let i = 0
+  for (const text of [
+    '我的饮料偏好是什么', '我妈妈的生日是什么', '为什么电脑卡住了', '请解释一下上面的文档',
+    '请讲讲现在的新闻', '为什么明天的天气不好', '什么是最新版本', '请说说论文的来源',
+    '讲个笑话然后打开记事本', '为什么', '为什么股票下跌', '这个是什么意思',
+  ]) {
+    const turn = ++i
+    h.command('cmd-task-' + i + '.json', text, { ttsEnabled: false })
+    await h.tick()
+    assert.equal(h.prompts.length, i, text)
+    assert.match(calls.at(-1).system, /路由器/)
+    assert.equal(h.ack().effort, 'high')
+    h.emit('turn/start', { turn })
+    h.complete('正常任务。', turn)
+    await flush()
+  }
+})
+
+test('legacy fixed effort and disabled cloud voice remain explicit overrides', async t => {
+  const h = await fixture(t, { config: { effortRouter: false, reasoningEffort: 'max', deepseekTts: false } })
+  h.command(A, '什么是月光')
+  await h.tick()
+  assert.equal(h.ack().effort, 'max')
+  assert.equal(h.prompts.length, 1)
+  h.emit('turn/start', { turn: 1 })
+  h.complete('回答。')
+  await flush()
+  assert.equal(h.synths.length, 0)
+  assert.equal(h.reply().speechText, '回答。')
+})
+
+test('ordinary arithmetic is exact and chat model task markers or errors never gain desktop access', async t => {
+  let calls = 0
+  const h = await fixture(t, { async *stream() {
+    if (++calls === 1) yield delta('[[TASK]]')
+    else throw Error('simulated sensitive service error')
+  } })
+  h.command(A, '帮我算一下十二乘以八')
+  await h.tick()
+  assert.equal(h.reply().text, '等于96。')
+  assert.equal(calls, 0)
+  h.command(B, '说说彩虹是什么', { ttsEnabled: false })
+  await h.tick()
+  assert.doesNotMatch(h.reply().text, /TASK/)
+  assert.equal(h.reply().file, B)
+  h.command('cmd-brief.json', '讲个笑话')
+  await h.tick()
+  assert.equal(h.ack().status, 'error')
+  assert.equal(h.prompts.length + h.launches.length, 0)
+  assert.doesNotMatch(JSON.stringify(h.logs), /simulated sensitive/)
+})
+
+test('slow short-chat speech shows cleaned text, then publishes it intact without waiting for an unresponsive provider', async t => {
+  const expire = deadline(t, 1300)
+  const audio = Promise.withResolvers()
+  const h = await fixture(t, { tts: audio.promise, async *stream() { yield delta('月球反射阳光。') } })
+  h.command(A, '月亮为什么会发光')
+  await h.tick()
+  const snapshot = h.get('state/progress.json')
+  assert.equal(snapshot.stage, '正在准备语音')
+  assert.equal(snapshot.action, '月球反射阳光。')
+  assert.equal(snapshot.step, 0)
+  await expire()
+  assert.equal(h.reply().speechText, '月球反射阳光。')
+  assert.equal(h.reply().audioPath, undefined)
+  assert.equal(h.synths.length, 1)
+  assert.equal(h.synths[0].signal.aborted, true)
+  audio.resolve()
+  await flush()
+  assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
+})
+
+test('late chat and synthesis cannot overwrite a newer reply, and secrets never appear on the pending overlay', async t => {
+  const audio = Promise.withResolvers()
+  const h = await fixture(t, { tts: audio.promise, async *stream() { yield delta('验证码是123456。') } })
+  h.command(A, '给我讲个故事')
+  await h.tick()
+  assert.equal(h.get('state/progress.json').action, '')
+  assert.doesNotMatch(JSON.stringify(h.logs), /123456/)
+  h.mark(A)
+  h.command(B, '现在几点了？')
+  await h.tick()
+  audio.resolve()
+  await flush()
+  assert.equal(h.reply().file, B)
+  assert.equal(h.cancels.length, 0)
+  assert.equal(h.synths[0].signal.aborted, true)
+})
+
+test('ordinary task timeout releases the queue and keeps the full spoken answer', async t => {
+  const expire = deadline(t, 1800)
+  const audio = Promise.withResolvers()
+  const h = await fixture(t, { tts: audio.promise })
+  h.command(A, '深入分析这项任务')
+  await h.tick()
+  h.emit('turn/start', { turn: 1 })
+  h.complete('这是完整的任务结论。')
+  await flush()
+  await expire()
+  assert.equal(h.reply().speechText, '这是完整的任务结论。')
+  assert.equal(h.reply().audioPath, undefined)
+  assert.equal(h.synths[0].signal.aborted, true)
+  h.command(B, '现在几点')
+  await h.tick()
+  audio.resolve()
+  await flush()
+  assert.equal(h.reply().file, B)
+})
+
+test('classification and optional end judgement respect bounded waits even when a service ignores abort', async t => {
+  const classify = deadline(t, 1800), judge = deadline(t, 120)
+  const answer = Promise.withResolvers()
+  const h = await fixture(t, {
+    config: { conversationEndCheck: true },
+    async *stream() { await answer.promise; yield delta('{"end":true}') },
+  })
+  h.command(A, '请调试这段代码', { ttsEnabled: false })
+  await h.tick()
+  assert.equal(h.prompts.length, 0)
+  await classify()
+  assert.equal(h.prompts.length, 1)
+  assert.equal(h.ack().effort, 'high')
+  h.emit('turn/start', { turn: 1 })
+  h.complete('请看屏幕。')
+  await flush()
+  await judge()
+  assert.equal(h.reply().speechText, '请看屏幕。')
+  assert.equal(h.reply().endConversation, false)
+  answer.resolve()
+  await flush()
+  assert.equal(h.reply().endConversation, false)
+})
+
+for (const [kind, pcm] of [['empty', Buffer.alloc(0)], ['silent', Buffer.alloc(4800)], ['partial', Buffer.alloc(4801, 10)]]) {
+  test(kind + ' PCM never publishes a misleading WAV on task or duplex lanes', async t => {
+    const h = await fixture(t, { pcm, async *stream() { yield delta('这是真实的回复。') } })
+    h.command(A, '深入分析这项任务')
+    await h.tick()
+    h.emit('turn/start', { turn: 1 })
+    h.stream('这是任务回复。')
+    h.complete('这是任务回复。')
+    await flush()
+    assert.equal(h.reply().speechText, '这是任务回复。')
+    assert.equal(h.reply().audioPath, undefined)
+    assert.equal(h.synths.length, 1, 'failed prefetch must not trigger duplicate synthesis')
+    h.ask(B, '说点什么', streaming)
+    await h.tick()
+    const [part] = assertParts(h, B)
+    assert.equal(part.audioPath, undefined)
+    assert.equal(part.text, '这是真实的回复。')
+    assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
+  })
+}
 
 function assertParts(h, file) {
   const reply = h.answer(file)

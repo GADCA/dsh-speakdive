@@ -31,12 +31,16 @@ internal sealed class SpeechStream
         _queue.Writer.TryComplete();
     }
 
-    public async Task PlayAsync(Func<Part, CancellationToken, Task<string>> prepare,
-        Func<Part, string, CancellationToken, Task> play, CancellationToken token)
+    public Task PlayAsync(Func<Part, CancellationToken, Task<string>> prepare,
+        Func<Part, string, CancellationToken, Task> play, CancellationToken token) =>
+        PlayAsync<string>(prepare, play, token);
+
+    internal async Task PlayAsync<T>(Func<Part, CancellationToken, Task<T>> prepare,
+        Func<Part, T, CancellationToken, Task> play, CancellationToken token)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         var ct = lifetime.Token;
-        async Task<(Part Part, string Path)?> Next()
+        async Task<(Part Part, T Audio)?> Next()
         {
             if (!await _queue.Reader.WaitToReadAsync(ct).ConfigureAwait(false)) return null;
             ct.ThrowIfCancellationRequested();
@@ -51,7 +55,7 @@ internal sealed class SpeechStream
             {
                 ct.ThrowIfCancellationRequested();
                 pending = Next();
-                await play(current.Part, current.Path, ct).ConfigureAwait(false);
+                await play(current.Part, current.Audio, ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 Interlocked.Increment(ref _delivered);
             }

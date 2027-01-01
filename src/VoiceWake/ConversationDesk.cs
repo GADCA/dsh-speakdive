@@ -190,6 +190,7 @@ internal sealed class ConversationDesk
             return new(VoiceIntent.Local, $"现在是{now:H点mm分}。");
         if (key is "今天星期几" or "今天是星期几" or "今天几号" or "今天是几号" or "今天几月几日" or "今天周几")
             return new(VoiceIntent.Local, "今天是" + now.ToString("M月d日，dddd", CultureInfo.GetCultureInfo("zh-CN")) + "。");
+        if (InstantAnswers.TryAnswer(text) is { } instant) return new(VoiceIntent.Local, instant);
         var explicitTask = Regex.Match(text, @"^(?:请)?(?:新任务|新增任务|后台任务|交给后台|让后台|后台帮我|在后台|回复后台)[\s，,:：。]*(.*)$");
         if (explicitTask.Success)
         {

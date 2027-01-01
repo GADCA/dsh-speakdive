@@ -207,7 +207,7 @@ internal sealed partial class TrayContext
                     _desk.Question = request.Text;
                     _poll.Interval = 80;
                     TaskChanged();
-                    _overlay.ShowConversation(request.Text, "正在想 · 可随时插话", true);
+                    _overlay.ShowConversation(request.Text, "正在回答 · 可随时插话", true);
                 }
                 catch (InvalidOperationException) { Say(MemoryConversation.WantsContext(request.Text)
                     ? "无法使用记忆库，请重载新版语音桥并核对目录。" : "前台对话未连接，请在 DSH 重载新版语音桥。"); }
@@ -225,7 +225,7 @@ internal sealed partial class TrayContext
         if (!_canPresent || _desk.Answer != null || _followUpPending) return;
         TaskChanged();
         if (_dialogue.Active != null)
-            _overlay.ShowConversation(_desk.Question, "正在想 · 可随时插话", true);
+            _overlay.ShowConversation(_desk.Question, "正在回答 · 可随时插话", true);
         else if (_desk.Proposal != null)
             ShowAnswer(_desk.Proposal, false);
         else if (_desk.Active)

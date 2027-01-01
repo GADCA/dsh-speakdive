@@ -121,6 +121,12 @@ public sealed partial class VoiceEngine
         engine._state = EngineState.Recognizing;
         engine.AcceptTranscript(engine.ListeningGeneration, "打开小米商城");
         check("second segment retains subject", delivered.SequenceEqual(new[] { "截图", "打开小米商城" }));
+        engine.StartInput(includesWake: false, followUp: true);
+        check("manual replay may close empty follow-up", engine.TryLeaveIdleFollowUp() && !engine.FollowUpActive);
+        engine.StartInput(includesWake: false, followUp: true);
+        engine._speechStartedAt = DateTime.UtcNow;
+        check("manual replay never interrupts new speech", !engine.TryLeaveIdleFollowUp() && engine.FollowUpActive);
+        engine.CancelListening();
 
         engine._yielding = true;
         engine.SetIdleState();

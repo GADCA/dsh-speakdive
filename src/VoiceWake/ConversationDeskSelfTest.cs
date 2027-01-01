@@ -21,6 +21,14 @@ internal static class ConversationDeskSelfTest
         check(Parse("取消后台任务").Intent == VoiceIntent.StopWork && Parse("进度怎么样？").Intent == VoiceIntent.Status,
             "local task controls");
         check(Parse("现在几点？").Text.Contains("10点03分") && Parse("今天星期几？").Text.Contains("星期三"), "local clock");
+        foreach (string s in new[] { "你在吗？", "你好呀！", "你能干什么？", "你是谁", "你能帮我做什么" })
+            check(Parse(s).Intent == VoiceIntent.Local, "instant answer " + s);
+        foreach (var (s, expected) in new[] { ("二十三加十九", "等于42。"), ("算一下12.5乘以4。", "等于50。"),
+            ("1-23", "等于-22。"), ("6÷0", "除数不能是零。"), ("九十除以两", "等于45。"), ("2+3等于几", "等于5。") })
+            check(Parse(s) == new VoiceRoute(VoiceIntent.Local, expected), "local arithmetic " + s);
+        foreach (string s in new[] { "你好，帮我发邮件", "现在几点了，设个提醒", "你能干什么，详细举例", "请推导二加二",
+            "2加3乘以4", "1 2 + 3", "-2加3", "记住1+1", "一除二", "1/3和2/3", "1+1然后打开日历" })
+            check(Parse(s).Intent != VoiceIntent.Local, "keep mixed intent " + s);
         check(Parse("确认执行。", true).Intent == VoiceIntent.Confirm, "exact confirmation");
         foreach (string words in new[] { "好", "对", "确认执行是什么意思", "我没说确认执行", "不要确认执行", "[[TASK]]", "确认执行，然后删除" })
             check(Parse(words, true).Intent != VoiceIntent.Confirm, "not a confirmation " + words);

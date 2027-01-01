@@ -23,6 +23,13 @@ internal sealed class OverlayForm : Form
     private bool _followScreen;
     private float ScaleFactor => CapsuleRenderer.ScaleFor(Width);
     private string _transcript = "";
+    private CapsuleCaptions? _captions;
+    private string _captionLabel = "";
+    private string? _captionStatus;
+    private const string Preparing = "正在准备语音";
+    private bool _speechStarted;
+    private int? _captionMemories;
+    internal int ReadingHoldMs => _captions?.ReadMs ?? 3500;
     private bool CanRead => _content.State == CapsuleState.Reply || _content.PinnedReply;
     public Func<float>? LevelSource { get; set; }
     public event Action? StopRequested;
@@ -93,6 +100,18 @@ internal sealed class OverlayForm : Form
         _hot = false;
     }
 
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        if (HasAction && CanRead && e.Delta != 0 && _renderer.OnBody(Logical(e.Location)) &&
+            _captions?.Step(-e.Delta, _clock.ElapsedMilliseconds) == true)
+        {
+            if (e is HandledMouseEventArgs handled) handled.Handled = true;
+            PresentCaption(_content.PinnedReply);
+            return;
+        }
+        base.OnMouseWheel(e);
+    }
+
     protected override void OnMouseClick(MouseEventArgs e)
     {
         base.OnMouseClick(e);
@@ -110,7 +129,20 @@ internal sealed class OverlayForm : Form
         _transcript = "";
         Array.Clear(_levels);
         _level = 0;
-        UpdateContent(new(CapsuleState.Listen, lastReply, "可以接着说 · 点击查看全文", PinnedReply: true));
+        if (_captions?.FullText != lastReply)
+        {
+            _captions = new(_renderer, lastReply, false, _clock.ElapsedMilliseconds);
+            _captionStatus = null;
+        }
+        _captionLabel = _captionStatus ?? "可以接着说 · 点击查看全文";
+        PresentCaption(pinned: true);
+    }
+
+    internal void ContinueReading()
+    {
+        if (_hiding || !_content.PinnedReply || _captions == null) return;
+        _captionLabel = _captionStatus ?? "点击查看全文";
+        PresentCaption();
     }
 
     private string ListeningLabel => Duplex ? "边聊边办 · 正在听" : Continuous ? "连续聆听" : "正在听";
@@ -138,10 +170,12 @@ internal sealed class OverlayForm : Form
         => UpdateContent(new(CapsuleState.Notice, message, caption), ms);
     public void ShowWorking(int step, string stage, string action)
     {
-        var title = string.IsNullOrWhiteSpace(action) ? stage : action;
-        string hint = step > 0 ? $"第 {step} 步 · {stage.TrimEnd('…', '.')}" : $"再叫「{_settings.WakeWord}」可提问";
-        if (title == stage && step > 0) hint = $"第 {step} 步 · 再叫「{_settings.WakeWord}」可提问";
-        UpdateContent(new(CapsuleState.Work, title.TrimEnd('…'), hint));
+        stage = stage.Trim().TrimEnd('…', '.');
+        if (stage is "" or "正在思考") stage = "正在处理";
+        string title = action.Trim().TrimEnd('…', '.');
+        if (title is "" or "正在思考") title = stage;
+        string hint = title == stage ? $"再叫「{_settings.WakeWord}」可提问" : stage;
+        UpdateContent(new(CapsuleState.Work, title, hint));
     }
 
     private static string? SourceLabel(int? memories) => memories switch
@@ -151,16 +185,67 @@ internal sealed class OverlayForm : Form
         _ => null
     };
 
-    public void ShowReply(string text, bool spoken = true, int? memories = null)
-        => UpdateContent(new(CapsuleState.Reply, text, Duplex
-            ? (SourceLabel(memories) ?? (spoken ? "正在播报" : "可以接着说")) + (spoken ? " · 点小球插话" : " · 点击查看全文")
-            : spoken ? "正在播报 · 点击查看全文" : "点击查看全文"));
+    private string ReplyLabel(bool spoken)
+    {
+        string? source = SourceLabel(_captionMemories);
+        if (Duplex) return (source ?? (spoken ? "正在播报" : "可以接着说")) +
+            (spoken ? " · 点小球插话" : " · 点击查看全文");
+        return spoken ? "正在播报 · 点击查看全文" : "点击查看全文";
+    }
+
+    public void ShowReply(string text, bool spoken = true, int? memories = null, string? status = null)
+    {
+        _captions = new(_renderer, text, spoken || status == Preparing, _clock.ElapsedMilliseconds);
+        _captionMemories = memories;
+        _captionStatus = status == Preparing ? null : status;
+        _speechStarted = spoken && status == null;
+        _captionLabel = status ?? ReplyLabel(spoken);
+        PresentCaption();
+    }
 
     public void ShowConversation(string title, string detail, bool thinking = false) =>
         UpdateContent(new(thinking ? CapsuleState.Work : CapsuleState.Listen, title, detail));
 
-    public void ShowSentence(string text, int number, int? memories = null) =>
-        UpdateContent(new(CapsuleState.Reply, text, (SourceLabel(memories) ?? $"第 {number} 句") + " · 点小球插话"));
+    public void ShowSentence(string text, int number, int? memories = null)
+    {
+        long now = _clock.ElapsedMilliseconds;
+        if (_captions == null || number <= 1 || _captions.Finished) _captions = new(_renderer, text, true, now);
+        _captions.BeginSentence(text, number, now);
+        _captionMemories = memories;
+        _captionStatus = null;
+        _speechStarted = true;
+        _captionLabel = ReplyLabel(true);
+        PresentCaption();
+    }
+
+    internal void SetSpeechProgress(string text, double fraction)
+    {
+        if (_hiding || _content.State != CapsuleState.Reply || _captions is not { Finished: false } captions ||
+            !double.IsFinite(fraction)) return;
+        int old = captions.Position;
+        captions.Progress(text, fraction, _clock.ElapsedMilliseconds);
+        if (_speechStarted && old == captions.Position && _content.Title == captions.Line && _content.Pages == captions.Count) return;
+        _speechStarted = true;
+        _captionStatus = null;
+        _captionLabel = ReplyLabel(true);
+        PresentCaption();
+    }
+
+    internal void FinishCaptions(string? status = null, string? fullText = null)
+    {
+        if (_hiding || _content.State != CapsuleState.Reply || _captions == null) return;
+        _captions.Finish(fullText, _clock.ElapsedMilliseconds, stopped: status != null);
+        _captionStatus = status;
+        _captionLabel = status ?? ReplyLabel(false);
+        PresentCaption();
+    }
+
+    private void PresentCaption(bool pinned = false)
+    {
+        if (_captions is not { } track) return;
+        UpdateContent(new(pinned ? CapsuleState.Listen : CapsuleState.Reply, track.Line, _captionLabel,
+            PinnedReply: pinned, Page: track.Position + 1, Pages: track.Count));
+    }
 
     internal void ShowNote(MemoryAnswer note) =>
         UpdateContent(new(CapsuleState.Reply, note.Title, note.Caption));
@@ -173,12 +258,13 @@ internal sealed class OverlayForm : Form
     }
 
     public void ShowPreviewReply() =>
-        UpdateContent(new(CapsuleState.Reply, "下午有雨，出门记得带伞。", "效果预览 · 点击结束"));
+        ShowReply("下午会有一场阵雨，出门记得带把伞。傍晚雨停后，适合出去散步。", false, status: "效果预览 · 点击结束");
 
     public void FadeOut() { _hiding = true; _hideAt = 0; }
 
     private void UpdateContent(CapsuleContent next, int duration = 0)
     {
+        if (next.Pages == 0) _captions = null;
         next = next with { TaskStatus = next.HasStop ? _task : null };
         bool appearing = !Visible || _hiding;
         _hideAt = duration > 0 ? _clock.ElapsedMilliseconds + duration : 0;
@@ -188,7 +274,8 @@ internal sealed class OverlayForm : Form
         _hot = false;
         if (appearing || next.State != _content.State) _changed = _clock.ElapsedMilliseconds;
         _content = next;
-        AccessibleName = next.Title + "，" + next.Caption + (_task == null ? "" : "，" + _task);
+        string sentence = _captions is { Finished: false, Sentence: > 0 } active ? $"，第 {active.Sentence} 句" : "";
+        AccessibleName = next.Title + "，" + next.Caption + sentence + (_task == null ? "" : "，" + _task);
         if (Offscreen || ScreenClipHidden) return;
         _renderer.SetContent(next);
         if (appearing)
@@ -224,6 +311,11 @@ internal sealed class OverlayForm : Form
     private void Advance()
     {
         long now = _clock.ElapsedMilliseconds;
+        if (!_hiding && _captions?.Tick(now) == true)
+        {
+            PresentCaption(_content.PinnedReply);
+            return;
+        }
         float dt = Math.Clamp((now - _tick) / 1000f, 0, .1f);
         _tick = now;
         if (_hideAt > 0 && now >= _hideAt) FadeOut();

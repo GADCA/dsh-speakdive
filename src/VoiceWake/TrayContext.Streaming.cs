@@ -94,6 +94,8 @@ internal sealed partial class TrayContext
                     _lastLookup = null;
                     _lastReply = chat.text!;
                     _lastSummary = DisplayReply(_lastReply);
+                    TrackReply(new() { text = chat.text, speechText = chat.speechText, speechParts = chat.speechParts,
+                        memoryCount = chat.memoryCount });
                     _replyEndConversation = chat.endConversation;
                     if (!chat.endConversation)
                         _repeatable = new() { text = chat.text, speechText = chat.speechText, speechParts = chat.speechParts };
@@ -104,8 +106,9 @@ internal sealed partial class TrayContext
                     _lastLookup = null;
                     _lastReply = chat.action;
                     _lastSummary = DisplayReply(_lastReply);
+                    TrackReply(null);
                 }
-                if (!_captioning) ShowAnswer(_lastSummary, true);
+                if (!_captioning) ShowAnswer(_lastSummary, false, "正在准备语音");
                 return;
             }
             if (chat.state == "done")

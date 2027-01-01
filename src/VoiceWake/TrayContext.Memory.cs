@@ -73,6 +73,10 @@ internal sealed partial class TrayContext
         _lastClipId = answer.ClipId;
         _lastReply = answer.Detail.Length > 0 ? answer.Detail : answer.Title;
         _lastSummary = answer.Title;
+        _lastAudio = null;
+        _playbackFailure = null;
+        _canCaption = false;
+        SetReaderStatus();
         _menu.Read.Enabled = true;
         _overlay.ShowNote(answer);
         _replySpeaking = true;
@@ -90,13 +94,13 @@ internal sealed partial class TrayContext
             _replyEpoch, _replyCts, "", null, privateSpeech: true);
     }
 
-    private void FinishNote(bool spoke)
+    private void FinishNote(bool spoke, string? failure = null)
     {
         var answer = _activeNote!;
         _activeNote = null;
         _lastActivity = Environment.TickCount64;
         _replyHold = _lastActivity + (PendingNote ? 20000 : spoke ? 1800 : 5000);
-        _overlay.ShowNote(answer);
+        _overlay.ShowNote(failure == null || PendingNote ? answer : answer with { Caption = failure });
         // Normal mode briefly reopens listening for the distinct memory confirmation.
         // No new wake is needed in hands-free mode and no task is interrupted.
         if (_desk.Active || _assistantWorking || _overlay.Offscreen || !(PendingNote || _continuous)) return;

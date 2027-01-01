@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -7,10 +8,9 @@ using NAudio.Wave;
 namespace VoiceWake;
 
 /// <summary>
-/// v19 — 语音助手回复的朗读：微软 Edge 神经语音 zh-CN-XiaoxiaoNeural（免费，无 Key）。
-/// DSH 的 voice-wake-bridge 在 turn/end 后写 data\voice-bridge\reply.json；TrayContext 轮询到新回复后
-/// 调 SpeakAsync：按句切分，第一句合成完就开始播，后面句子边播边合成（最多提前合成一句）。
-/// 合成由 scripts\edge_tts_helper.py（python 包 edge-tts）完成；不引入新的 C# 依赖。
+/// Use a verified bridge recording or render the missing sentence locally.
+/// Only ordinary, non-private replies may fall back to Edge. Never restart
+/// a reply to recover a missing sentence after earlier audio was delivered.
 /// </summary>
 internal sealed class ReplySpeaker
 {
@@ -23,6 +23,9 @@ internal sealed class ReplySpeaker
     private string _python;
     private bool _probed;
     internal Action<string?>? AudioStarted { get; set; }
+    internal Action<string, double>? AudioProgress { get; set; }
+    internal Func<string, byte[]> LocalVoice { get; init; } = MemorySpeech.Render;
+    internal Func<bool, IWavePlayer>? OutputFactory { get; init; }
 
     public ReplySpeaker(string voice, string rate, string helper, string cacheDir, string python, VoiceEngine? duplex = null)
     {
@@ -51,7 +54,7 @@ internal sealed class ReplySpeaker
             "Programs", "Python", "Python313", "python.exe"));
         cands.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".dsh", "dsh-runtimes", "dsh-primary-runtime", "dependencies", "python", "python.exe"));
-        foreach (var c in cands)
+        foreach (var c in cands.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
             if (c != "python" && c != "py" && !File.Exists(c)) continue;
@@ -77,42 +80,103 @@ internal sealed class ReplySpeaker
             using var p = Process.Start(psi);
             if (p == null) return false;
             using var stop = ct.Register(() => { try { p.Kill(true); } catch { } });
-            if (!p.WaitForExit(8000)) { try { p.Kill(); } catch { } return false; }
+            if (!p.WaitForExit(1200)) { try { p.Kill(true); } catch { } return false; }
             return p.ExitCode == 0;
         }
         catch { return false; }
     }
 
-    /// <summary>Speak the reply (blocking until all sentences have played). Throws on synthesis failure.</summary>
-    public async Task SpeakAsync(string text, CancellationToken ct = default)
+    public Task SpeakAsync(string text, CancellationToken ct = default) => SpeakTextAsync(text, false, ct);
+
+    // Keep personal notes out of the network path and disk cache, even when the
+    // desktop voice is missing, unresponsive or returns only silent samples.
+    internal Task SpeakMemoryAsync(string text, CancellationToken ct) => SpeakTextAsync(text, true, ct);
+
+    private Task SpeakTextAsync(string text, bool localOnly, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var sentences = SplitSentences(text);
-        if (sentences.Count == 0) return;
+        if (sentences.Count == 0) throw new SpeechOutputException("没有可播报的文字");
         var stream = new SpeechStream();
         stream.Publish(sentences.Select(s => new BridgeClient.SpeechPart { text = s }).ToArray(), true);
-        await SpeakStreamAsync(stream, ct).ConfigureAwait(false);
+        return SpeakStreamAsync(stream, ct, localOnly);
     }
 
-    internal Task SpeakStreamAsync(SpeechStream stream, CancellationToken ct) =>
-        stream.PlayAsync(
-            (part, token) => part.audioPath is { Length: > 0 } file && File.Exists(file)
-                ? Task.FromResult(file) : SynthAsync(part.text!, token),
-            (part, path, token) =>
-            {
-                if (_reference != null) _engine!.UpdateSpokenText(_reference, part.text!);
-                return PlayAsync(path, token, part.text);
-            }, ct);
+    internal Task SpeakStreamAsync(SpeechStream stream, CancellationToken ct, bool localOnly = false) =>
+        Task.Run(() => stream.PlayAsync<ReplyAudio>(
+            (part, token) => PrepareAsync(part.text!, part.audioPath, localOnly, token),
+            (part, audio, token) => PlayAsync(audio, part.text!, token), ct), ct);
 
-    /// <summary>Play a pre-synthesized PCM/WAV reply (used when the bridge had DeepSeek TTS ready first).</summary>
-    public Task PlayAudioFileAsync(string path, CancellationToken ct = default)
-        => PlayAsync(path, ct);
+    // A full WAV contains the whole spoken reply. If the bridge returned an
+    // empty, truncated or silent recording, split the backup voice by sentence.
+    public Task PlayAudioFileAsync(string path, string text, CancellationToken ct = default) =>
+        Task.Run(async () =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var audio = ReplyAudio.TryReadWave(path);
+            if (audio == null) await SpeakAsync(text, ct).ConfigureAwait(false);
+            else await PlayAsync(audio, text, ct).ConfigureAwait(false);
+        }, ct);
 
-    private async Task<string> SynthAsync(string sentence, CancellationToken ct)
+    private async Task<ReplyAudio> PrepareAsync(string text, string? path, bool localOnly, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!localOnly && path is { Length: > 0 } && ReplyAudio.TryReadWave(path) is { } wav) return wav;
+        try
+        {
+            var pcm = await Task.Run(() => LocalVoice(text), ct)
+                .WaitAsync(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            return ReplyAudio.Validate(pcm, new WaveFormat(22050, 16, 1));
+        }
+        catch (Exception ex)
+        {
+            ct.ThrowIfCancellationRequested();
+            Log.Warn("tts: Windows voice unavailable (" + ex.GetType().Name + ")");
+            if (localOnly) throw new SpeechOutputException("本机中文语音不可用");
+        }
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            var edge = await SynthAsync(text, deadline.Token).ConfigureAwait(false);
+            deadline.Token.ThrowIfCancellationRequested();
+            return edge;
+        }
+        catch (Exception ex)
+        {
+            ct.ThrowIfCancellationRequested();
+            Log.Warn("tts: Edge fallback failed (" + ex.GetType().Name + ")");
+            throw new SpeechOutputException("语音合成失败，请检查语音设置");
+        }
+    }
+
+    private async Task PlayAsync(ReplyAudio audio, string sentence, CancellationToken token)
+    {
+        if (_reference != null) _engine!.UpdateSpokenText(_reference, sentence);
+        try
+        {
+            await ReplyPlayback.PlayAsync(audio, _engine, _reference, OutputFactory,
+                () => AudioStarted?.Invoke(sentence), progress => AudioProgress?.Invoke(sentence, progress), token)
+                .ConfigureAwait(false);
+        }
+        finally { Array.Clear(audio.Pcm); }
+    }
+
+    private async Task<ReplyAudio> SynthAsync(string sentence, CancellationToken ct)
     {
         var key = ShortHash(_voice + "|" + _rate + "|" + sentence);
         var mp3 = Path.Combine(_cacheDir, key + ".mp3");
-        if (File.Exists(mp3) && new FileInfo(mp3).Length > 800) return mp3;
+        if (File.Exists(mp3))
+        {
+            try { return ReplyAudio.ReadMp3(mp3); }
+            catch (Exception ex)
+            {
+                Log.Warn("tts: rebuilding unreadable cache (" + ex.GetType().Name + ")");
+            }
+        }
 
+        if (!File.Exists(_helper)) throw new FileNotFoundException();
         if (!_probed)
         {
             _python = await Task.Run(() => FindPython(_python, ct), ct).ConfigureAwait(false);
@@ -129,8 +193,11 @@ internal sealed class ReplySpeaker
             await File.WriteAllTextAsync(txt, sentence, new UTF8Encoding(false), ct).ConfigureAwait(false);
             await RunHelperAsync(txt, output, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            File.Move(output, mp3, overwrite: true);
-            return mp3;
+            var audio = ReplyAudio.ReadMp3(output);
+            try { File.Move(output, mp3, overwrite: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { Log.Warn("tts: unable to cache fallback"); }
+            return audio;
         }
         finally
         {
@@ -159,85 +226,20 @@ internal sealed class ReplySpeaker
         psi.ArgumentList.Add("--out"); psi.ArgumentList.Add(mp3);
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("could not start python for edge-tts");
-        var errTask = proc.StandardError.ReadToEndAsync();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(25));
+        proc.BeginErrorReadLine();
+        proc.BeginOutputReadLine();
         try
         {
-            await proc.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             // Allow Windows to close the helper's temporary files before cleanup.
             try { proc.Kill(true); proc.WaitForExit(500); } catch { }
-            ct.ThrowIfCancellationRequested();
-            throw new TimeoutException("edge-tts synthesis timed out");
+            throw;
         }
-        var err = await errTask.ConfigureAwait(false);
         if (proc.ExitCode != 0 || !File.Exists(mp3) || new FileInfo(mp3).Length < 500)
-            throw new InvalidOperationException($"edge-tts failed (exit {proc.ExitCode}): {err.Trim()}");
-    }
-
-    private async Task PlayAsync(string mp3, CancellationToken ct, string? sentence = null)
-    {
-        ct.ThrowIfCancellationRequested();
-        using var reader = new AudioFileReader(mp3);
-        await PlayProviderAsync(reader, ct, sentence).ConfigureAwait(false);
-    }
-
-    // Personal notes must not use a network voice or persist in the TTS cache.
-    internal async Task SpeakMemoryAsync(string text, CancellationToken ct)
-    {
-        var pcm = await Task.Run(() => MemorySpeech.Render(text), ct)
-            .WaitAsync(TimeSpan.FromSeconds(6), ct).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        using var reader = new RawSourceWaveStream(new MemoryStream(pcm, false), new WaveFormat(22050, 16, 1));
-        await PlayProviderAsync(reader.ToSampleProvider().ToWaveProvider(), ct, null).ConfigureAwait(false);
-    }
-
-    private async Task PlayProviderAsync(IWaveProvider reader, CancellationToken ct, string? sentence)
-    {
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using (var output = new WaveOutEvent())
-        {
-            output.PlaybackStopped += (_, e) =>
-            {
-                if (e.Exception != null) tcs.TrySetException(e.Exception);
-                else tcs.TrySetResult(true);
-            };
-            if (_reference != null)
-            {
-                output.DesiredLatency = 120;
-                output.NumberOfBuffers = 3;
-                output.Init(_reference.Tap(reader));
-            }
-            else output.Init(reader);
-            var gate = new object();
-            void Play()
-            {
-                lock (gate)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    output.Play();
-                }
-            }
-            using (ct.Register(() =>
-            {
-                lock (gate) { try { output.Stop(); } catch { } }
-                tcs.TrySetCanceled(ct);
-            }))
-            {
-                if (_reference == null) Play();
-                else if (!await _engine!.StartPlaybackAsync(_reference, Play, ct).ConfigureAwait(false))
-                    throw new OperationCanceledException("Voice input superseded playback.", ct);
-                try
-                {
-                    AudioStarted?.Invoke(sentence);
-                    await tcs.Task.ConfigureAwait(false);
-                }
-                finally { if (_reference != null) _engine!.EndPlayback(_reference); }
-            }
-        }
+            throw new InvalidOperationException($"edge-tts failed (exit {proc.ExitCode})");
     }
 
     /// <summary>Split a reply into TTS-friendly sentences (keeps punctuation; merges tiny fragments).</summary>
@@ -267,18 +269,27 @@ internal sealed class ReplySpeaker
             else merged.Add(p);
         }
 
-        // if a sentence is very long, break at commas so first audio still comes quickly
+        // Dictated text often has no punctuation. Bound the first chunk even
+        // then, without cutting through an emoji or a combining character.
         var result = new List<string>();
         foreach (var p in merged)
         {
-            if (p.Length <= 70) { result.Add(p); continue; }
-            var cur = new StringBuilder();
-            foreach (var piece in Regex.Split(p, "(?<=[，,、])"))
+            const int target = 70;
+            if (p.Length <= target) { result.Add(p); continue; }
+            var offsets = StringInfo.ParseCombiningCharacters(p);
+            int start = 0;
+            while (offsets.Length - start > target + 4)
             {
-                if (cur.Length + piece.Length > 70 && cur.Length > 0) { result.Add(cur.ToString()); cur.Clear(); }
-                cur.Append(piece);
+                int end = start + target;
+                for (int i = end - 1; i > start + 20; i--)
+                {
+                    if (p[offsets[i]] is '，' or ',' or '、' or ' ' or '：')
+                    { end = i + 1; break; }
+                }
+                result.Add(p[offsets[start]..offsets[end]]);
+                start = end;
             }
-            if (cur.Length > 0) result.Add(cur.ToString());
+            result.Add(p[offsets[start]..]);
         }
         return result;
     }

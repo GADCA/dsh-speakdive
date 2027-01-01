@@ -16,7 +16,7 @@ internal static class CapsulePreview
         var size = CapsuleRenderer.CanvasSize(144, AppSettings.CompactScale, preview.Size);
         using var canvas = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
         var listen = new CapsuleContent(CapsuleState.Listen, "帮我打开浏览器，查一下天气", "正在听");
-        var work = new CapsuleContent(CapsuleState.Work, "正在查看天气预报", "第 2 步 · 正在查资料");
+        var work = new CapsuleContent(CapsuleState.Work, "正在查看天气预报", "正在查资料");
         var reply = new CapsuleContent(CapsuleState.Reply, "下午有雨，出门记得带伞。", "正在播报 · 点击查看全文");
         float[] levels = { .15f, .48f, .92f, .36f, .52f, .78f, .32f, .1f };
         void Frame(string name, CapsuleContent content, float t, float energy, bool settle = true)
@@ -41,8 +41,8 @@ internal static class CapsulePreview
         Frame("capsule-listen", listen, 0, .65f);
         Frame("capsule-duplex", new(CapsuleState.Listen, "月亮为什么有不同的形状？", "边聊边办 · 正在听",
             TaskStatus: "后台 · 第 2 步 · 正在整理资料"), .8f, .55f);
-        Frame("capsule-speaking", new(CapsuleState.Reply, "月亮本身并不会发光。", "第 2 句 · 点小球插话",
-            TaskStatus: "后台 · 第 2 步 · 正在整理资料"), 1.2f, 0);
+        Frame("capsule-speaking", new(CapsuleState.Reply, "月亮本身并不会发光。", "正在播报 · 点小球插话",
+            TaskStatus: "后台 · 第 2 步 · 正在整理资料", Page: 1, Pages: 3), 1.2f, 0);
         Frame("capsule-memory", new(CapsuleState.Reply, "我喜欢喝不加糖的乌龙茶", "说「确认记住」或「取消」"), 1.2f, 0);
         Frame("capsule-collection", new(CapsuleState.Reply, "车停在 B2 区 18 号", "说「确认收藏」或「取消」"), 1.2f, 0);
         Frame("capsule-personal", new(CapsuleState.Reply, "试试冷泡乌龙茶吧。", "参考了 1 条记忆 · 点小球插话"), 1.2f, 0);
@@ -79,8 +79,8 @@ internal static class CapsulePreview
             switch (++step)
             {
                 case 1: overlay.ShowWorking(2, "正在查资料", "正在查看天气预报"); break;
-                case 2: overlay.ShowPreviewReply(); break;
-                case 3: overlay.ShowNotice("预览结束", "未开启麦克风或操作电脑", 1500); break;
+                case 2: overlay.ShowPreviewReply(); timer.Interval = overlay.ReadingHoldMs; break;
+                case 3: overlay.ShowNotice("预览结束", "未开启麦克风或操作电脑", 1500); timer.Interval = 1800; break;
                 default: Application.ExitThread(); break;
             }
         };

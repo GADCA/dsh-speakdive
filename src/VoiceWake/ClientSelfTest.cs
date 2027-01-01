@@ -128,6 +128,8 @@ internal static class ClientSelfTest
             Check(CapsuleRenderer.CanvasSize(192, 100, new Size(640, 360)).Width == 640,
                 "fit a narrow monitor at large display scaling");
             ConversationDeskSelfTest.Run(Check);
+            CapsuleCaptionSelfTest.Run(Check);
+            ReplyAudioSelfTest.Run(Check);
             SpeechStreamSelfTest.Run(Check).GetAwaiter().GetResult();
             MemoryBookSelfTest.Run(Check);
             MemoryConversationSelfTest.Run(Check);

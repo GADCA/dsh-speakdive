@@ -9,7 +9,7 @@ namespace VoiceWake;
 internal enum CapsuleState { Listen, Transcribe, Submit, Work, Reply, Notice }
 
 internal readonly record struct CapsuleContent(CapsuleState State, string Title, string Caption, bool PinnedReply = false,
-    string? TaskStatus = null)
+    string? TaskStatus = null, int Page = 0, int Pages = 0)
 {
     public bool HasStop => State != CapsuleState.Notice;
     public bool IsListening => State == CapsuleState.Listen;
@@ -35,6 +35,8 @@ internal sealed class CapsuleRenderer : IDisposable
     private CapsuleContent _content;
     private string _line = "";
     private string _sub = "";
+    private string _count = "";
+    private float _countWidth, _lineWidth, _subWidth;
     public float DesiredWidth { get; private set; } = 300;
     public float CurrentWidth { get; set; } = 300;
 
@@ -77,6 +79,13 @@ internal sealed class CapsuleRenderer : IDisposable
         return dx * dx + (point.Y - Mid) * (point.Y - Mid) < Radius * Radius;
     }
 
+    internal CapsuleCaptions.Page[] CaptionPages(string text)
+    {
+        using var g = Graphics.FromImage(_measure);
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        return CapsuleCaptions.Wrap(text, s => g.MeasureString(s, _title, 10000, _format).Width <= Width - 66 - 140);
+    }
+
     public void SetContent(CapsuleContent content)
     {
         _content = content;
@@ -85,8 +94,13 @@ internal sealed class CapsuleRenderer : IDisposable
         float Measure(string s, Font f) => g.MeasureString(s, f, 10000, _format).Width;
         float inset = content.HasStop ? 132 : 96;
         float subInset = content.IsListening ? 43 : 0;
-        float space = Math.Max(Measure(content.Title, _title), Measure(content.Caption, _caption) + subInset);
-        DesiredWidth = Math.Clamp(MathF.Ceiling(space) + inset + 6, content.IsListening ? 310 : 274, Width - 66);
+        _lineWidth = Measure(content.Title, _title);
+        _subWidth = Measure(content.Caption, _caption);
+        float space = Math.Max(_lineWidth, _subWidth + subInset);
+        DesiredWidth = content.Pages > 1 ? Width - 66 :
+            Math.Clamp(MathF.Ceiling(space) + inset + 6, content.IsListening ? 310 : 274, Width - 66);
+        _count = content.Pages > 1 ? $"{content.Page} / {content.Pages}" : "";
+        _countWidth = _count == "" ? 0 : Measure(_count, _caption) + 4;
         float maxText = DesiredWidth - inset;
         _line = content.Title;
         _sub = content.Caption;
@@ -131,12 +145,38 @@ internal sealed class CapsuleRenderer : IDisposable
         float y = Mid + (1 - reveal) * 3;
         using var ink = new SolidBrush(Color.FromArgb((int)(255 * reveal), 20, 43, 77));
         using var muted = new SolidBrush(Color.FromArgb((int)(255 * reveal), 65, 94, 131));
-        g.DrawString(_line, _title, ink, new RectangleF(x, y - 23, space, 26), _format);
+        if (_content.Pages > 0)
+        {
+            // A page can arrive while the capsule is expanding from a shorter
+            // state. Fit this one frame without adding an ellipsis or clipping.
+            var state = g.Save();
+            g.TranslateTransform(x, y - 23);
+            g.ScaleTransform(Math.Min(1, space / Math.Max(1, _lineWidth + 3)), 1);
+            g.DrawString(_line, _title, ink, new RectangleF(0, 0, _lineWidth + 12, 26), _format);
+            g.Restore(state);
+        }
+        else g.DrawString(_line, _title, ink, new RectangleF(x, y - 23, space, 26), _format);
         if (_content.IsListening)
         {
             DrawLevels(g, levels, x, y + 13, reveal);
             x += 43;
             space -= 43;
+        }
+        if (_countWidth > 0 && space > _countWidth + 48)
+        {
+            float right = x + space - 5;
+            g.DrawString(_count, _caption, muted, new RectangleF(right - _countWidth, y + 3, _countWidth + 7, 20), _format);
+            float bar = space > 272 && space - _countWidth - _subWidth >= 64 ? 36 : 0;
+            if (bar != 0)
+            {
+                float leftEdge = right - _countWidth - 10 - bar;
+                using var track = new Pen(Color.FromArgb((int)(255 * reveal), 215, 228, 247), 2.6f)
+                    { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                g.DrawLine(track, leftEdge, y + 13, leftEdge + bar, y + 13);
+                track.Color = Color.FromArgb((int)(255 * reveal), 55, 128, 245);
+                g.DrawLine(track, leftEdge, y + 13, leftEdge + bar * _content.Page / _content.Pages, y + 13);
+            }
+            space -= _countWidth + (bar == 0 ? 13 : 22) + bar;
         }
         g.DrawString(_sub, _caption, muted, new RectangleF(x, y + 3, space, 20), _format);
         if (_content.HasStop) DrawButton(g, hot);

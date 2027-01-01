@@ -542,6 +542,18 @@ public sealed partial class VoiceEngine : IDisposable
         }
     }
 
+    // Explicit replay may take back an empty follow-up, never a question already in progress.
+    internal bool TryLeaveIdleFollowUp()
+    {
+        lock (_gate)
+        {
+            if (_disposed || _state != EngineState.Woken || !_followUp || _speechStartedAt != default ||
+                _lastPartialText.Length != 0 || MeetingOwnsInput) return false;
+            CancelListening();
+            return true;
+        }
+    }
+
     /// <summary>Start listening after a reply, without requiring another wake word.</summary>
     public bool BeginFollowUp(int waitMs = 0)
     {
