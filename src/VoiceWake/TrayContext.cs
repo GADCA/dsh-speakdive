@@ -83,6 +83,8 @@ internal sealed partial class TrayContext : ApplicationContext
         _menu.Memories.Click += (_, _) => ShowMemory();
         _menu.Library.Click += (_, _) => OpenLibrary();
         _menu.Today.Click += (_, _) => OpenLibrary(query: ClipAgenda.TodayView);
+        _menu.Meeting.Click += (_, _) => OpenLibrary(LibraryCommand.Meeting);
+        _menu.Early.Click += (_, _) => SetEarlyMeetings(_menu.Early.Checked);
         _menu.Preview.Click += (_, _) => Preview();
         _menu.Share.Checked = !_settings.YieldToOtherMicApps;
         _menu.Share.Click += (_, _) => _engine.SetYieldToOtherMicApps(!_menu.Share.Checked);
@@ -91,7 +93,10 @@ internal sealed partial class TrayContext : ApplicationContext
         _menu.Quit.Click += (_, _) => ExitApp();
         _menu.Opening += (_, _) =>
         {
-            _menu.Stop.Available = _overlay.HasAction || _assistantWorking || _continuous || _replySpeaking;
+            _menu.Early.Checked = Library.EarlyMeetings;
+            _menu.Start.Enabled = _menu.Duplex.Enabled = _menu.Pause.Enabled = _menu.Preview.Enabled =
+                _menu.Share.Enabled = _menu.Continuous.Enabled = _meetingPad == null;
+            _menu.Stop.Available = _meetingPad == null && (_overlay.HasAction || _assistantWorking || _continuous || _replySpeaking);
             _menu.Stop.Text = _assistantWorking ? "取消后台任务" : _replySpeaking ? "停止播报" : "停止本轮";
             _menu.Duplex.Checked = _desk.Active;
             _menu.Duplex.Text = _desk.Active ? "结束边聊边办" : "边聊边办";
@@ -138,11 +143,12 @@ internal sealed partial class TrayContext : ApplicationContext
     private void InputUi(Action action)
     {
         long generation = _engine.ListeningGeneration;
-        Ui(() => { if (generation == _engine.ListeningGeneration) action(); });
+        Ui(() => { if (_meetingPad == null && generation == _engine.ListeningGeneration) action(); });
     }
 
     private void ListenNow()
     {
+        if (_meetingPad != null) { _meetingPad.Activate(); return; }
         if (_engine.UserPaused) { _overlay.ShowNotice("监听已暂停", "请先从托盘恢复监听"); return; }
         if (!_engine.BeginManualListening() && !_overlay.HasAction) _overlay.ShowNotice("麦克风暂不可用", "请检查输入设备");
     }
@@ -297,6 +303,7 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void OnFinalText(string text, bool handsFree = false)
     {
+        if (_meetingPad != null) return;
         _previewing = false;
         ++_previewId;
         ApplyListeningMute(EngineState.Showing, false);
@@ -610,6 +617,7 @@ internal sealed partial class TrayContext : ApplicationContext
     {
         string s = _state switch
         {
+            _ when _meetingPad != null => _meetingPad.StatusText,
             EngineState.Paused => "已暂停监听",
             EngineState.Error => "麦克风或模型不可用",
             EngineState.Yielding => "等待麦克风空闲",
@@ -627,6 +635,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _menu.Pause.Text = _engine.UserPaused ? "恢复监听" : "暂停监听";
         var color = _state switch
         {
+            _ when _meetingPad is { Active: true } => Color.FromArgb(21, 101, 225),
             EngineState.Paused or EngineState.Yielding => Color.SlateGray,
             EngineState.Woken or EngineState.Recognizing => Color.FromArgb(1, 152, 170),
             EngineState.Error => Color.FromArgb(216, 75, 70),
@@ -714,6 +723,7 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void ExitApp()
     {
+        if (_meetingPad != null) { _meetingPad.Activate(); return; }
         if (ScreenClipBusy) { _quitAfterSelection = true; CancelScreenClip(); return; }
         if (_libraryWindow is { Busy: true } editing) { editing.Present(); return; }
         if (_preferences is { Enabled: false } || _libraryWindow is { Enabled: false }) return;

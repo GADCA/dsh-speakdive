@@ -9,14 +9,17 @@ internal sealed class ClipReminders(string directory)
 {
     private readonly string _ledger = Path.Combine(Path.GetDirectoryName(directory)!, "library-reminders.json");
     private Dictionary<string, long>? _seen;
-    private Dictionary<string, DateTimeOffset> _pending = [];
     private string[] _alert = [];
     internal string? FirstAlertId => _alert.Length == 0 ? null : _alert[0][..32];
+    internal Clip? Ahead { get; private set; }
     private readonly ClipLibrary _source = new(directory);
+
+    private static string Occurrence(Clip item) => item.Id + "-" + item.Due!.Value.UtcTicks;
 
     internal int CountDue(DateTimeOffset now)
     {
         _alert = [];
+        Ahead = null;
         if (!Directory.Exists(directory)) return 0;
         if (_seen == null)
         {
@@ -24,17 +27,35 @@ internal sealed class ClipReminders(string directory)
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
             _seen ??= [];
         }
-        _pending = _source.ReadScheduled(now).ToDictionary(c => c.Id + "-" + c.Due!.Value.UtcTicks, c => c.Due!.Value);
+        var scheduled = _source.ReadScheduled(now);
+        var pending = scheduled.ToDictionary(Occurrence, c => c.Due!.Value);
+        if (_source.EarlyMeetings)
+        {
+            // A repeating item may still have an overdue occurrence. Project
+            // the next one only for the preview, leaving the due alert intact.
+            Ahead = ClipAgenda.Upcoming(scheduled.Where(MeetingPlan.IsMeeting), now)
+                .FirstOrDefault(c => c.Due > now && c.Due - now <= TimeSpan.FromMinutes(15) &&
+                    !_seen.ContainsKey("pre-" + Occurrence(c)));
+        }
         if (_source.SkippedCount == 0)
         {
             bool changed = false;
-            foreach (var key in _seen.Keys.Where(k => !_pending.ContainsKey(k)).ToArray())
+            foreach (var key in _seen.Keys.Where(k => k.StartsWith("pre-", StringComparison.Ordinal)
+                ? _seen[k] <= now.UtcTicks : !pending.ContainsKey(k)).ToArray())
                 changed |= _seen.Remove(key);
             if (changed) Persist();
         }
-        _alert = _pending.Where(p => p.Value <= now && _seen.GetValueOrDefault(p.Key) <= now.UtcTicks)
+        _alert = pending.Where(p => p.Value <= now && _seen.GetValueOrDefault(p.Key) <= now.UtcTicks)
             .Select(p => p.Key).ToArray();
         return _alert.Length;
+    }
+
+    internal void MarkAhead()
+    {
+        if (_seen == null || Ahead == null) return;
+        // Expire at the actual meeting time even if a recurring item still
+        // points at the previous day or the user temporarily disables previews.
+        if (_seen.TryAdd("pre-" + Occurrence(Ahead), Ahead.Due!.Value.UtcTicks)) Persist();
     }
 
     internal void Dismiss(DateTimeOffset now, bool postpone, int minutes = 10)
@@ -70,12 +91,14 @@ internal sealed class ReminderForm : ModernWindow
     internal bool Postpone { get; private set; }
     internal int DelayMinutes { get; private set; } = 10;
     internal int Count { get; }
+    internal bool IsAhead { get; }
     internal bool View { get; private set; }
     protected override bool ShowWithoutActivation => true;
 
-    internal ReminderForm(int count) : base(false, 66, radius: 19)
+    internal ReminderForm(int count, DateTimeOffset? ahead = null) : base(false, 66, radius: 19)
     {
         Count = count;
+        IsAhead = ahead.HasValue;
         SuspendLayout();
         Text = "随手记 · SpeakDive";
         AutoScaleDimensions = new(96, 96);
@@ -86,16 +109,17 @@ internal sealed class ReminderForm : ModernWindow
         ClientSize = new(336, 137);
         BackColor = Surface;
         var mark = new LibraryMark(true) { Bounds = new(19, 16, 45, 45), AccessibleName = "提醒" };
-        var label = Caption($"{count} 项待办已到期", 12.4f, true);
+        var label = Caption(ahead is { } due ? $"会议将在 {due.LocalDateTime:HH:mm} 开始" : $"{count} 项待办已到期", 12.4f, true);
         label.AutoSize = false;
         label.TextAlign = ContentAlignment.MiddleLeft;
         label.Bounds = new(76, 14, 211, 47);
-        var later = new LibraryAction("10 分钟后", "\uE823") { Bounds = new(19, 79, 144, 39) };
-        var open = new LibraryAction("查看待办", style: ActionStyle.Primary) { Bounds = new(173, 79, 144, 39) };
+        var later = new LibraryAction(IsAhead ? "知道了" : "10 分钟后", IsAhead ? "" : "\uE823") { Bounds = new(19, 79, 144, 39) };
+        var open = new LibraryAction(IsAhead ? "会前准备" : "查看待办", style: ActionStyle.Primary) { Bounds = new(173, 79, 144, 39) };
         later.Click += (_, _) => Snooze(10);
         open.Click += (_, _) => { View = true; Close(); };
         Controls.AddRange([mark, label, later, open]);
         AcceptButton = open;
+        if (IsAhead) CancelButton = later;
         ResumeLayout(true);
         Load += (_, _) =>
         {
@@ -109,8 +133,11 @@ internal sealed class ReminderForm : ModernWindow
 
     internal void Snooze(int minutes)
     {
-        DelayMinutes = minutes;
-        Postpone = true;
+        if (!IsAhead)
+        {
+            DelayMinutes = minutes;
+            Postpone = true;
+        }
         Close();
     }
 

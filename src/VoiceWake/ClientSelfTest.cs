@@ -135,6 +135,9 @@ internal static class ClientSelfTest
             ClipImportSelfTest.Run(Check);
             ClipConversationSelfTest.Run(Check);
             ClipAgendaSelfTest.Run(Check);
+            MeetingNotesSelfTest.Run(Check);
+            MeetingWorkflowSelfTest.Run(Check);
+            MeetingTranscriptionSelfTest.Run(Check);
             ScreenClipSelfTest.Run(Check);
             Check(DialogueClientSelfTest.Run() == 0, "independent dialogue mailbox");
             Console.WriteLine($"client: {passed} passed");

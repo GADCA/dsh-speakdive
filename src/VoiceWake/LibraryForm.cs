@@ -11,6 +11,7 @@ internal sealed partial class LibraryForm : ModernWindow
     private readonly Action<Clip[], string> _ask;
     internal Action<Clip>? Promote { get; set; }
     internal event Action? CaptureRequested;
+    internal event Action<string>? MeetingRequested;
     internal bool Busy => _reading != null || _editor != null;
     private readonly ToolTip _tips = new() { ShowAlways = true };
     private readonly Panel _side = new() { BackColor = LibraryUi.Canvas };
@@ -29,7 +30,8 @@ internal sealed partial class LibraryForm : ModernWindow
         AccessibleName = "搜索收藏", ForeColor = Ink, BackColor = LibraryUi.Canvas
     };
     private readonly LibraryAction _clear = new("", "\uE711", ActionStyle.Plain) { ForeColor = Muted, Visible = false };
-    private readonly LibraryAction _capture = new("截图", "\uE722", ActionStyle.Plain), _paste = new("粘贴", "\uE77F", ActionStyle.Plain), _import = new("导入", "\uE8B7", ActionStyle.Plain),
+    private readonly LibraryAction _meeting = new("会议", "\uE720", ActionStyle.Tint),
+        _capture = new("截图", "\uE722", ActionStyle.Plain), _paste = new("粘贴", "\uE77F", ActionStyle.Plain), _import = new("导入", "\uE8B7", ActionStyle.Plain),
         _askAll = new("问收藏", "\uE8F2", ActionStyle.Tint), _new = new("速记", "\uE710", ActionStyle.Primary),
         _cancelImport = new("取消", "\uE711", ActionStyle.Plain), _refresh = new("", "\uE72C", ActionStyle.Plain) { ForeColor = Muted };
     private readonly Panel _topLine = new() { BackColor = LibraryUi.Hairline }, _split = new() { BackColor = LibraryUi.Hairline };
@@ -132,6 +134,8 @@ internal sealed partial class LibraryForm : ModernWindow
             if (e.Button == MouseButtons.Left && _list.IndexFromPoint(e.Location) >= 0) EditSelection();
         };
         Tip(_capture, "截图收藏   Ctrl+Shift+S");
+        Tip(_meeting, "新建会议笔记   Ctrl+Shift+M");
+        _meeting.Click += (_, _) => RequestMeeting();
         Tip(_paste, "粘贴文字、图片或文件   Ctrl+V");
         Tip(_import, "导入单个文件或图片   Ctrl+I");
         Tip(_cancelImport, "取消提取文字   Esc");
@@ -146,7 +150,7 @@ internal sealed partial class LibraryForm : ModernWindow
         _status.AutoSize = false;
         _status.AutoEllipsis = true;
         _status.TextAlign = ContentAlignment.MiddleLeft;
-        Controls.AddRange([_searchBox, _capture, _paste, _import, _cancelImport, _askAll, _new, _side, _topLine, _split, _scope, _count,
+        Controls.AddRange([_searchBox, _meeting, _capture, _paste, _import, _cancelImport, _askAll, _new, _side, _topLine, _split, _scope, _count,
             _refresh, _switchDay, _gallery, _noResults, _status, _undo]);
         BuildPreview();
         AllowDrop = true;
@@ -196,7 +200,7 @@ internal sealed partial class LibraryForm : ModernWindow
     {
         if (WindowState == FormWindowState.Minimized || ClientSize.Width < D(500)) return;
         int w = ClientSize.Width, h = ClientSize.Height;
-        bool slim = w < D(928);
+        bool slim = w < D(948);
         int side = D(slim ? 167 : 191), pad = D(slim ? 12 : 19), top = D(64);
         _side.SetBounds(0, 0, side, h);
         _logo.SetBounds(D(17), D(15), D(34), D(34));
@@ -216,13 +220,13 @@ internal sealed partial class LibraryForm : ModernWindow
         _personal.SetBounds(D(10), h - lh - D(9), side - D(20), lh - D(2));
 
         int x = w - D(134), buttonH = D(36);
-        foreach (var button in new[] { _new, _import, _paste, _capture })
+        foreach (var button in new[] { _new, _meeting, _import, _paste, _capture })
         {
             int bw = button == _new ? D(82) : D(slim ? 37 : 72);
             button.Compact = slim && button != _new;
             x -= bw;
             button.SetBounds(x, (top - buttonH) / 2, bw, buttonH);
-            x -= button == _new ? D(10) : D(3);
+            x -= button == _new || button == _meeting ? D(8) : D(3);
         }
         _cancelImport.Bounds = _import.Bounds;
         int listW = Math.Clamp((w - side) * 39 / 100, D(246), D(388));
@@ -311,12 +315,14 @@ internal sealed partial class LibraryForm : ModernWindow
         var query = Query;
         var matches = FilterByQuery(_clips, query);
         var agenda = ClipAgenda.Today(matches, DateTimeOffset.Now);
+        if (_tab == Prepare && !_clips.Any(c => c.Id == _focusSource && MeetingPlan.IsMeeting(c))) _tab = All;
         foreach (var tab in _tabs)
             tab.UpdateTab(_tab, tab.Key == Today ? agenda.Length : matches.Count(c => Matches(c, tab.Key)));
         _filtered = _tab switch
         {
             Today => agenda,
             Tomorrow => ClipAgenda.Tomorrow(matches, DateTimeOffset.Now),
+            Prepare or Results => MeetingRows(matches),
             _ => matches.Where(c => Matches(c, _tab)).ToArray()
         };
         if (_tab == Tasks && query.Length == 0)
@@ -367,25 +373,31 @@ internal sealed partial class LibraryForm : ModernWindow
         _tips.SetToolTip(_status, _status.Text);
     }
 
-    internal void NewDraft(Clip draft)
+    internal void NewDraft(Clip draft, bool review = false)
     {
         if (_editor != null) { _editor.Activate(); return; }
         if (!Visible || WindowState == FormWindowState.Minimized) Present();
-        using var editor = new LibraryEditor(_library, draft);
+        using var editor = new LibraryEditor(_library, draft, review);
         _editor = editor;
         _capture.Enabled = false;
         try
         {
             if (editor.ShowDialog(this) != DialogResult.OK || editor.Saved is not { } saved) return;
-            if (draft.Id.Length == 0 || !Matches(saved, _tab) || FilterByQuery([saved], Query).Length == 0)
+            if (draft.Id.Length == 0 || (_tab is not (Results or Prepare) && !Matches(saved, _tab)) || FilterByQuery([saved], Query).Length == 0)
             {
                 _tab = All;
                 _search.Clear();
             }
             Reload(saved.Id);
+            if (_tab is Results or Prepare && !_filtered.Any(c => c.Id == saved.Id))
+            {
+                _tab = All;
+                ApplyFilter(saved.Id);
+            }
             Status("已保存到本机");
         }
         finally { _editor = null; if (!IsDisposed) _capture.Enabled = true; }
+        if (review && !IsDisposed && editor.Saved is { } note) ReviewNote(note);
     }
 
     private void EditSelection() { if (!Busy && _list.Current is { } clip) NewDraft(Original(clip)); }
@@ -443,6 +455,7 @@ internal sealed partial class LibraryForm : ModernWindow
     {
         if (Busy || _list.Current is not { } clip) return;
         string effect = clip.Repeat == null ? "删除后无法恢复。" : "这会同时取消此项今后的所有重复提醒，删除后无法恢复。";
+        if (_clips.Any(c => c.Link?.SourceId == clip.Id)) effect += "\n关联的待办会保留，但无法再查看出处。";
         if (MessageBox.Show(this, $"确定删除「{clip.Title}」吗？\n{effect}",
             "删除收藏", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         try { _library.Delete(clip); }
@@ -497,7 +510,7 @@ internal sealed partial class LibraryForm : ModernWindow
         _cancelImport.Visible = !ready;
         _import.Visible = ready;
         _askAll.Enabled = ready && _filtered.Length > 0;
-        foreach (Button button in new Button[] { _capture, _paste, _new, _personal, _single, _promote, _edit, _delete, _pin, _finish, _start })
+        foreach (Button button in new Button[] { _capture, _paste, _new, _meeting, _review, _personal, _single, _promote, _edit, _delete, _pin, _finish, _start })
             button.Enabled = ready;
         Status();
     }
@@ -528,6 +541,7 @@ internal sealed partial class LibraryForm : ModernWindow
             case Keys.Control | Keys.V when !_search.Focused: _paste.PerformClick(); return true;
             case Keys.Control | Keys.N: _new.PerformClick(); return true;
             case Keys.Control | Keys.Shift | Keys.S: _capture.PerformClick(); return true;
+            case Keys.Control | Keys.Shift | Keys.M: _meeting.PerformClick(); return true;
             case Keys.Control | Keys.I when !Busy: _import.PerformClick(); return true;
             case Keys.F5: RefreshLibrary(); return true;
             case Keys.Escape when _reading != null: _reading.Cancel(); return true;

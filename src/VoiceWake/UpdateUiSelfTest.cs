@@ -56,6 +56,8 @@ internal static class UpdateUiSelfTest
             MemoryUiSelfTest.Run();
             LibraryUiSelfTest.Run();
             LibraryRepeatUiSelfTest.Run();
+            MeetingReviewUiSelfTest.Run();
+            MeetingPad.SelfTest();
             LibraryAskForm.SelfTest();
             var release = new Releases();
             using var http = new HttpClient(release);

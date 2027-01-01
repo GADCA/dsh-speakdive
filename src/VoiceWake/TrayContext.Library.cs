@@ -11,7 +11,9 @@ internal sealed partial class TrayContext
 
     private void OpenLibrary(LibraryCommand command = LibraryCommand.Open, string query = "", string? id = null)
     {
-        if (command == LibraryCommand.Screen) { StartScreenClip(); return; }
+        if (_meetingPad != null) { _meetingPad.Activate(); return; }
+        if (command is LibraryCommand.Screen or LibraryCommand.ScreenReview)
+        { StartScreenClip(command == LibraryCommand.ScreenReview); return; }
         if (ScreenClipBusy) return;
         if (_libraryWindow is { Enabled: false } || _preferences is { Enabled: false })
         {
@@ -23,7 +25,8 @@ internal sealed partial class TrayContext
             if (_libraryWindow == null || _libraryWindow.IsDisposed)
             {
                 var form = new LibraryForm(Library, ShowMemory, AskLibrary);
-                form.CaptureRequested += StartScreenClip;
+                form.CaptureRequested += () => StartScreenClip();
+                form.MeetingRequested += title => OpenMeeting(form, title);
                 form.Promote = item =>
                 {
                     ShowPreferences();
@@ -37,6 +40,8 @@ internal sealed partial class TrayContext
             if (window.Busy) return;
             switch (command)
             {
+                case LibraryCommand.Meeting: window.RequestMeeting(); break;
+                case LibraryCommand.Prepare: window.PrepareMeeting(id); break;
                 case LibraryCommand.New: window.NewDraft(ClipLibrary.Draft("", "速记")); break;
                 case LibraryCommand.Paste: window.PasteClip(); break;
                 case LibraryCommand.LastReply:
@@ -53,11 +58,11 @@ internal sealed partial class TrayContext
         }
     }
 
-    private void ReviewScreenClip(Clip draft)
+    private void ReviewScreenClip(Clip draft, bool review)
     {
         if (_exiting) return;
         OpenLibrary();
-        _libraryWindow?.NewDraft(draft);
+        _libraryWindow?.NewDraft(draft, review);
     }
 
     private void AskLibrary(Clip[] scope, string query)
@@ -77,7 +82,7 @@ internal sealed partial class TrayContext
             @"(?<all>都|全部)?(?<delay>10分钟|十分钟|半小时|半个小时|三十分钟|30分钟|一小时|一个小时|1小时|1个小时|60分钟)(?:之|以)?后再提醒我(?:一下)?$");
         if (!match.Success) return null;
         static ClipTurn Reply(string message) => new(new(message, "随手记", message));
-        if (_reminder is not { Visible: true } notice)
+        if (_reminder is not { Visible: true, IsAhead: false } notice)
             return Reply("当前没有弹出的提醒。");
         if (notice.Count > 1 && !match.Groups["all"].Success)
             return Reply($"有 {notice.Count} 项提醒。可说「全部半小时后再提醒我」。");
@@ -97,21 +102,29 @@ internal sealed partial class TrayContext
         var schedule = new ClipReminders(LibraryPath);
         timer.Tick += async (_, _) =>
         {
-            if (_reminder != null || _exiting || ScreenClipBusy) return;
+            if (_reminder != null || _exiting || ScreenClipBusy || _meetingPad != null) return;
             timer.Stop();
             try
             {
                 int count = await Task.Run(() => schedule.CountDue(DateTimeOffset.Now));
-                if (count == 0 || _exiting || ScreenClipBusy) return;
-                var notice = _reminder = new ReminderForm(count);
-                string? first = schedule.FirstAlertId;
+                if (_exiting || ScreenClipBusy || _meetingPad != null) return;
+                var ahead = count == 0 ? schedule.Ahead : null;
+                if (count == 0 && (ahead == null || ahead.Due <= DateTimeOffset.Now || !Library.EarlyMeetings ||
+                    _inputBusy || _replySpeaking || _libraryWindow is { Enabled: false } or { Busy: true })) return;
+                var notice = _reminder = new ReminderForm(count, ahead?.Due);
+                string? first = ahead?.Id ?? schedule.FirstAlertId;
                 notice.FormClosed += (_, _) =>
                 {
                     _reminder = null;
-                    schedule.Dismiss(DateTimeOffset.Now, notice.Postpone, notice.DelayMinutes);
-                    if (notice.View && !_exiting) Ui(() => OpenLibrary(query: "未完成待办", id: first));
+                    if (ahead == null) schedule.Dismiss(DateTimeOffset.Now, notice.Postpone, notice.DelayMinutes);
+                    if (notice.View && !_exiting) Ui(() =>
+                    {
+                        if (ahead != null) OpenLibrary(LibraryCommand.Prepare, id: first);
+                        else OpenLibrary(query: "未完成待办", id: first);
+                    });
                 };
                 notice.Show();
+                if (ahead != null) schedule.MarkAhead();
                 Program.EnsureVisible(notice, false);
             }
             catch (Exception ex) { Log.Warn("local reminders: " + ex.GetType().Name); }

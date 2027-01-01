@@ -12,11 +12,12 @@ internal sealed partial class TrayContext
     private long _lastActivity, _replyHold, _announceAfter, _refreshStandby;
     private bool _showStandby;
     private bool _inputBusy => _engine.State is EngineState.Woken or EngineState.Recognizing;
-    private bool _canPresent => !_engine.UserPaused && !_inputBusy && !_previewing && !_replySpeaking &&
+    private bool _canPresent => _meetingPad == null && !_engine.UserPaused && !_inputBusy && !_previewing && !_replySpeaking &&
         _engine.State is EngineState.Listening or EngineState.Showing;
 
     private void StartChat(bool fromWake = false)
     {
+        if (_meetingPad != null) { _meetingPad.Activate(); return; }
         if (_engine.UserPaused || _engine.State is EngineState.Error or EngineState.Yielding or EngineState.Starting)
         {
             _overlay.ShowNotice("暂时无法边聊边办", "请先恢复监听并检查麦克风");

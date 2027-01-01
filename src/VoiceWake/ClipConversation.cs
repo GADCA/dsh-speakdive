@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace VoiceWake;
 
-internal enum LibraryCommand { None, Open, New, Paste, LastReply, Ask, Screen }
+internal enum LibraryCommand { None, Open, New, Paste, LastReply, Ask, Screen, Meeting, Prepare, ScreenReview }
 internal sealed record ClipTurn(MemoryAnswer? Answer = null, LibraryCommand Command = LibraryCommand.None, string Query = "");
 
 // Only an explicit instruction from the user creates a draft. Quoted material,
@@ -70,6 +70,13 @@ internal sealed partial class ClipConversation(ClipLibrary library)
             if (draft != null && key is "取消" or "不用了" or "取消收藏" or "取消提醒" or "算了" or "不记了" or "不要记了" or
                 "确认执行" or "确认排队" or "确认提交" or "确认记住" or "确认修改" or "确认删除")
                 return Notice("已取消，没有收藏。");
+
+            if (Regex.IsMatch(key, Prefix + @"(?:(?:打开|新建|启动|开始|创建|记一下|记)?(?:会议笔记|会议纪要|会议记录|会议转写|记录会议|转写会议)|开会记笔记|记录这次会议)(?:吧)?$"))
+                return new(Command: LibraryCommand.Meeting);
+            if (Regex.IsMatch(key, Prefix + @"(?:(?:打开|查看|进入)?会前准备|准备(?:一下)?(?:下(?:一)?[次场]|今天的|接下来的)(?:会议|组会|例会|周会)|下(?:一)?场会议有什么要准备的?)$"))
+                return new(Command: LibraryCommand.Prepare);
+            if (Regex.IsMatch(key, Prefix + @"(?:整理|提取|总结)(?:一下)?(?:屏幕上(?:的|这段)?|这段|这份|当前屏幕的)(?:会议记录|会议纪要|会议笔记|待办事项|待办|行动项)(?:吧)?$"))
+                return new(Command: LibraryCommand.ScreenReview);
 
             if (Agenda(key, brief, tick) is { } agenda) return agenda;
 

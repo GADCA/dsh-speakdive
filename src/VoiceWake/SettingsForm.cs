@@ -173,6 +173,9 @@ internal sealed class SettingsForm : Form
         {
             using var guide = new ReplyForm(
                 "「帮我记住这个」\n框选屏幕上的文字，核对后手动保存。按 Esc 取消。\n\n" +
+                "「打开会议笔记」\n可以输入、粘贴或在所有人同意后开启本机转写。保存后可核对结论、勾选待办。\n\n" +
+                "「整理屏幕上的待办」\n框选一段文字，校对保存后进入整理页。\n\n" +
+                "「打开会前准备」\n查看下一场会议的相关笔记和待办。可在托盘「更多」开启会前 15 分钟提醒。\n\n" +
                 "「我平时喜欢喝红茶」\n开启「主动建议」后，会询问是否记住偏好。明确说「记住」始终可用。个人记忆以明文保存在本机。\n\n" +
                 "「记住，我住在东区，有效到本月底」\n过期后不再用于回答，原文保留在记忆库中。\n\n" +
                 "「随手记，车停在 B2 区 18 号」\n核对后说「确认收藏」。下次问「我的车停在哪里」。\n\n" +
@@ -194,7 +197,7 @@ internal sealed class SettingsForm : Form
         };
         library.Click += (_, _) => LibraryRequested?.Invoke();
         memoryHost.Controls.AddRange([_memory, label, references, how, library, suggestLabel, suggestions]);
-        _search.Add("随手记", "知识库 收藏 资料 导入 文件 问答 截图 速记 提醒 待办 今日安排 今天 日程 循环 重复", _memoryTab, library);
+        _search.Add("随手记", "知识库 收藏 资料 导入 文件 问答 截图 速记 提醒 待办 今日安排 今天 日程 循环 重复 会议笔记 转写 会议纪要 整理笔记 会前准备", _memoryTab, library);
         references.Click += (_, _) =>
         {
             try { MemoryLocation.AllowReferences = references.Checked; }

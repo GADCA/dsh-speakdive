@@ -137,7 +137,7 @@ public sealed partial class VoiceEngine : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed || _duplexMode == enabled || enabled && (_userPaused || !_captureOnline)) return;
+            if (_disposed || _duplexMode == enabled || enabled && (_userPaused || !_captureOnline || MeetingOwnsInput)) return;
             _duplexMode = enabled;
             _duplex.Reset();
             _ring.Clear();
@@ -156,7 +156,11 @@ public sealed partial class VoiceEngine : IDisposable
 
     public void SetFastEyeMode(bool on)
     {
-        lock (_gate) _fastEyeMode = on;
+        lock (_gate)
+        {
+            if (_disposed || on && MeetingOwnsInput) return;
+            _fastEyeMode = on;
+        }
         Log.Info("voice engine: continuous conversation -> " + (on ? "ON (longer VAD, persistent follow-up)" : "OFF"));
     }
 
@@ -273,13 +277,26 @@ public sealed partial class VoiceEngine : IDisposable
     private void MarkCaptureOffline()
     {
         _captureOnline = false;
+        _meeting?.Finish("麦克风已断开，会议转写已停止。");
         SetDuplexMode(false);
         SetIdleState();
     }
 
     private void OnData(object? sender, WaveInEventArgs e)
     {
+        long boundary = Interlocked.Read(ref _meetingBoundary);
         if (sender is not WasapiCapture capture || !ReferenceEquals(capture, _capture)) return;
+        // Ignore the WASAPI buffer itself while typing, paused or draining.
+        // Process rechecks the generation after conversion for racing changes.
+        lock (_gate)
+        {
+            if (_disposed || !_captureOnline || boundary != _meetingBoundary) return;
+            if (MeetingOwnsInput && _meeting?.Accepting != true)
+            {
+                _inputLevel = 0;
+                return;
+            }
+        }
         var wf = capture.WaveFormat;
         int ch = wf.Channels;
         int bytes = wf.BitsPerSample / 8;
@@ -297,14 +314,15 @@ public sealed partial class VoiceEngine : IDisposable
             }
             mono[i] = sum / ch;
         }
-        Process(mono, wf.SampleRate);
+        try { Process(mono, wf.SampleRate, boundary); }
+        finally { Array.Clear(mono); }
     }
 
     // ---------------- audio processing ----------------
 
-    private void Process(float[] mono, int sr)
+    private void Process(float[] mono, int sr, long? boundary = null)
     {
-        _sampleRate = sr;
+        if (mono.Length == 0) return;
         double sum = 0;
         for (int i = 0; i < mono.Length; i++) sum += mono[i] * mono[i];
         double rms = Math.Sqrt(sum / mono.Length);
@@ -312,6 +330,18 @@ public sealed partial class VoiceEngine : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
+            // A buffer may have been filled on both sides of a recording-mode
+            // change. Never allow its tail to enter wake detection or pre-roll.
+            if (boundary.HasValue && boundary != _meetingBoundary) return;
+            if (_dropBoundaryBlock) { _dropBoundaryBlock = false; return; }
+            if (boundary.HasValue && !_captureOnline) return;
+            if (_meeting != null)
+            {
+                _inputLevel = _meeting.Push(mono, sr) ? UtterancePolicy.InputLevel(rms) : 0;
+                return;
+            }
+            if (_meetingWindow || boundary.HasValue && sr != _sampleRate) return;
+            _sampleRate = sr;
 
             // adaptive noise floor: drops fast, rises slowly
             // The assistant's own output is not evidence of a noisier environment.
@@ -534,9 +564,9 @@ public sealed partial class VoiceEngine : IDisposable
         {
             lock (_gate)
             {
-                if (_disposed) return;
+                if (_disposed || _meeting != null) return;
                 var now = DateTime.UtcNow;
-                if (_state == EngineState.Woken)
+                if (!_meetingWindow && _state == EngineState.Woken)
                     TickInput(now);
                 else if (_state == EngineState.Showing && !_assistantWorking &&
                          (now - _showAt).TotalMilliseconds > _s.OverlayMs)
@@ -600,7 +630,7 @@ public sealed partial class VoiceEngine : IDisposable
     private bool IsCurrent(long generation, EngineState expected)
     {
         lock (_gate)
-            return !_disposed && !_userPaused && !_yielding && generation == _listeningGeneration && _state == expected;
+            return !_disposed && !MeetingOwnsInput && !_userPaused && !_yielding && generation == _listeningGeneration && _state == expected;
     }
 
     private void TryPartial(DateTime capturedAt)
@@ -902,6 +932,11 @@ public sealed partial class VoiceEngine : IDisposable
             if (other == _yielding) return;
             if (_state is not (EngineState.Listening or EngineState.Yielding or EngineState.Showing)) return;
             _yielding = other;
+            if (other && _meeting != null)
+            {
+                _inputLevel = 0;
+                _meeting.Finish("麦克风已让给其他应用，会议转写已停止。");
+            }
             _duplex.Reset();
             _ring.Clear();
             ResetKws();
@@ -939,7 +974,7 @@ public sealed partial class VoiceEngine : IDisposable
     {
         lock (_gate)
         {
-            if (_disposed || (speaking && (_userPaused || _yielding ||
+            if (_disposed || (speaking && (_userPaused || _yielding || MeetingOwnsInput ||
                 _state is EngineState.Woken or EngineState.Recognizing or EngineState.Paused or EngineState.Yielding)))
                 return false;
             if (_duplexMode && speaking && _duplex.Candidate)
@@ -1035,6 +1070,7 @@ public sealed partial class VoiceEngine : IDisposable
             ClearInput();
             ResetKws();
             _userPaused = paused;
+            if (paused) _meeting?.Finish("监听已暂停，会议转写已停止。");
             if (paused) SetDuplexMode(false);
             Log.Info(paused ? "user paused listening" : "user resumed listening");
             SetIdleState();
@@ -1043,8 +1079,9 @@ public sealed partial class VoiceEngine : IDisposable
 
     // ---------------- helpers ----------------
 
-    private bool CanStartInput() => !_disposed && !_userPaused && !_yielding && _captureOnline &&
-        _keywordState == EngineState.Listening && _state is EngineState.Listening or EngineState.Showing;
+    private bool CanStartInput(bool forMeeting = false) => !_disposed && _meeting == null && (forMeeting || !_meetingWindow) &&
+        !_userPaused && !_yielding && _captureOnline && _keywordState == EngineState.Listening &&
+        _state is EngineState.Listening or EngineState.Showing;
 
     // Pausing is an input policy, never evidence of a healthy device. The initial
     // StartCapture failure also leaves the endpoint timer uninitialized.
@@ -1077,6 +1114,8 @@ public sealed partial class VoiceEngine : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _meeting?.Abandon();
+            _meeting = null;
             _duplexMode = false;
             _reference = null;
             _speakingText = "";

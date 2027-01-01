@@ -33,8 +33,17 @@ internal sealed class LibraryEditor : ModernWindow
         BorderStyle = BorderStyle.None
     };
 
-    internal LibraryEditor(ClipLibrary library, Clip draft) : base(false, 56)
+    private readonly string _saveLabel;
+
+    internal LibraryEditor(ClipLibrary library, Clip draft, bool review = false) : base(false, 56)
     {
+        _saveLabel = review ? "保存并整理" : "保存";
+        if (review && draft.Id.Length == 0)
+        {
+            // OCR may contain many deadlines. The source isn't itself a task.
+            draft = draft with { Group = "工作", Due = null, Repeat = null };
+            _groupSet = _dueSet = true;
+        }
         _library = library;
         _draft = draft;
         SuspendLayout();
@@ -114,7 +123,7 @@ internal sealed class LibraryEditor : ModernWindow
         };
         _tips.SetToolTip(_tags, "用逗号分隔标签，最多 12 个");
         _tips.SetToolTip(_group, "选择合集");
-        _tips.SetToolTip(_save, "保存   Ctrl+S");
+        _tips.SetToolTip(_save, _saveLabel + "   Ctrl+S");
         SetDue(draft.Due, draft.Repeat);
         Controls.AddRange([_schedule, _choices, _heading, _source, _title, _article, _line, _group, _tagBox,
             _due, _note, _counter, _cancel, _save]);
@@ -171,7 +180,7 @@ internal sealed class LibraryEditor : ModernWindow
         _due.AccessibleDescription = _due.Text;
         _tips.SetToolTip(_due, date is { } due ? $"{rule}  {due.LocalDateTime:yyyy/M/d HH:mm}".Trim()
             : "助手运行时，到期显示本机提醒");
-        _save.Text = NeedsReview ? "核对时间" : "保存";
+        _save.Text = NeedsReview ? "核对时间" : _saveLabel;
         if (_due.Parent != null) Arrange();
         _due.Invalidate();
     }
@@ -180,7 +189,7 @@ internal sealed class LibraryEditor : ModernWindow
     {
         _choices.Visible = _schedule.Visible = false;
         _save.Enabled = true;
-        _save.Text = NeedsReview ? "核对时间" : "保存";
+        _save.Text = NeedsReview ? "核对时间" : _saveLabel;
     }
 
     private void Hint()
@@ -284,7 +293,8 @@ internal sealed class LibraryEditor : ModernWindow
         _schedule.SetBounds(r - D(359), Math.Max(0, y - D(262)), D(359), D(254));
         _line.SetBounds(pad, y + D(55), w - 2 * pad, 1);
         y = h - D(53);
-        _save.SetBounds(r - D(89), y, D(89), D(36));
+        int saveWidth = D(_saveLabel.Length > 2 ? 112 : 89);
+        _save.SetBounds(r - saveWidth, y, saveWidth, D(36));
         _cancel.SetBounds(_save.Left - D(86), y, D(77), D(36));
         _note.SetBounds(pad, y, _cancel.Left - D(8) - pad, D(36));
         _counter.Location = new(pad, y + (D(36) - _counter.Height) / 2);

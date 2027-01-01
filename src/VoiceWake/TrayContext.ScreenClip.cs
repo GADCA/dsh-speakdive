@@ -10,7 +10,7 @@ internal sealed partial class TrayContext
     private bool ScreenClipBusy => _screenClip != null;
     private void CancelScreenClip() => _screenClip?.Cancel();
 
-    private async void StartScreenClip()
+    private async void StartScreenClip(bool review = false)
     {
         if (_exiting || ScreenClipBusy) return;
         if (_previewing || _preferences is { UpdateBusy: true } or { Enabled: false } ||
@@ -74,7 +74,7 @@ internal sealed partial class TrayContext
         if (_quitAfterSelection) { _quitAfterSelection = false; ExitApp(); return; }
         if (_exiting || cancel.IsCancellationRequested) return;
         if (error != null) _overlay.ShowNotice(error, "屏幕选区 · 未保存");
-        else if (draft != null) ReviewScreenClip(draft);
+        else if (draft != null) ReviewScreenClip(draft, review);
     }
 }
 

@@ -7,11 +7,11 @@ namespace VoiceWake;
 
 internal sealed record Clip(string Id, string Title, string Text, string Group, string Source, string Origin,
     DateTimeOffset Created, DateTimeOffset Updated, string[] Tags, bool Pinned = false, bool Done = false,
-    DateTimeOffset? Due = null, ClipRepeat? Repeat = null);
+    DateTimeOffset? Due = null, ClipRepeat? Repeat = null, MeetingLink? Link = null);
 
 /// <summary>One independent UTF-8 document per item. No side effects when searching
 /// or opening an empty library. The source label is display data, never a path to open.</summary>
-internal sealed class ClipLibrary(string directory)
+internal sealed partial class ClipLibrary(string directory)
 {
     internal static readonly string[] Groups = ["灵感", "工作", "学习", "生活", "出行", "待办", "其他"];
     internal static readonly string[] Sources = ["语音", "速记", "剪贴板", "图片", "文件", "链接"];
@@ -46,6 +46,10 @@ internal sealed class ClipLibrary(string directory)
         if (!Groups.Contains(item.Group) || !Sources.Contains(item.Source) || item.Origin == null ||
             item.Origin.Length > 2048 || !SingleLine(item.Origin))
             throw new InvalidOperationException("请检查收藏分类和来源。");
+        if (item.Link is { } link && (!ValidId(link.SourceId) || link.SourceId == item.Id ||
+            link.Start < 0 || link.Length < 0 || link.Start > MaxLength - link.Length ||
+            link.Key is not { Length: 64 } || !link.Key.All(char.IsAsciiHexDigit)))
+            throw new InvalidOperationException(Invalid);
         if (item.Repeat != null && (item.Done || item.Due is not { } due || !ClipSchedule.Fits(item.Repeat, due)))
             throw new InvalidOperationException("请检查提醒时间与重复规则是否一致。");
         if (item.Tags == null || item.Tags.Length > 12 ||
@@ -296,7 +300,7 @@ internal sealed class ClipLibrary(string directory)
         return new("", headline, text, group, source, origin, now, now, tags, Due: due, Repeat: repeat);
     }
 
-    private static string First(string text, int limit)
+    internal static string First(string text, int limit)
     {
         if (limit < 1) return "";
         if (text.Length <= limit) return text;

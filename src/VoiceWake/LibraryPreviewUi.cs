@@ -32,7 +32,7 @@ internal sealed partial class LibraryForm
         }
         _article = new LibraryViewport(_body);
         _preview.Controls.AddRange([_group, _pin, _edit, _delete, _headline, _meta, _origin, _rule, _task, _repeat,
-            _finish, _article, _footLine, _promote, _copy, _single]);
+            _finish, _article, _footLine, _promote, _copy, _single, _review]);
         _preview.Paint += (_, e) =>
         {
             if (_list.Current is not { } c) return;
@@ -57,6 +57,7 @@ internal sealed partial class LibraryForm
         _delete.Click += (_, _) => Remove();
         _finish.Click += (_, _) => Complete();
         _promote.Click += (_, _) => { if (_list.Current is { } c) Promote?.Invoke(c); };
+        _review.Click += (_, _) => { if (_list.Current is { } c) ReviewSelection(c); };
         _single.Click += (_, _) => { if (_list.Current is { } c) _ask([c], ""); };
         _copy.Click += (_, _) =>
         {
@@ -176,8 +177,10 @@ internal sealed partial class LibraryForm
             y += D(22);
         }
         else y = ArrangeTask(clip, pad, right, width, y);
-        _origin.Visible = clip.Origin.Length != 0;
-        if (clip.Origin.Length != 0)
+        bool showOrigin = clip.Origin.Length != 0 && !(clip.Source == "速记" &&
+            (clip.Origin == "会议笔记" && clip.Tags.Contains(clip.Origin) || clip.Link != null));
+        _origin.Visible = showOrigin;
+        if (showOrigin)
         {
             _origin.SetBounds(pad, y + D(3), width, D(21));
             y += D(24);
@@ -204,8 +207,10 @@ internal sealed partial class LibraryForm
         _footLine.SetBounds(pad, foot, width, 1);
         y = foot + (h - foot - D(36)) / 2;
         _promote.Visible = Promote != null;
-        _promote.SetBounds(pad - D(8), y, D(126), D(36));
-        _single.SetBounds(right - D(103), y, D(103), D(36));
+        _promote.Compact = width < D(350);
+        _promote.SetBounds(pad - D(8), y, D(_promote.Compact ? 38 : 126), D(36));
+        _single.SetBounds(right - D(96), y, D(96), D(36));
+        SetReviewButton(clip, y);
     }
 
     private int ArrangeTask(Clip clip, int pad, int right, int width, int y)
