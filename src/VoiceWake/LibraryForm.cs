@@ -5,6 +5,8 @@ namespace VoiceWake;
 internal sealed partial class LibraryForm : ModernWindow
 {
     private const string All = "全部收藏", Recent = "最近七天", Pinned = "已置顶", Tasks = "待办", Done = "已完成";
+    private const string Today = "今天", Tomorrow = "明天";
+    private bool DayView => _tab is Today or Tomorrow;
     private readonly ClipLibrary _library;
     private readonly Action<Clip[], string> _ask;
     internal Action<Clip>? Promote { get; set; }
@@ -15,7 +17,8 @@ internal sealed partial class LibraryForm : ModernWindow
     private readonly Label _brand = Caption("随手记", 14f, true), _groups = Caption("智能合集", 9f);
     private readonly PictureBox _logo = new() { SizeMode = PictureBoxSizeMode.Zoom };
     private readonly LibraryTab[] _tabs = [
-        new(All, "\uE8B7"), new(Recent, "\uE823"), new(Pinned, "\uE718"), new(Tasks, "\uE73A"), new(Done, "\uE73E"),
+        new(All, "\uE8B7"), new(Recent, "\uE823"), new(Pinned, "\uE718"),
+        new(Today, "\uE706"), new(Tasks, "\uE73A"), new(Done, "\uE73E"),
         .. ClipLibrary.Groups.Where(g => g != Tasks).Select(g => new LibraryTab(g, ""))
     ];
     private readonly LibraryTab _personal = new("个人记忆", "\uE77B");
@@ -31,12 +34,18 @@ internal sealed partial class LibraryForm : ModernWindow
         _cancelImport = new("取消", "\uE711", ActionStyle.Plain), _refresh = new("", "\uE72C", ActionStyle.Plain) { ForeColor = Muted };
     private readonly Panel _topLine = new() { BackColor = LibraryUi.Hairline }, _split = new() { BackColor = LibraryUi.Hairline };
     private readonly Label _scope = Caption(All, 12.3f, true), _count = Caption("", 9.7f);
+    private readonly LibraryAction _switchDay = new("", "\uE76C", ActionStyle.Plain) { Visible = false };
     private readonly LibraryList _list = new();
     private readonly LibraryViewport _gallery;
     private readonly Label _noResults = Caption("");
     private readonly Label _status = Caption("", 9f);
+    private readonly LibraryAction _undo = new("撤销", style: ActionStyle.Tint) { Visible = false };
+    private Clip? _revert;
     private readonly System.Windows.Forms.Timer _notice = new() { Interval = 2600 };
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 145 };
+    private readonly System.Windows.Forms.Timer _clock = new() { Interval = 15000 };
+    private DateTimeOffset _asOf;
+    private DateTimeOffset? _nextDue;
     private string _tab = All;
     private bool _reloading;
     private Clip[] _clips = [], _filtered = [];
@@ -100,6 +109,8 @@ internal sealed partial class LibraryForm : ModernWindow
         _debounce.Tick += (_, _) => ApplyFilter();
         _clear.Click += (_, _) => { _search.Clear(); ApplyFilter(); _search.Focus(); };
         _refresh.Click += (_, _) => RefreshLibrary();
+        _switchDay.Click += (_, _) => { _tab = _tab == Today ? Tomorrow : Today; ApplyFilter(); };
+        _count.Click += (_, _) => { if (DayView) _switchDay.PerformClick(); };
         _new.Click += (_, _) => NewDraft(ClipLibrary.Draft("", "速记"));
         _capture.Click += (_, _) => { if (!Busy) CaptureRequested?.Invoke(); };
         _paste.Click += (_, _) => PasteClip();
@@ -127,12 +138,16 @@ internal sealed partial class LibraryForm : ModernWindow
         Tip(_new, "新建速记   Ctrl+N");
         Tip(_refresh, "刷新   F5");
         Tip(_clear, "清空搜索");
+        Tip(_undo, "撤销刚才的完成操作   Ctrl+Z");
+        _undo.Click += (_, _) => UndoComplete();
         _notice.Tick += (_, _) => Status();
+        _clock.Tick += (_, _) => RefreshTime();
+        Activated += (_, _) => RefreshTime();
         _status.AutoSize = false;
         _status.AutoEllipsis = true;
         _status.TextAlign = ContentAlignment.MiddleLeft;
         Controls.AddRange([_searchBox, _capture, _paste, _import, _cancelImport, _askAll, _new, _side, _topLine, _split, _scope, _count,
-            _refresh, _gallery, _noResults, _status]);
+            _refresh, _switchDay, _gallery, _noResults, _status, _undo]);
         BuildPreview();
         AllowDrop = true;
         DragEnter += (_, e) =>
@@ -154,6 +169,7 @@ internal sealed partial class LibraryForm : ModernWindow
             }
             Arrange();
             RefreshLibrary();
+            _clock.Start();
             ActiveControl = _list.Visible ? _list : _tabs[0];
             LayoutSearch();
         };
@@ -189,7 +205,7 @@ internal sealed partial class LibraryForm : ModernWindow
         int y = top + D(5);
         for (int i = 0; i < _tabs.Length; i++)
         {
-            if (i == 5)
+            if (_tabs[i].Key == ClipLibrary.Groups[0])
             {
                 _groups.Location = new(D(23), y + (lh - _groups.Height) / 2 + D(2));
                 y += lh;
@@ -217,17 +233,22 @@ internal sealed partial class LibraryForm : ModernWindow
         _clear.SetBounds(searchW - D(31), D(5), D(26), buttonH - D(10));
         _topLine.SetBounds(side, top, w - side, 1);
         _split.SetBounds(split, top, 1, h - top);
+        if (DayView)
+            _count.Text = DateTime.Today.AddDays(_tab == Today ? 0 : 1).ToString(listW < D(300) ? "M/d" : "M 月 d 日");
         _scope.Location = new(side + pad, top + (header - _scope.Height) / 2);
         _count.Location = new(_scope.Right + D(4), top + (header - _count.Height) / 2 + D(1));
         _askAll.SetBounds(split - pad - D(90), top + (header - D(32)) / 2, D(90), D(32));
+        _switchDay.Visible = DayView;
+        _switchDay.SetBounds(Math.Min(_count.Right, _askAll.Left - D(30)), _askAll.Top, D(26), D(32));
         _refresh.SetBounds(_askAll.Left - D(35), _askAll.Top, D(31), D(32));
         bool welcome = _clips.Length == 0 && _readError == null && _tab == All && Query.Length == 0;
         _scope.Visible = _count.Visible = _split.Visible = _askAll.Visible = !welcome;
-        _refresh.Visible = !welcome && _refresh.Left > _count.Right + D(4);
+        _refresh.Visible = !welcome && _refresh.Left > (DayView ? _switchDay.Right : _count.Right) + D(4);
         _noResults.Visible = !welcome && _filtered.Length == 0;
         _gallery.SetBounds(side + D(10), top + header, listW - D(13), h - top - header - D(_status.Text.Length == 0 ? 9 : 35));
         _noResults.Location = new(side + pad, top + header + D(14));
-        _status.SetBounds(side + pad, h - D(34), listW - pad * 2, D(34));
+        _status.SetBounds(side + pad, h - D(37), listW - pad * 2 - D(_revert == null ? 0 : 61), D(34));
+        _undo.SetBounds(split - pad - D(55), h - D(34), D(55), D(28));
         int detail = welcome ? side : split + 1;
         ArrangePreview(detail, top + 1, w - detail, h - top - 1);
     }
@@ -235,7 +256,9 @@ internal sealed partial class LibraryForm : ModernWindow
     internal void Present(string query = "", string? id = null)
     {
         if (_editor != null) { _editor.Activate(); return; }
-        if (query == "未完成待办") { _tab = Tasks; _search.Clear(); }
+        if (query == ClipAgenda.TodayView) { _tab = Today; _search.Clear(); }
+        else if (query == ClipAgenda.TomorrowView) { _tab = Tomorrow; _search.Clear(); }
+        else if (query == "未完成待办") { _tab = Tasks; _search.Clear(); }
         else if (query == "已完成待办") { _tab = Done; _search.Clear(); }
         else if (query.Length > 0 || id != null) { _tab = All; _search.Text = query; }
         if (!Visible)
@@ -253,9 +276,20 @@ internal sealed partial class LibraryForm : ModernWindow
 
     private void Reload(string? id)
     {
+        _asOf = DateTimeOffset.Now;
         try { _clips = _library.Read(); _readError = null; }
         catch (InvalidOperationException ex) { _clips = []; _readError = ex.Message; }
+        _nextDue = ClipAgenda.Today(_clips, _asOf).Select(c => c.Due).FirstOrDefault(d => d > _asOf);
         ApplyFilter(id);
+    }
+
+    private void RefreshTime()
+    {
+        if (!_clock.Enabled || Busy || _revert != null || !Visible || !Enabled || WindowState == FormWindowState.Minimized) return;
+        var now = DateTimeOffset.Now;
+        if (now.Date != _asOf.Date || now.Offset != _asOf.Offset || now < _asOf || _nextDue <= now)
+            RefreshLibrary();
+        else _asOf = now;
     }
 
     private static bool IsTask(Clip clip) => clip.Group == Tasks || clip.Due != null;
@@ -264,6 +298,8 @@ internal sealed partial class LibraryForm : ModernWindow
         All => true,
         Recent => clip.Created.LocalDateTime >= DateTime.Today.AddDays(-6),
         Pinned => clip.Pinned,
+        Today => ClipAgenda.Today([clip], DateTimeOffset.Now).Length != 0,
+        Tomorrow => ClipAgenda.Tomorrow([clip], DateTimeOffset.Now).Length != 0,
         Tasks => IsTask(clip) && !clip.Done,
         Done => IsTask(clip) && clip.Done,
         _ => clip.Group == key
@@ -274,19 +310,30 @@ internal sealed partial class LibraryForm : ModernWindow
         _debounce.Stop();
         var query = Query;
         var matches = FilterByQuery(_clips, query);
-        foreach (var tab in _tabs) tab.UpdateTab(_tab, matches.Count(c => Matches(c, tab.Key)));
-        _filtered = matches.Where(c => Matches(c, _tab)).ToArray();
+        var agenda = ClipAgenda.Today(matches, DateTimeOffset.Now);
+        foreach (var tab in _tabs)
+            tab.UpdateTab(_tab, tab.Key == Today ? agenda.Length : matches.Count(c => Matches(c, tab.Key)));
+        _filtered = _tab switch
+        {
+            Today => agenda,
+            Tomorrow => ClipAgenda.Tomorrow(matches, DateTimeOffset.Now),
+            _ => matches.Where(c => Matches(c, _tab)).ToArray()
+        };
         if (_tab == Tasks && query.Length == 0)
             _filtered = _filtered.OrderBy(c => c.Due ?? DateTimeOffset.MaxValue).ToArray();
         _scope.Text = _tab;
-        _count.Text = $"{_filtered.Length}";
+        if (!DayView) _count.Text = $"{_filtered.Length}";
+        _count.Cursor = DayView ? Cursors.Hand : Cursors.Default;
+        _switchDay.Glyph = _tab == Today ? "\uE76C" : "\uE76B";
+        Tip(_switchDay, _tab == Today ? "查看明天" : "回到今天");
+        _switchDay.Invalidate();
         _askAll.Enabled = _reading == null && _filtered.Length > 0;
         Tip(_askAll, $"向当前列表中的 {_filtered.Length} 条收藏提问");
         _noResults.Text = _readError != null ? "读取失败，请重试" : query.Length != 0 ? "没有匹配的收藏"
-            : _tab == Tasks ? "没有未完成的待办" : _tab == Done ? "还没有已完成的待办" : "这里还没有收藏";
+            : DayView ? $"{_tab}暂无待办" : _tab == Tasks ? "没有未完成的待办" : _tab == Done ? "还没有已完成的待办" : "这里还没有收藏";
         _gallery.Visible = _filtered.Length != 0;
         _reloading = true;
-        try { _list.LoadItems(_filtered, query, id); }
+        try { _list.LoadItems(_filtered, query, id, DayView); }
         finally { _reloading = false; }
         ShowSelection();
         Status();
@@ -300,16 +347,23 @@ internal sealed partial class LibraryForm : ModernWindow
         return clips.Where(c => c.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray();
     }
 
-    private void Status(string? message = null)
+    private void Status(string? message = null, Clip? revert = null)
     {
         string? error = _readError ?? (_library.SkippedCount > 0 ? $"已跳过 {_library.SkippedCount} 条异常记录" : null);
         _notice.Stop();
         string previous = _status.Text;
+        bool hasUndo = _revert != null;
+        _revert = _reading == null && error == null ? revert : null;
+        _undo.Visible = _revert != null;
         _status.ForeColor = error == null ? LibraryUi.Subtle : ErrorColor;
         _status.Text = _reading != null ? "正在提取文字…    Esc 取消" : error ?? message ?? "";
         _status.Visible = _status.Text.Length != 0;
-        if (message != null && error == null && _reading == null) _notice.Start();
-        if ((previous.Length == 0) != (_status.Text.Length == 0)) Arrange();
+        if (message != null && error == null && _reading == null)
+        {
+            _notice.Interval = _revert == null ? 2600 : 10000;
+            _notice.Start();
+        }
+        if ((previous.Length == 0) != (_status.Text.Length == 0) || hasUndo != (_revert != null)) Arrange();
         _tips.SetToolTip(_status, _status.Text);
     }
 
@@ -334,18 +388,62 @@ internal sealed partial class LibraryForm : ModernWindow
         finally { _editor = null; if (!IsDisposed) _capture.Enabled = true; }
     }
 
-    private void EditSelection() { if (!Busy && _list.Current is { } clip) NewDraft(clip); }
+    private void EditSelection() { if (!Busy && _list.Current is { } clip) NewDraft(Original(clip)); }
+
+    // A recurring entry can display today's occurrence before the stored one rolls over.
+    // Pinning it, or undoing completion, must preserve its original schedule.
+    private Clip Original(Clip clip) => clip.Repeat == null ? clip : _clips.First(c => c.Id == clip.Id);
+
+    // A future preview must not implicitly skip today's occurrence.
+    private bool FuturePreview(Clip clip) => clip.Repeat != null && clip.Due?.LocalDateTime.Date > DateTime.Today &&
+        clip.Due != Original(clip).Due;
 
     private void Change(Func<Clip, Clip> transform)
     {
         if (_list.Current is not { } clip) return;
-        try { Reload(_library.Save(transform(clip)).Id); }
+        try { Reload(_library.Save(transform(Original(clip))).Id); }
         catch (InvalidOperationException ex) { Warn(ex.Message); RefreshLibrary(); }
+    }
+
+    private void Complete()
+    {
+        if (Busy || _list.Current is not { } item) return;
+        if (FuturePreview(item))
+        {
+            _tab = Tasks;
+            _search.Clear();
+            ApplyFilter(item.Id);
+            return;
+        }
+        if (item.Done) { Change(c => c with { Done = false }); return; }
+        try
+        {
+            var original = Original(item);
+            var next = _library.Save(ClipSchedule.Complete(item, DateTimeOffset.Now));
+            Reload(next.Id);
+            string notice = next.Repeat != null && next.Due is { } date ? $"下次  {LibraryUi.DueDate(date)}" : "已标为完成";
+            Status(notice, original with { Updated = next.Updated });
+        }
+        catch (InvalidOperationException ex) { Warn(ex.Message); RefreshLibrary(); }
+    }
+
+    private void UndoComplete()
+    {
+        if (Busy || _revert == null) return;
+        try
+        {
+            // Save checks Updated against the exact revision produced by Complete.
+            Reload(_library.Save(_revert).Id);
+            Status("已撤销");
+        }
+        catch (InvalidOperationException ex) { RefreshLibrary(); Status(ex.Message); }
     }
 
     private void Remove()
     {
-        if (Busy || _list.Current is not { } clip || MessageBox.Show(this, $"确定删除「{clip.Title}」吗？\n删除后无法恢复。",
+        if (Busy || _list.Current is not { } clip) return;
+        string effect = clip.Repeat == null ? "删除后无法恢复。" : "这会同时取消此项今后的所有重复提醒，删除后无法恢复。";
+        if (MessageBox.Show(this, $"确定删除「{clip.Title}」吗？\n{effect}",
             "删除收藏", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         try { _library.Delete(clip); }
         catch (InvalidOperationException ex) { Warn(ex.Message); }
@@ -425,6 +523,7 @@ internal sealed partial class LibraryForm : ModernWindow
     {
         switch (keyData)
         {
+            case Keys.Control | Keys.Z when _revert != null && !_search.Focused: UndoComplete(); return true;
             case Keys.Control | Keys.F: _search.Focus(); _search.SelectAll(); return true;
             case Keys.Control | Keys.V when !_search.Focused: _paste.PerformClick(); return true;
             case Keys.Control | Keys.N: _new.PerformClick(); return true;
@@ -447,6 +546,7 @@ internal sealed partial class LibraryForm : ModernWindow
             _reading?.Cancel();
             _debounce.Dispose();
             _notice.Dispose();
+            _clock.Dispose();
             _tips.Dispose();
         }
         base.Dispose(disposing);

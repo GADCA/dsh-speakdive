@@ -11,10 +11,12 @@ internal sealed class ClipReminders(string directory)
     private Dictionary<string, long>? _seen;
     private Dictionary<string, DateTimeOffset> _pending = [];
     private string[] _alert = [];
+    internal string? FirstAlertId => _alert.Length == 0 ? null : _alert[0][..32];
     private readonly ClipLibrary _source = new(directory);
 
     internal int CountDue(DateTimeOffset now)
     {
+        _alert = [];
         if (!Directory.Exists(directory)) return 0;
         if (_seen == null)
         {
@@ -22,7 +24,7 @@ internal sealed class ClipReminders(string directory)
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
             _seen ??= [];
         }
-        _pending = _source.ReadScheduled().ToDictionary(c => c.Id + "-" + c.Due!.Value.UtcTicks, c => c.Due!.Value);
+        _pending = _source.ReadScheduled(now).ToDictionary(c => c.Id + "-" + c.Due!.Value.UtcTicks, c => c.Due!.Value);
         if (_source.SkippedCount == 0)
         {
             bool changed = false;
@@ -35,10 +37,10 @@ internal sealed class ClipReminders(string directory)
         return _alert.Length;
     }
 
-    internal void Dismiss(DateTimeOffset now, bool postpone)
+    internal void Dismiss(DateTimeOffset now, bool postpone, int minutes = 10)
     {
         if (_seen == null) return;
-        foreach (var id in _alert) _seen[id] = postpone ? now.AddMinutes(10).UtcTicks : long.MaxValue;
+        foreach (var id in _alert) _seen[id] = postpone ? now.AddMinutes(minutes).UtcTicks : long.MaxValue;
         _alert = [];
         Persist();
     }
@@ -66,11 +68,14 @@ internal sealed class ReminderForm : ModernWindow
 {
     private readonly System.Windows.Forms.Timer _hide = new() { Interval = 30000 };
     internal bool Postpone { get; private set; }
+    internal int DelayMinutes { get; private set; } = 10;
+    internal int Count { get; }
     internal bool View { get; private set; }
     protected override bool ShowWithoutActivation => true;
 
     internal ReminderForm(int count) : base(false, 66, radius: 19)
     {
+        Count = count;
         SuspendLayout();
         Text = "随手记 · SpeakDive";
         AutoScaleDimensions = new(96, 96);
@@ -87,7 +92,7 @@ internal sealed class ReminderForm : ModernWindow
         label.Bounds = new(76, 14, 211, 47);
         var later = new LibraryAction("10 分钟后", "\uE823") { Bounds = new(19, 79, 144, 39) };
         var open = new LibraryAction("查看待办", style: ActionStyle.Primary) { Bounds = new(173, 79, 144, 39) };
-        later.Click += (_, _) => { Postpone = true; Close(); };
+        later.Click += (_, _) => Snooze(10);
         open.Click += (_, _) => { View = true; Close(); };
         Controls.AddRange([mark, label, later, open]);
         AcceptButton = open;
@@ -98,8 +103,15 @@ internal sealed class ReminderForm : ModernWindow
             int inset = LogicalToDeviceUnits(20);
             Location = new(area.Right - Width - inset, area.Bottom - Height - inset);
         };
-        _hide.Tick += (_, _) => { Postpone = true; Close(); };
+        _hide.Tick += (_, _) => Snooze(10);
         Shown += (_, _) => _hide.Start();
+    }
+
+    internal void Snooze(int minutes)
+    {
+        DelayMinutes = minutes;
+        Postpone = true;
+        Close();
     }
 
     protected override void Dispose(bool disposing)

@@ -123,7 +123,47 @@ internal static class LibraryUiSelfTest
                 Check(editor.SaveDraft() && editor.Saved is { Pinned: true, Due: null, Tags.Length: 0 } changed
                     && changed.Id == trip.Id && changed.Source == trip.Source, "修改保留来源、置顶和原编号，可清空标签");
             }
+            var today = DateTime.Today;
+            DateTimeOffset At(int days) => new(today.AddDays(days).AddHours(11));
+            var missed = store.Save(ClipLibrary.Draft("归还图书", "速记") with { Due = At(-1) });
+            var routine = store.Save(ClipLibrary.Draft("午间散步", "语音") with { Due = At(0), Repeat = new("daily") });
+            store.Save(ClipLibrary.Draft("已处理的邮件", "速记") with { Due = At(0), Done = true });
+            store.Save(ClipLibrary.Draft("未定时间", "速记") with { Group = "待办" });
+            window.RefreshLibrary();
+            Action("今天").PerformClick();
+            Action("问收藏").PerformClick();
+            Check(scope.Select(c => c.Id).SequenceEqual([missed.Id, routine.Id]) && list.AccessibleName == "日程列表",
+                "今天只显示逾期和今日待办，按到期时间排序");
+            list.SelectedIndex = 1;
+            Action("完成本次").PerformClick();
+            var next = store.Read().Single(c => c.Id == routine.Id);
+            Check(next.Due == At(1) && !next.Done && list.Items.Count == 1 && Action("撤销").Visible, "只完成本次");
+            Action("撤销").PerformClick();
+            Check(list.Current?.Id == routine.Id && list.Current.Due == At(0) && !Action("撤销").Visible, "撤销恢复原日期");
+            Action("查看明天").PerformClick();
+            var tomorrow = Enumerable.Range(0, list.Items.Count).Single(i =>
+                list.Items[i]!.ToString()!.Contains("午间散步", StringComparison.Ordinal));
+            list.SelectedIndex = tomorrow;
+            Check(list.Current?.Due == At(1), "明天预览下一期");
+            Action("置顶").PerformClick();
+            Check(store.Read().Single(c => c.Id == routine.Id) is { Pinned: true } pinned && pinned.Due == At(0),
+                "置顶预览不改变提醒日期");
+            Action("查看当前").PerformClick();
+            Check(list.Current?.Id == routine.Id && list.Current.Due == At(0), "不能通过预览跳过今天");
+            Action("今天").PerformClick();
+            Action("查看明天").PerformClick();
+            Action("回到今天").PerformClick();
+            Check(list.Current?.Id == missed.Id, "回到今天");
+            Action("标为完成").PerformClick();
+            list.Focus();
+            Check(key?.Invoke(window, [new Message(), Keys.Control | Keys.Z]) is true && list.Current?.Id == missed.Id, "快捷键撤销完成");
+            Action("标为完成").PerformClick();
+            var edited = store.Read().Single(c => c.Id == missed.Id);
+            store.Save(edited with { Title = "用户随后更改的标题" });
+            Action("撤销").PerformClick();
+            Check(store.Read().Single(c => c.Id == missed.Id) is { Title: "用户随后更改的标题", Done: true }, "撤销不能覆盖外部修改");
             window.Close();
+            Console.WriteLine("Agenda UI: order, preview, completion, undo and concurrent edit passed.");
         }
         finally { root.Delete(true); }
     }

@@ -108,6 +108,124 @@ internal static class ClipLibrarySelfTest
         }
         finally { fixture.Delete(true); }
         TestRetrieval(check);
+        TestSchedules(check);
+    }
+
+    private static void TestSchedules(Action<bool, string> check)
+    {
+        static DateTimeOffset At(int y, int m, int d, int h = 0, int minute = 0) =>
+            new(new DateTime(y, m, d, h, minute, 0));
+        var now = At(2027, 1, 1, 10); // Friday
+        void Expect(string text, string label, DateTimeOffset at)
+        {
+            check(ClipSchedule.HasRepeatCue(text) &&
+                  ClipSchedule.TryParse(text, now, out var first, out var rule) && rule != null &&
+                  first == at && first > now && ClipSchedule.Label(rule) == label &&
+                  ClipSchedule.Fits(rule, first) && ClipLibrary.ParseDue(text, now) == first,
+                "循环时间 " + text);
+        }
+        Expect("每天早上八点提醒我喝水", "每天", At(2027, 1, 2, 8));
+        Expect("每晚七点一刻提醒我散步", "每天", At(2027, 1, 1, 19, 15));
+        Expect("每天 晚上 12 点半提醒我休息", "每天", At(2027, 1, 2, 0, 30));
+        Expect("提醒我每天10:00交班", "每天", At(2027, 1, 2, 10));
+        Expect("每个工作日九点半提醒我看邮件", "工作日", At(2027, 1, 4, 9, 30));
+        Expect("周一至周五下午三点提醒我发周报", "工作日", At(2027, 1, 1, 15));
+        Expect("每周一到周五早上八点提醒我看日程", "工作日", At(2027, 1, 4, 8));
+        Expect("每周五下午三点提醒我开组会", "每周五", At(2027, 1, 1, 15));
+        Expect("每周五上午九点提醒我写周报", "每周五", At(2027, 1, 8, 9));
+        Expect("提醒我每周三9点开会", "每周三", At(2027, 1, 6, 9));
+        Expect("每个星期天10:30提醒我打电话", "每周日", At(2027, 1, 3, 10, 30));
+        Expect("每月31号晚上8点提醒我对账", "每月31日", At(2027, 1, 31, 20));
+        Expect("每月一号上午九点提醒我结账", "每月1日", At(2027, 2, 1, 9));
+        Expect("每月最后一天下午六点提醒我备份", "每月底", At(2027, 1, 31, 18));
+        Expect("每月底 １８：３０提醒我整理", "每月底", At(2027, 1, 31, 18, 30));
+        foreach (string text in new[] { "每月32号下午三点提醒我", "每月0日9点提醒我", "每日八点七十分提醒我",
+            "每周五早上提醒我看邮件", "每周三25:10提醒我休息", "每年1月2日三点提醒我", "隔天晚上八点提醒我锻炼",
+            "每个小时9点提醒我", "每个季度第一天八点提醒我", "每周一和周三9点提醒我", "每天上午八点和晚上九点提醒我", "每周末八点提醒我",
+            "每天八点提醒我喝水，直到月底", "每天8点提醒我喝水，连续三天", "每天9点提醒我喝水，周末除外",
+            "每周五晚上十二点提醒我", "每周一上午十点半以后提醒我", "请不要每天九点提醒我" })
+        {
+            check(ClipSchedule.HasRepeatCue(text) && !ClipSchedule.TryParse(text, now, out _, out var rule) &&
+                rule == null && ClipLibrary.ParseDue(text, now) == null &&
+                ClipLibrary.Draft(text, "语音") is { Repeat: null, Due: null }, "不把不支持的循环降级为一次 " + text);
+        }
+        const string body = "每周三上午九点提醒我开组会";
+        var template = ClipLibrary.Draft(body, "语音");
+        check(template is { Group: "待办", Repeat: { Kind: "weekly", Day: 3 }, Due: not null } &&
+              ClipLibrary.Draft(body, "速记").Repeat == template.Repeat, "显式提醒建议循环");
+        foreach (var source in new[] { "文件", "剪贴板", "图片", "链接" })
+            check(ClipLibrary.Draft(body, source) is { Due: null, Repeat: null }, source + "内文不自动产生重复提醒");
+
+        var single = template with { Due = now, Repeat = null };
+        check(ClipSchedule.Current(single, now.AddDays(1)) == single && ClipSchedule.Complete(single, now).Done &&
+              ClipSchedule.Label(null) == "", "一次性待办兼容");
+        var daily = single with { Due = At(2026, 12, 25, 12), Repeat = new("daily") };
+        var midday = At(2027, 1, 1, 12);
+        check(ClipSchedule.Current(daily, now).Due == At(2026, 12, 31, 12) &&
+              ClipSchedule.Current(daily, midday).Due == midday &&
+              ClipSchedule.OnOrAfter(daily, midday).Due == midday, "最近一期和下一期含准点");
+        check(ClipSchedule.OnOrAfter(daily, now).Due == midday &&
+              ClipSchedule.Complete(daily, midday).Due == At(2027, 1, 2, 12), "过期跳到最近的未来一期");
+        var future = daily with { Due = At(2027, 2, 5, 12) };
+        var foreign = future with { Due = new DateTimeOffset(future.Due!.Value.DateTime, TimeSpan.FromHours(-4)) };
+        check(ClipSchedule.Current(foreign, now).Due!.Value.EqualsExact(future.Due.Value) &&
+              ClipSchedule.OnOrAfter(foreign, now).Due!.Value.EqualsExact(future.Due.Value), "切换时区仍按当地约定时刻");
+        check(ClipSchedule.Current(future, now) == future && ClipSchedule.OnOrAfter(future, now) == future &&
+              ClipSchedule.Complete(future, now).Due == At(2027, 2, 6, 12), "首次到期前不倒排，提前完成只推进所选那一期");
+        var work = daily with { Repeat = new("weekdays") };
+        check(ClipSchedule.Complete(work, midday).Due == At(2027, 1, 4, 12) &&
+              ClipSchedule.Current(work, At(2027, 1, 3, 20)).Due == midday, "工作日跳过周末");
+        var weekly = template with { Due = At(2026, 12, 23, 9) };
+        check(ClipSchedule.Complete(weekly, now).Due == At(2027, 1, 6, 9) &&
+              ClipSchedule.Current(weekly, now).Due == At(2026, 12, 30, 9), "跨周保持星期和时刻");
+        var jan = At(2028, 1, 31, 12);
+        var monthly = daily with { Due = jan, Repeat = ClipSchedule.ForDate("monthly", jan) };
+        var feb = ClipSchedule.Complete(monthly, jan);
+        check(ClipSchedule.Next(monthly.Repeat!, jan) == feb.Due &&
+              ClipSchedule.Next(new("daily"), DateTimeOffset.MaxValue) == null, "下一次预览与实际日期一致，超出日期范围不溢出");
+        check(feb.Due == At(2028, 2, 29, 12) && ClipSchedule.Complete(feb, feb.Due!.Value).Due == At(2028, 3, 31, 12) &&
+            ClipSchedule.Current(monthly, At(2029, 3, 10)).Due == At(2029, 2, 28, 12), "月末夹紧后恢复原日期，跨闰年");
+        check(ClipSchedule.Complete(monthly with { Repeat = new("monthly", -1) }, At(2028, 3, 31, 15)).Due ==
+            At(2028, 4, 30, 12), "月底锚点");
+        check(ClipLibrary.Search([daily], "今天的待办", now).Single().Due == midday &&
+              ClipLibrary.Search([daily], "明天的待办", now).Single().Due == At(2027, 1, 2, 12) &&
+              ClipLibrary.Search([weekly], "下次组会是什么时候", now).Single().Due == At(2027, 1, 6, 9),
+            "未完成循环也能查今天、明天和下次");
+        check(ClipLibrary.Search([daily], "0001年1月1日到期", now).Length == 0, "搜索最小日期不溢出");
+
+        var fixture = Directory.CreateTempSubdirectory("SpeakDive-Schedule-");
+        try
+        {
+            var book = new ClipLibrary(fixture.FullName);
+            var reader = new ClipLibrary(fixture.FullName);
+            var stored = book.Save(daily);
+            var file = Path.Combine(fixture.FullName, "clip-" + stored.Id + ".json");
+            var bytes = File.ReadAllBytes(file);
+            var first = reader.ReadScheduled(midday).Single();
+            check(first.Due == midday && reader.ReadScheduled(At(2027, 1, 4, 12)).Single().Due == At(2027, 1, 4, 12) &&
+                  reader.ReadScheduled(now).Single().Due == At(2026, 12, 31, 12) && File.ReadAllBytes(file).SequenceEqual(bytes),
+                "跨过多期仍只轮询最近一次，不改文件或污染缓存");
+            check(reader.IsCurrent(first) && first.Updated == stored.Updated && first.Id == stored.Id, "投影保留并发版本");
+            var updated = reader.Save(ClipSchedule.Complete(first, midday));
+            check(updated is { Done: false, Repeat.Kind: "daily" } && !book.IsCurrent(first) &&
+                  book.ReadScheduled(midday).Single().Due == At(2027, 1, 2, 12), "完成本次后原条目明天再提醒");
+            bool Reject(Clip item)
+            {
+                try { book.Save(item); return false; }
+                catch (InvalidOperationException) { return true; }
+            }
+            check(Reject(daily with { Due = At(2027, 9, 1, 12) }), "已存在同一循环时避免重复添加");
+            check(Reject(first) && Reject(updated with { Due = null }) && Reject(updated with { Done = true }) &&
+                  Reject(updated with { Repeat = new("weekdays") }) && Reject(updated with { Repeat = new("weekly", 7) }) &&
+                  Reject(updated with { Repeat = new("monthly", 32) }), "拒绝旧版本及损坏规则");
+            File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(updated with { Repeat = new("unsupported") }));
+            check(reader.ReadFresh().Length == 0 && reader.SkippedCount == 1, "损坏规则整条隔离");
+            var old = System.Text.Json.Nodes.JsonNode.Parse(bytes)!.AsObject();
+            old.Remove("Repeat");
+            File.WriteAllText(file, old.ToJsonString());
+            check(reader.ReadFresh().Single() is { Repeat: null } legacy && legacy.Due == stored.Due, "旧版收藏保留一次性日期");
+        }
+        finally { fixture.Delete(true); }
     }
 
     private static void TestRetrieval(Action<bool, string> check)

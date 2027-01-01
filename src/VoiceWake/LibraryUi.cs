@@ -12,6 +12,7 @@ internal static class LibraryUi
     internal static Color Hairline => HC ? Line : Color.FromArgb(233, 237, 243);
     internal static Color Subtle => HC ? Ink : Color.FromArgb(90, 100, 117);
     internal static Color Faint => HC ? Muted : Color.FromArgb(111, 122, 140);
+    internal static Color Late => HC ? ErrorColor : Color.FromArgb(171, 82, 35);
 
     internal static string Glyph(string source) => source switch
     {
@@ -45,6 +46,9 @@ internal static class LibraryUi
         };
         return day + " " + date.ToString("HH:mm");
     }
+
+    internal static string ShortDue(DateTimeOffset due) => due.LocalDateTime.Date == DateTime.Today.AddDays(-1)
+        ? $"昨天 {due.LocalDateTime:HH:mm}" : due.LocalDateTime.ToString("M/d HH:mm");
 }
 
 internal sealed class LibraryTab : Button
@@ -107,13 +111,17 @@ internal sealed class LibraryList : ListBox
 {
     private readonly Font _heading = new("Microsoft YaHei UI", 10.8f, FontStyle.Bold);
     private readonly Font _small = new("Microsoft YaHei UI", 9.1f);
+    private readonly Font _time = new("Microsoft YaHei UI", 9.6f, FontStyle.Bold);
+    private bool _timeline;
     private int _hover = -1;
     private sealed class Item(Clip clip, Func<Clip, string> excerpt)
     {
         internal Clip Clip { get; } = clip;
         private string? _snippet;
         internal string Snippet => _snippet ??= excerpt(Clip).ReplaceLineEndings(" ");
-        public override string ToString() => $"{Clip.Title}，{Clip.Source}，{Clip.Group}";
+        public override string ToString() => Clip.Due is { } due && !Clip.Done
+            ? $"{Clip.Title}，{LibraryUi.DueDate(due)} {ClipSchedule.Label(Clip.Repeat)}"
+            : $"{Clip.Title}，{Clip.Source}，{Clip.Group}";
     }
 
     internal Clip? Current => (SelectedItem as Item)?.Clip;
@@ -128,16 +136,21 @@ internal sealed class LibraryList : ListBox
         DrawMode = DrawMode.OwnerDrawFixed;
         BackColor = Surface;
         Cursor = Cursors.Hand;
-        HandleCreated += (_, _) => ItemHeight = LogicalToDeviceUnits(98);
-        DpiChangedAfterParent += (_, _) => ItemHeight = LogicalToDeviceUnits(98);
+        HandleCreated += (_, _) => ScaleRows();
+        DpiChangedAfterParent += (_, _) => ScaleRows();
     }
 
-    internal void LoadItems(Clip[] items, string query, string? id)
+    private void ScaleRows() => ItemHeight = LogicalToDeviceUnits(_timeline ? 76 : 98);
+
+    internal void LoadItems(Clip[] items, string query, string? id, bool timeline = false)
     {
         _hover = -1;
         BeginUpdate();
         try
         {
+            _timeline = timeline;
+            ScaleRows();
+            AccessibleName = timeline ? "日程列表" : "收藏列表";
             Items.Clear();
             var excerpt = ClipLibrary.ExcerptFor(query, 88);
             foreach (var entry in items) Items.Add(new Item(entry, excerpt));
@@ -172,6 +185,11 @@ internal sealed class LibraryList : ListBox
         using var brush = new SolidBrush(Surface);
         g.FillRectangle(brush, r);
         var fill = selected ? LibraryUi.SoftBlue : _hover == e.Index ? LibraryUi.Canvas : Surface;
+        if (_timeline && item.Due is { } due)
+        {
+            DrawTimeSlot(e, item, due, fill, selected, ink, muted);
+            return;
+        }
         Box(g, Rectangle.Inflate(r, -1, -D(3)), D(12), fill, selected && Focused && ShowFocusCues ? Blue : null);
         int x = D(13), w = r.Width - x * 2;
         int titleX = x;
@@ -182,6 +200,15 @@ internal sealed class LibraryList : ListBox
         }
         TextRenderer.DrawText(g, item.Title, _heading, new Rectangle(titleX, r.Top + D(12), r.Right - titleX - x, D(21)), ink, LeftText);
         TextRenderer.DrawText(g, row.Snippet, Font, new Rectangle(x, r.Top + D(37), w, D(19)), muted, LeftText);
+        if (!item.Done && item.Due is { } scheduled)
+        {
+            Color color = selected && HC ? ink : scheduled < DateTimeOffset.Now ? LibraryUi.Late : Blue;
+            Symbol(g, item.Repeat == null ? "\uE823" : "\uE8EE", 9.4f, new(x, r.Top + D(63), D(14), D(19)), color);
+            string repeat = item.Repeat == null ? "" : $"  ·  {ClipSchedule.Label(item.Repeat)}";
+            TextRenderer.DrawText(g, LibraryUi.DueDate(scheduled) + repeat, _small,
+                new Rectangle(x + D(19), r.Top + D(63), w - D(19), D(19)), color, LeftText);
+            return;
+        }
         Symbol(g, LibraryUi.Glyph(item.Source), 9.4f, new(x, r.Top + D(63), D(14), D(19)), muted);
         TextRenderer.DrawText(g, item.Source + "  ·  " + item.Group, _small,
             new Rectangle(x + D(19), r.Top + D(63), w - D(97), D(19)), muted, LeftText);
@@ -189,9 +216,45 @@ internal sealed class LibraryList : ListBox
             new Rectangle(r.Right - x - D(78), r.Top + D(63), D(78), D(19)), muted, LeftText | TextFormatFlags.Right);
     }
 
+    private void DrawTimeSlot(DrawItemEventArgs e, Clip item, DateTimeOffset due, Color fill, bool selected, Color ink, Color muted)
+    {
+        int D(int n) => LogicalToDeviceUnits(n);
+        var g = e.Graphics;
+        var r = e.Bounds;
+        bool late = due < DateTimeOffset.Now;
+        Color accent = late ? LibraryUi.Late : Blue;
+        Color timeColor = selected && HC ? ink : accent;
+        int center = D(13), mid = r.Top + D(22);
+        using var rail = new Pen(HC ? Muted : Color.FromArgb(222, 231, 245), D(1));
+        if (e.Index > 0) g.DrawLine(rail, center, r.Top, center, mid - D(6));
+        if (e.Index + 1 < Items.Count) g.DrawLine(rail, center, mid + D(6), center, r.Bottom);
+        Box(g, new(center - D(5), mid - D(5), D(10), D(10)), D(5), selected ? accent : Surface, accent);
+        int left = D(26), x = D(38), end = r.Right - D(12);
+        Box(g, new(left, r.Top + D(3), r.Width - left - 1, r.Height - D(6)), D(12), fill,
+            selected && Focused && ShowFocusCues ? Blue : null);
+        string clock = due.LocalDateTime.Date < DateTime.Today ? LibraryUi.ShortDue(due) : due.LocalDateTime.ToString("HH:mm");
+        string label = late ? $"{clock}  逾期" : clock;
+        var bounds = new Rectangle(x, r.Top + D(11), end - x, D(22));
+        TextRenderer.DrawText(g, label, _time, bounds, timeColor, LeftText);
+        if (item.Repeat != null)
+        {
+            string repeat = ClipSchedule.Label(item.Repeat);
+            int labelW = TextRenderer.MeasureText(g, label, _time, bounds.Size, LeftText).Width;
+            int ruleW = TextRenderer.MeasureText(g, repeat, _small, bounds.Size, LeftText).Width;
+            int iconX = end - D(20);
+            if (iconX - ruleW > x + labelW + D(7))
+            {
+                TextRenderer.DrawText(g, repeat, _small, bounds, muted, LeftText | TextFormatFlags.Right);
+                iconX -= ruleW;
+            }
+            Symbol(g, "\uE8EE", 9.5f, new(iconX, bounds.Y, D(14), bounds.Height), muted);
+        }
+        TextRenderer.DrawText(g, item.Title, _heading, new Rectangle(x, r.Top + D(36), end - x, D(23)), ink, LeftText);
+    }
+
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _heading.Dispose(); _small.Dispose(); }
+        if (disposing) { _heading.Dispose(); _small.Dispose(); _time.Dispose(); }
         base.Dispose(disposing);
     }
 }

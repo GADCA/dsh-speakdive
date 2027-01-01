@@ -176,7 +176,9 @@ internal sealed class SettingsForm : Form
                 "「我平时喜欢喝红茶」\n开启「主动建议」后，会询问是否记住偏好。明确说「记住」始终可用。个人记忆以明文保存在本机。\n\n" +
                 "「记住，我住在东区，有效到本月底」\n过期后不再用于回答，原文保留在记忆库中。\n\n" +
                 "「随手记，车停在 B2 区 18 号」\n核对后说「确认收藏」。下次问「我的车停在哪里」。\n\n" +
-                "「随手记，明天下午三点开组会」\n识别到时间会标为待办，助手运行时到期提醒。\n\n" +
+                "「每周五下午三点提醒我开组会」\n核对后说「确认提醒」。也支持每天、工作日和每月。工作日按周一至周五计算。\n\n" +
+                "「今天有哪些安排」\n听完可以说「把第二项标为完成」，核对后说「确认完成」。也可以问明天或下一项。\n\n" +
+                "「半小时后再提醒我」\n提醒弹出时可推迟 10 分钟、半小时或一小时。\n\n" +
                 "「收藏剪贴板」或「收藏刚才的回答」\n先打开预览，手动保存。也可以说「打开知识库」「我昨天收藏了什么」「问收藏，组会有哪些安排」。\n\n" +
                 "「记住，我喜欢喝乌龙茶」\n核对内容后，20 秒内说「确认记住」或「取消」。\n\n" +
                 "「我喜欢喝什么」\n在本机查找。也可以问「你还记得我的昵称吗」。\n\n" +
@@ -192,7 +194,7 @@ internal sealed class SettingsForm : Form
         };
         library.Click += (_, _) => LibraryRequested?.Invoke();
         memoryHost.Controls.AddRange([_memory, label, references, how, library, suggestLabel, suggestions]);
-        _search.Add("随手记", "知识库 收藏 资料 导入 文件 问答 截图 速记 提醒 待办", _memoryTab, library);
+        _search.Add("随手记", "知识库 收藏 资料 导入 文件 问答 截图 速记 提醒 待办 今日安排 今天 日程 循环 重复", _memoryTab, library);
         references.Click += (_, _) =>
         {
             try { MemoryLocation.AllowReferences = references.Checked; }

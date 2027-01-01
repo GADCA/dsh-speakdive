@@ -70,6 +70,27 @@ internal sealed partial class TrayContext
     private System.Windows.Forms.Timer? _reminderTimer;
     private ReminderForm? _reminder;
 
+    private ClipTurn? SnoozeAlert(string text)
+    {
+        var key = FollowUp.NormalizeStopText(text);
+        var match = System.Text.RegularExpressions.Regex.Match(key, MemoryConversation.Prefix +
+            @"(?<all>都|全部)?(?<delay>10分钟|十分钟|半小时|半个小时|三十分钟|30分钟|一小时|一个小时|1小时|1个小时|60分钟)(?:之|以)?后再提醒我(?:一下)?$");
+        if (!match.Success) return null;
+        static ClipTurn Reply(string message) => new(new(message, "随手记", message));
+        if (_reminder is not { Visible: true } notice)
+            return Reply("当前没有弹出的提醒。");
+        if (notice.Count > 1 && !match.Groups["all"].Success)
+            return Reply($"有 {notice.Count} 项提醒。可说「全部半小时后再提醒我」。");
+        int minutes = match.Groups["delay"].Value switch
+        {
+            "10分钟" or "十分钟" => 10,
+            "半小时" or "半个小时" or "三十分钟" or "30分钟" => 30,
+            _ => 60
+        };
+        notice.Snooze(minutes);
+        return Reply($"好的，{minutes} 分钟后再提醒你。");
+    }
+
     private void StartReminders()
     {
         var timer = _reminderTimer = new() { Interval = 8000 };
@@ -83,11 +104,12 @@ internal sealed partial class TrayContext
                 int count = await Task.Run(() => schedule.CountDue(DateTimeOffset.Now));
                 if (count == 0 || _exiting || ScreenClipBusy) return;
                 var notice = _reminder = new ReminderForm(count);
+                string? first = schedule.FirstAlertId;
                 notice.FormClosed += (_, _) =>
                 {
                     _reminder = null;
-                    schedule.Dismiss(DateTimeOffset.Now, notice.Postpone);
-                    if (notice.View && !_exiting) Ui(() => OpenLibrary(query: "未完成待办"));
+                    schedule.Dismiss(DateTimeOffset.Now, notice.Postpone, notice.DelayMinutes);
+                    if (notice.View && !_exiting) Ui(() => OpenLibrary(query: "未完成待办", id: first));
                 };
                 notice.Show();
                 Program.EnsureVisible(notice, false);

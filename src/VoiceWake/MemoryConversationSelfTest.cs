@@ -228,6 +228,29 @@ internal sealed partial class TrayContext
         MemoryLocation.AllowSuggestions = false;
         try { Check(!HandleMemory("我的专业是地理") && !PendingNote, "suggestions still active"); }
         finally { MemoryLocation.AllowSuggestions = true; }
+        Local("提醒我开组会");
+        Check(PendingNote && _lastReply.Contains("什么时候"), "ask locally for time");
+        Local("每周五下午三点");
+        Check(PendingNote && _lastReply.Contains("确认提醒"), "recurring reminder confirmation");
+        Local("确认提醒");
+        Check(!PendingNote && Library.Read().Single(c => c.Repeat != null).Title == "开组会", "recurring reminder not saved");
+        Local("下一个提醒是什么");
+        Check(_lastReply.Contains("开组会") && _lastLookup != null, "next local reminder");
+        Local("把第一项标为完成");
+        Check(PendingNote && _lastReply.Contains("确认完成"), "speech action bound to brief");
+        Local("确认完成");
+        Check(!PendingNote && _lastReply.Contains("下次") && Library.Read().Length == 2, "advance series without duplication");
+        Local("半小时后再提醒我");
+        Check(_lastReply.Contains("没有弹出") && Library.Read().Length == 2, "no phantom snooze");
+        using (var notice = _reminder = new ReminderForm(2) { Opacity = 0 })
+        {
+            notice.Show();
+            Local("十分钟后再提醒我");
+            Check(notice.Visible && !notice.Postpone, "multiple alerts require explicit scope");
+            Local("全部半小时后再提醒我");
+            Check(!notice.Visible && notice.Postpone && notice.DelayMinutes == 30, "snooze active reminders without writing tasks");
+            _reminder = null;
+        }
         Console.WriteLine("Memory tray: local CRUD, suggestion review, task separation, disclosure and opt-in passed.");
     }
 }

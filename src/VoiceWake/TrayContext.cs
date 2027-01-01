@@ -82,6 +82,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _menu.Preferences.Click += (_, _) => ShowPreferences();
         _menu.Memories.Click += (_, _) => ShowMemory();
         _menu.Library.Click += (_, _) => OpenLibrary();
+        _menu.Today.Click += (_, _) => OpenLibrary(query: ClipAgenda.TodayView);
         _menu.Preview.Click += (_, _) => Preview();
         _menu.Share.Checked = !_settings.YieldToOtherMicApps;
         _menu.Share.Click += (_, _) => _engine.SetYieldToOtherMicApps(!_menu.Share.Checked);

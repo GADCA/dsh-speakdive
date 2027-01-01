@@ -246,7 +246,7 @@ internal sealed partial class TrayContext
         if ((_notebook?.Expire(tick) == true || _clips?.Expire(tick) == true) && !_inputBusy)
         {
             if (_activeNote != null) CancelReplySpeech();
-            _memoryAnswer = new("确认已过期，未更改记忆。", "请重新说一遍", "确认已过期。");
+            _memoryAnswer = new("确认已过期，没有更改。", "请重新说一遍", "确认已过期。");
         }
         if (_desk.Expire(tick))
         {

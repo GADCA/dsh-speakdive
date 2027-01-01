@@ -7,7 +7,7 @@ namespace VoiceWake;
 
 internal sealed record Clip(string Id, string Title, string Text, string Group, string Source, string Origin,
     DateTimeOffset Created, DateTimeOffset Updated, string[] Tags, bool Pinned = false, bool Done = false,
-    DateTimeOffset? Due = null);
+    DateTimeOffset? Due = null, ClipRepeat? Repeat = null);
 
 /// <summary>One independent UTF-8 document per item. No side effects when searching
 /// or opening an empty library. The source label is display data, never a path to open.</summary>
@@ -46,6 +46,8 @@ internal sealed class ClipLibrary(string directory)
         if (!Groups.Contains(item.Group) || !Sources.Contains(item.Source) || item.Origin == null ||
             item.Origin.Length > 2048 || !SingleLine(item.Origin))
             throw new InvalidOperationException("请检查收藏分类和来源。");
+        if (item.Repeat != null && (item.Done || item.Due is not { } due || !ClipSchedule.Fits(item.Repeat, due)))
+            throw new InvalidOperationException("请检查提醒时间与重复规则是否一致。");
         if (item.Tags == null || item.Tags.Length > 12 ||
             item.Tags.Any(t => string.IsNullOrWhiteSpace(t) || t.Length > 24 || !SingleLine(t)))
             throw new InvalidOperationException("最多 12 个标签，每个标签限 1 至 24 个字符。");
@@ -119,9 +121,10 @@ internal sealed class ClipLibrary(string directory)
 
     internal Clip[] Read() => ReadCore(false, false);
     internal Clip[] ReadFresh() => ReadCore(true, false);
-    internal Clip[] ReadScheduled() => ReadCore(false, true);
+    internal Clip[] ReadScheduled() => ReadScheduled(DateTimeOffset.Now);
+    internal Clip[] ReadScheduled(DateTimeOffset now) => ReadCore(false, true, now);
 
-    private Clip[] ReadCore(bool fresh, bool scheduled) => Safely(() =>
+    private Clip[] ReadCore(bool fresh, bool scheduled, DateTimeOffset? at = null) => Safely(() =>
     {
         lock (_readLock)
         {
@@ -133,7 +136,9 @@ internal sealed class ClipLibrary(string directory)
                 return Array.Empty<Clip>();
             }
             var next = new Dictionary<string, Entry>(_cache.Count);
-            var clips = Scan(next, fresh, scheduled);
+            // Cache the stored anchor, never the occurrence projected for one poll.
+            var now = at ?? DateTimeOffset.Now;
+            var clips = Scan(next, fresh, scheduled).Select(item => ClipSchedule.Current(item, now));
             var items = scheduled ? clips.OrderBy(c => c.Due).ToArray() :
                 clips.OrderByDescending(c => c.Pinned).ThenByDescending(c => c.Updated).ThenBy(c => c.Id).ToArray();
             _cache = next;
@@ -200,10 +205,12 @@ internal sealed class ClipLibrary(string directory)
             Id = old?.Id ?? Guid.NewGuid().ToString("N"), Created = old?.Created ?? now, Updated = now,
             Source = old?.Source ?? draft.Source, Origin = old?.Origin ?? draft.Origin
         };
-        if (old == null || old.Text != saved.Text || old.Due != saved.Due)
+        if (old == null || old.Text != saved.Text || old.Due != saved.Due || old.Repeat != saved.Repeat)
         {
             string key = DuplicateKey(saved.Text);
-            if (Scan().Any(c => c.Id != saved.Id && c.Due == saved.Due && DuplicateKey(c.Text) == key))
+            if (Scan().Any(c => c.Id != saved.Id && (c.Due == saved.Due ||
+                saved.Repeat != null && c.Repeat == saved.Repeat && c.Due?.TimeOfDay == saved.Due?.TimeOfDay)
+                && DuplicateKey(c.Text) == key))
                 throw new InvalidOperationException("这条内容已经收藏过了。");
         }
         string dest = PathFor(saved.Id);
@@ -277,9 +284,16 @@ internal sealed class ClipLibrary(string directory)
         var matches = Topics.Where(t => Regex.IsMatch(hay, t.Pattern)).ToList();
         var tags = matches.Select(t => t.Tag).Concat(Regex.Matches(sample, @"(?:^|\s)[#＃]([\p{L}\p{N}_-]{1,24})(?=\s|$|[，。])")
             .Select(m => m.Groups[1].Value)).Distinct(StringComparer.OrdinalIgnoreCase).Take(6).ToArray();
-        var due = source is "语音" or "速记" or "剪贴板" ? ParseDue(leading, now) : null;
+        DateTimeOffset? due = null;
+        ClipRepeat? repeat = null;
+        if (source is "语音" or "速记" or "剪贴板")
+        {
+            if (!ClipSchedule.HasRepeatCue(leading)) due = ParseDue(leading, now);
+            else if (source != "剪贴板" && ClipSchedule.TryParse(leading, now, out var first, out repeat))
+                due = first;
+        }
         string group = due != null ? "待办" : matches.FirstOrDefault().Group ?? "其他";
-        return new("", headline, text, group, source, origin, now, now, tags, Due: due);
+        return new("", headline, text, group, source, origin, now, now, tags, Due: due, Repeat: repeat);
     }
 
     private static string First(string text, int limit)
@@ -290,9 +304,9 @@ internal sealed class ClipLibrary(string directory)
     }
 
     // Explicit local clocks only. Do not invent a reminder time for “明天开会”.
-    private const string Day = @"今天|今日|今晚|明天|明日|明早|明晚|后天|大后天|(?:下|本|这)?(?:周|星期)[一二三四五六日天]|(?:[0-9]{4}年)?[0-9]{1,2}月[0-9]{1,2}[日号]|[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}";
-    private const string Period = "凌晨|清晨|早上|上午|中午|下午|晚上|傍晚";
-    private static readonly Regex Clock = new(
+    internal const string Day = @"今天|今日|今晚|明天|明日|明早|明晚|后天|大后天|(?:下|本|这)?(?:周|星期)[一二三四五六日天]|(?:[0-9]{4}年)?[0-9]{1,2}月[0-9]{1,2}[日号]|[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}";
+    internal const string Period = "凌晨|清晨|早上|上午|中午|下午|晚上|傍晚";
+    internal static readonly Regex Clock = new(
         @"(?<![0-9])(?:(?<day>" + Day + @")\s*(?:(?:提醒我|记得|安排在|定在|约在|要在|的)\s*)?)?(?:(?<period>" + Period + @")\s*)?" +
         @"(?<hour>[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})(?:" +
         @"[:：](?<minute>[0-9]{1,2})(?![0-9])|[点時时](?:钟|(?<minute>半|一刻|三刻|[0-9]{1,2}|[零〇一二三四五六七八九十]{1,3})分?)?)");
@@ -302,6 +316,8 @@ internal sealed class ClipLibrary(string directory)
         string input;
         try { input = First(text, 200).Normalize(NormalizationForm.FormKC); }
         catch (ArgumentException) { return null; }
+        if (ClipSchedule.HasRepeatCue(input))
+            return ClipSchedule.TryParse(input, now, out var first, out _) ? first : null;
         if (Regex.Match(input, @"^(?:请|帮我|请帮我)?(?:提醒我[，,\s]*)?([0-9]{1,3}|[零一二两三四五六七八九十]{1,3})(分钟|个?小时)(?:之|以)?后") is { Success: true } relative)
         {
             int n = Number(relative.Groups[1].Value);
@@ -322,7 +338,7 @@ internal sealed class ClipLibrary(string directory)
         return new DateTimeOffset(wall, offset);
     }
 
-    private static TimeOnly? ReadClock(Match time)
+    internal static TimeOnly? ReadClock(Match time)
     {
         string day = time.Groups["day"].Value, period = time.Groups["period"].Value;
         int hour = Number(time.Groups["hour"].Value);
@@ -345,7 +361,7 @@ internal sealed class ClipLibrary(string directory)
         _ => true
     };
 
-    private static int Number(string number)
+    internal static int Number(string number)
     {
         if (int.TryParse(number, out int n)) return n;
         string s = number.Replace('两', '二').Replace('〇', '零').TrimStart('零');
@@ -488,6 +504,14 @@ internal sealed class ClipLibrary(string directory)
             if (!asksTime || item.Due != null) return true;
             string excerpt = plan.Excerpt(item, 200);
             return Clock.IsMatch(excerpt) || Range.IsMatch(excerpt) || Clock.IsMatch(item.Title) || Range.IsMatch(item.Title);
+        }
+        if (next || byDue)
+        {
+            // A recurring note can match a future date even if its last alert is overdue.
+            DateTimeOffset from;
+            try { from = next ? clock : new DateTimeOffset(window!.Value.From); }
+            catch (ArgumentOutOfRangeException) { return []; }
+            items = items.Select(c => ClipSchedule.OnOrAfter(c, from));
         }
         var ranked = plan.Rank(items.Where(Matches)).Where(p => HasTimeEvidence(p.Item));
         bool recent = date == "" && Regex.IsMatch(q, "最近|上次|上一[条次]|最新");

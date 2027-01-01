@@ -55,6 +55,7 @@ internal static class UpdateUiSelfTest
             TrayContext.RunConversationUiSelfTest(root);
             MemoryUiSelfTest.Run();
             LibraryUiSelfTest.Run();
+            LibraryRepeatUiSelfTest.Run();
             LibraryAskForm.SelfTest();
             var release = new Releases();
             using var http = new HttpClient(release);

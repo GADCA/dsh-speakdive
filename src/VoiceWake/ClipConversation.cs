@@ -7,15 +7,17 @@ internal sealed record ClipTurn(MemoryAnswer? Answer = null, LibraryCommand Comm
 
 // Only an explicit instruction from the user creates a draft. Quoted material,
 // desktop task output and model text never enter this parser as instructions.
-internal sealed class ClipConversation(ClipLibrary library)
+internal sealed partial class ClipConversation(ClipLibrary library)
 {
     private Clip? _draft;
     private long _deadline;
-    internal bool Pending => _draft != null;
-    internal void Clear() => _draft = null;
+    internal bool Pending => _draft != null || _completion != null;
+    internal bool NeedsTime => _untimed != null;
+    internal void Clear() { _draft = null; _completion = null; _brief = null; _untimed = null; }
     internal bool Expire(long tick)
     {
-        if (!Pending || tick < _deadline) return false;
+        if (_brief != null && tick >= _brief.Until) _brief = null;
+        if ((!Pending && !NeedsTime) || tick < _deadline) return false;
         Clear();
         return true;
     }
@@ -28,29 +30,48 @@ internal sealed class ClipConversation(ClipLibrary library)
         Name + @"[里中]?的?|" + Name + @"[里中](?:有|关于|的)?)" + Separator + "(.*)$");
     private static readonly Regex Add = new(Prefix + @"(随手记(?:一下|一笔)?|记一笔|记个笔记|做个速记|加入知识库|存到知识库|添加待办|新建待办|记一下|记下来|记下|收藏一下|收藏(?=[，,:：\s]))" + Separator + "(.*)$");
     private static readonly Regex Ask = new(Prefix + @"(?:问问?|向)(?:我的?)?" + Name + Separator + "(.*)$");
-    private static readonly Regex Remind = new(Prefix + @"((?:提醒我|(?:今天|今晚|明[日天早晚]|后天|大后天|周|下周|星期|上午|下午|早上|晚上|[0-9一二两三四五六七八九十])[^。！？?]{0,20}提醒我).+)$");
+    private static readonly Regex Remind = new(Prefix + @"((?:提醒我|(?:每(?=个?[周天日月年星早晚晨工礼]|一|隔|[0-9])|工作日|隔天|隔周|今天|今晚|明[日天早晚]|后天|大后天|周|下周|星期|凌晨|上午|下午|早上|中午|傍晚|晚上|[0-9零一二两三四五六七八九十])[^。！？?]{0,32}提醒我).*)$");
     private static readonly Regex Personal = new(@"^(?:以后叫我|称呼我|我的?(?:昵称|生日|名字|姓名|口味|职业|喜好|习惯|偏好|专业|家乡)|我(?:最|平时|一般)?(?:叫|不?喜欢|不?爱|常用|偏好|习惯|过敏|不吃|不喝))");
-    private static readonly Regex Guard = new(@"确认(?:收藏|执行|修改|删除|排队|记住|提交)|\[\[|【【");
+    private static readonly Regex Guard = new(@"确认(?:收藏|提醒|完成|执行|修改|删除|排队|记住|提交)|\[\[|【【");
 
     private static ClipTurn Notice(string s) => new(new(s, "随手记 · 仅本机", s));
 
     internal ClipTurn? Handle(string raw, long tick)
     {
         var draft = _draft;
+        var untimed = _untimed;
+        var brief = _brief;
+        var completion = _completion;
         Clear();
         string key = FollowUp.NormalizeStopText(raw);
         try
         {
-            if (key == "确认收藏")
+            if (untimed != null && tick < _deadline)
+            {
+                if (key is "取消" or "取消提醒" or "不用了" or "不设了" or "算了" or "确认执行" or "确认排队" or "确认提交")
+                    return Notice("已取消，没有添加提醒。");
+                if (TimeResponse(untimed, raw) is { } filled) return Handle(filled, tick);
+            }
+            if (key == "确认完成")
+                return CommitCompletion(completion, tick);
+            if (completion != null && key is "取消" or "取消完成" or "算了" or "不用了" or "确认执行" or "确认提交" or "确认排队")
+                return Notice("已取消，待办没有改变。");
+            if (key is "确认收藏" or "确认提醒")
             {
                 if (draft == null || tick >= _deadline) return Notice("没有待确认的收藏。");
+                if (key == "确认提醒" && draft.Due == null) return Notice("这条收藏没有提醒时间，已取消。");
+                if (draft.Repeat != null && draft.Due <= DateTimeOffset.Now)
+                    return Notice("首次提醒时间已过，请重新设置。");
                 var saved = library.Save(draft);
-                string done = saved.Due is { } due ? "已添加待办 · " + LibraryUi.DueDate(due) : "已收藏到「" + saved.Group + "」";
+                string done = saved.Repeat != null ? $"已设{ClipSchedule.Label(saved.Repeat)}提醒 · {LibraryUi.DueDate(saved.Due!.Value)}" :
+                    saved.Due is { } due ? "已添加待办 · " + LibraryUi.DueDate(due) : "已收藏到「" + saved.Group + "」";
                 return new(new(done, "点击查看随手记", done, saved.Text, Changed: true, LibraryQuery: "", ClipId: saved.Id));
             }
-            if (draft != null && key is "取消" or "不用了" or "取消收藏" or "算了" or "不记了" or "不要记了" or
+            if (draft != null && key is "取消" or "不用了" or "取消收藏" or "取消提醒" or "算了" or "不记了" or "不要记了" or
                 "确认执行" or "确认排队" or "确认提交" or "确认记住" or "确认修改" or "确认删除")
                 return Notice("已取消，没有收藏。");
+
+            if (Agenda(key, brief, tick) is { } agenda) return agenda;
 
             if (Regex.IsMatch(key, Prefix + @"(?:打开|查看|进入)(?:我的?)?" + Name + "$") || key is "随手记" or "知识库")
                 return new(Command: LibraryCommand.Open);
@@ -90,17 +111,33 @@ internal sealed class ClipConversation(ClipLibrary library)
             if (MemoryConversation.IsSensitive(body) || Guard.IsMatch(FollowUp.NormalizeStopText(body)) ||
                 body.Contains("[[") || body.Contains("【【") || body.Length > 500 || !body.Any(char.IsLetterOrDigit))
                 return Notice("这条内容不适合语音收藏。");
+            if (reminder.Success)
+            {
+                if (Regex.IsMatch(FollowUp.NormalizeStopText(body), @"(?:不要|不用|无需|取消|停止|别)(?:再)?提醒我"))
+                    return Notice("没有添加提醒。已有的提醒可在随手记中修改。");
+                if (AskForTime(ref body, tick) is { } prompt) return prompt;
+            }
             var next = ClipLibrary.Draft(body, "语音");
-            if (reminder.Success && (next.Due == null || next.Due <= DateTimeOffset.Now || Regex.IsMatch(body, "每[日天周月年]|每天|工作日|循环|重复")))
+            if (next.Repeat == null && ClipSchedule.HasRepeatCue(body) &&
+                (reminder.Success || verb.EndsWith("待办") || body.Contains("提醒我")))
+                return Notice("请说清重复日期和时间，例如每周五下午三点提醒我开组会。");
+            if (reminder.Success && (next.Due == null || next.Due <= DateTimeOffset.Now))
                 return Notice("请说一个未来的具体时间，例如明天下午三点提醒我开会。");
+            if (reminder.Success && body.EndsWith("提醒我")) return Notice("请说出要提醒的事情。");
             if (verb.EndsWith("待办")) next = next with { Group = "待办" };
-            string title = next.Due is { } time ? LibraryUi.DueDate(time) + " · " + body : body;
-            const string hint = "说「确认收藏」或「取消」";
+            if (reminder.Success && ReminderSubject(body) is { Length: > 0 and <= 100 } subject)
+                next = next with { Title = subject };
+            string title = next.Repeat != null ? $"{ClipSchedule.Label(next.Repeat)} {next.Due!.Value.LocalDateTime:HH:mm} · {next.Title}" :
+                next.Due is { } time ? LibraryUi.DueDate(time) + " · " + (reminder.Success ? next.Title : body) : body;
+            string hint = next.Due != null ? "说「确认提醒」或「取消」" : "说「确认收藏」或「取消」";
             _draft = next;
             _deadline = tick + 20000;
-            string speech = next.Due is { } dueAt ? $"要添加{LibraryUi.DueDate(dueAt)}的待办吗？" :
+            string speech = next.Repeat != null ?
+                $"要在{ClipSchedule.Label(next.Repeat)}{next.Due!.Value.LocalDateTime:HH:mm}提醒你吗？第一次是{LibraryUi.DueDate(next.Due.Value)}。" :
+                next.Due is { } dueAt ? $"要添加{LibraryUi.DueDate(dueAt)}的待办吗？" :
                 body.Length <= 48 ? $"要收藏「{body}」吗？" : "请核对屏幕上的内容，再决定是否收藏。";
-            return new(new(title, hint, speech, title + "\n\n20 秒内" + hint));
+            var first = next.Repeat == null ? "" : "\n首次提醒　" + LibraryUi.DueDate(next.Due!.Value);
+            return new(new(title, hint, speech, title + first + "\n\n20 秒内" + hint));
         }
         catch (InvalidOperationException ex) { return Notice(ex.Message); }
     }

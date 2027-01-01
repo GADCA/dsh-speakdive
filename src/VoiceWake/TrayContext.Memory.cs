@@ -6,7 +6,7 @@ internal sealed partial class TrayContext
     private MemoryConversation Notebook => _notebook ??= new MemoryConversation(() => MemoryLocation.Open(_settings),
         query => _clips?.Recall(query));
     private MemoryAnswer? _memoryAnswer, _activeNote;
-    private bool PendingNote => _notebook?.Pending == true || _clips?.Pending == true;
+    private bool PendingNote => _notebook?.Pending == true || _clips?.Pending == true || _clips?.NeedsTime == true;
 
     private void CloseNote()
     {
@@ -24,7 +24,9 @@ internal sealed partial class TrayContext
     private bool HandleMemory(string text)
     {
         var tick = Environment.TickCount64;
-        var turn = (_clips ??= new ClipConversation(Library)).Handle(text, tick);
+        var turn = SnoozeAlert(text);
+        if (turn == null) turn = (_clips ??= new ClipConversation(Library)).Handle(text, tick);
+        else _clips?.Clear();
         if (turn != null) _notebook?.Clear();
         var answer = turn != null ? turn.Answer : Notebook.Handle(text, tick);
         if (turn == null && answer == null && MemoryLocation.AllowSuggestions)
