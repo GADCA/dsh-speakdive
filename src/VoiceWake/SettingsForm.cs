@@ -21,6 +21,8 @@ internal sealed class SettingsForm : Form
     private readonly ScalePicker _scale;
     private readonly UpdatePage _updates;
     private readonly RadioButton _updatesTab;
+    private readonly RadioButton _memoryTab;
+    private readonly MemoryPage _memory;
     private readonly Button _save = new SettingsButton("保存", true) { Bounds = new(442, 10, 76, 32) };
     private readonly Button _close = new SettingsButton("关闭", false) { Bounds = new(354, 10, 80, 32) };
     private readonly List<Control> _editors = new();
@@ -136,6 +138,56 @@ internal sealed class SettingsForm : Form
         _silence = Number(pauses, 0, "说话停顿", "普通模式下，停顿达到这个时长就结束收音。", settings.Vad.SilenceMs, 200, 5000, 50, 0, "毫秒");
         _early = Number(pauses, 1, "句末停顿", "识别到完整句子后提前结束收音。设为 0 关闭。", settings.Vad.EarlySilenceMs, 0, 5000, 50, 0, "毫秒");
 
+        var memoryHost = Page("记忆库", "\uE82D", out _memoryTab);
+        _memory = new MemoryPage(() => MemoryLocation.Open(_settings));
+        var references = Toggle(false);
+        references.Location = new Point(480, 20);
+        references.AccessibleName = "允许模型参考";
+        references.AccessibleDescription = "关闭后，新版语音桥不再从记忆库中提取资料，仍可在本机查看和修改。";
+        var label = Caption("允许模型参考", 9.2f);
+        label.Location = new Point(389, 23);
+        label.Cursor = Cursors.Hand;
+        label.Click += (_, _) => references.PerformToggle();
+        var how = new LinkLabel
+        {
+            Text = "语音用法", LinkColor = Blue, ActiveLinkColor = Ink, AutoSize = true,
+            LinkBehavior = LinkBehavior.HoverUnderline, Location = new Point(105, 24)
+        };
+        how.LinkClicked += (_, _) =>
+        {
+            using var guide = new ReplyForm(
+                "「记住，我喜欢喝乌龙茶」\n核对内容后，20 秒内说「确认记住」或「取消」。\n\n" +
+                "「我喜欢喝什么」\n在本机查找。也可以问「你还记得我的昵称吗」。\n\n" +
+                "「把刚才那条改成我喜欢喝花茶」\n查到一条记忆后，30 秒内可更正。核对后说「确认修改」。\n\n" +
+                "「忘掉花茶」\n核对要删除的内容，再说「确认删除」。\n\n" +
+                "「按我的偏好推荐一种饮料」\n在边聊边办中，打开「允许模型参考」后，语音桥可把最多三条相关偏好发给模型。关闭可停止新版语音桥后续的记忆查询。已发出的内容不会撤回。",
+                "记忆库 · 语音用法");
+            guide.ShowDialog(this);
+        };
+        memoryHost.Controls.AddRange([_memory, label, references, how]);
+        references.Click += (_, _) =>
+        {
+            try { MemoryLocation.AllowReferences = references.Checked; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                MessageBox.Show(this, "无法保存这个选项，请检查本机数据目录权限。", "记忆库", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            references.Checked = MemoryLocation.AllowReferences;
+            _memory.DescribeSharing(references.Checked);
+        };
+        _search.Add("允许模型参考", "记忆库 隐私 本机 个性化", _memoryTab, references);
+        _search.Add("记忆库", "记住 忘记 搜索记忆 偏好 长期记忆 添加 修改 删除 小本本 语音用法", _memoryTab, _memory.SearchBox);
+        _memoryTab.CheckedChanged += (_, _) =>
+        {
+            if (_memoryTab.Checked)
+            {
+                references.Checked = MemoryLocation.AllowReferences;
+                _memory.DescribeSharing(references.Checked);
+                _memory.RefreshBook();
+            }
+            RefreshFooter();
+        };
+
         var updateHost = Page("软件更新", "\uE895", out _updatesTab);
         updateHost.Controls.Add(_updates);
         // Repeating Enter in search must never trigger the install action.
@@ -200,7 +252,7 @@ internal sealed class SettingsForm : Form
         var item = new SettingsTab(glyph)
         {
             Text = title, Appearance = Appearance.Button, BackColor = Side, TabIndex = _pageCount + 1,
-            Bounds = new(10, _pageCount == 5 ? 320 : 122 + _pageCount * 33, 152, 31),
+            Bounds = new(10, _pageCount >= 5 ? 320 + (_pageCount - 5) * 33 : 122 + _pageCount * 33, 152, 31),
             Font = new Font(Font.FontFamily, 9.5f), Cursor = Cursors.Hand
         };
         item.CheckedChanged += (_, _) =>
@@ -283,9 +335,9 @@ internal sealed class SettingsForm : Form
         var available = new Size(Math.Min(work.Width, ideal.Width), Math.Min(work.Height, ideal.Height));
         if (Size != available) Size = available;
         int D(int logical) => LogicalToDeviceUnits(logical);
-        bool shortSidebar = ClientSize.Height < D(385);
+        bool shortSidebar = ClientSize.Height < D(422);
         _navigation.AutoScroll = false;
-        _version.Top = Math.Max(D(361), ClientSize.Height - D(40));
+        _version.Top = Math.Max(D(394), ClientSize.Height - D(40));
         foreach (var tab in _navigation.Controls.OfType<SettingsTab>()) tab.Width = D(shortSidebar ? 132 : 152);
         _search.FitSidebar(shortSidebar);
         _navigation.AutoScroll = shortSidebar;
@@ -317,12 +369,25 @@ internal sealed class SettingsForm : Form
         else _updates.CheckOnOpen();
     }
 
+    internal void OpenMemory()
+    {
+        _search.Clear();
+        if (_memoryTab.Checked) _memory.RefreshBook();
+        else _memoryTab.Checked = true;
+    }
+
+    internal void RefreshMemory()
+    {
+        if (_memoryTab.Checked) _memory.RefreshBook();
+    }
+
     private void RefreshFooter()
     {
         bool onlyUpdates = _updatesTab.Checked && !_dirty;
-        _save.Visible = !onlyUpdates;
+        bool compact = onlyUpdates || _memoryTab.Checked && !_dirty;
+        _save.Visible = !compact;
         _save.Enabled = _dirty;
-        _close.Left = onlyUpdates ? _save.Left : _save.Left - _close.Width - LogicalToDeviceUnits(8);
+        _close.Left = compact ? _save.Left : _save.Left - _close.Width - LogicalToDeviceUnits(8);
         _close.Text = _dirty ? "取消" : _updates.Checking && onlyUpdates ? "取消操作" : "关闭";
         _early.Conflict = _early.Value > _silence.Value;
         var invalid = InvalidNumber;
@@ -336,6 +401,8 @@ internal sealed class SettingsForm : Form
                 ? "保存并重启助手后，唤醒阈值生效" : "有未保存的更改    Ctrl+S 保存";
         else if (onlyUpdates)
             _status.Text = _updates.Checking ? "关闭窗口将取消本次操作" : "仅在确认后下载并安装";
+        else if (_memoryTab.Checked)
+            _status.Text = "对记忆的更改会立即生效";
         else if (_settings.Kws.Threshold != _startupThreshold)
             _status.Text = "已保存，重启助手后应用唤醒阈值";
         else
@@ -344,7 +411,12 @@ internal sealed class SettingsForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData == (Keys.Control | Keys.F)) { _search.BeginSearch(); return true; }
+        if (keyData == (Keys.Control | Keys.F))
+        {
+            if (_memoryTab.Checked && !_search.HasQuery) { _memory.SearchBox.Focus(); _memory.SearchBox.SelectAll(); }
+            else _search.BeginSearch();
+            return true;
+        }
         if (keyData == (Keys.Control | Keys.S)) { SaveSettings(); return true; }
         if (keyData == Keys.Escape && _search.HasQuery) { _search.Clear(); return true; }
         if (keyData == Keys.Escape && InvalidNumber is { ContainsFocus: true } invalid)

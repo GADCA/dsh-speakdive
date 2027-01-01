@@ -9,12 +9,13 @@ internal sealed partial class TrayContext
     private BridgeClient.Event? _resuming;
     private VoiceIntent? _awaitResume;
     private bool _captioning;
+    private int? _memoryCount;
 
     private void CaptionSentence(int epoch, string sentence, int number)
     {
         if (epoch != _replyEpoch || !_replySpeaking || _speechStream == null || _inputBusy) return;
         _captioning = true;
-        _overlay.ShowSentence(sentence, number);
+        _overlay.ShowSentence(sentence, number, _memoryCount);
     }
 
     private sealed record SpeechBookmark(BridgeClient.SpeechPart[] Parts, int Count)
@@ -137,7 +138,7 @@ internal sealed partial class TrayContext
         {
             _announcingTask = false;
             if (OnAssistantReply(string.IsNullOrEmpty(preview.action) ? parts[0].text! : preview.action,
-                false, false, "", parts[0].text, false, parts, partial: true))
+                false, false, "", parts[0].text, false, parts, partial: true, memoryCount: preview.memoryCount))
                 _pendingPreview = null;
         }
     }

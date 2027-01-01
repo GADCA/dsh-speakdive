@@ -129,6 +129,8 @@ internal static class ClientSelfTest
                 "fit a narrow monitor at large display scaling");
             ConversationDeskSelfTest.Run(Check);
             SpeechStreamSelfTest.Run(Check).GetAwaiter().GetResult();
+            MemoryBookSelfTest.Run(Check);
+            MemoryConversationSelfTest.Run(Check);
             Check(DialogueClientSelfTest.Run() == 0, "independent dialogue mailbox");
             Console.WriteLine($"client: {passed} passed");
             return 0;

@@ -12,7 +12,7 @@ internal sealed class DialogueClient
 {
     private readonly string _heartbeat, _folder;
     private string? _instance;
-    private bool _ttsEnabled, _streamSpeech;
+    private bool _ttsEnabled, _streamSpeech, _withMemory;
     private long _started, _lastBeat;
     private (string? stage, string? action, int count)? _progress;
     // Snapshot the values, never the mutable event handed to the playback queue.
@@ -29,7 +29,7 @@ internal sealed class DialogueClient
         _folder = Path.Combine(bridge, "dialogue");
     }
 
-    private sealed record Beat(int version, int duplex, long at, string? instanceId);
+    private sealed record Beat(int version, int duplex, long at, string? instanceId, int memory = 0, string? memoryDir = null);
 
     private static FileStream Open(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -50,8 +50,15 @@ internal sealed class DialogueClient
 
     public bool IsAvailable(long now) => Heartbeat(now) != null;
 
+    internal static bool MatchesDirectory(string directory, string? reported)
+    {
+        if (string.IsNullOrWhiteSpace(reported) || !Path.IsPathFullyQualified(reported)) return false;
+        try { return string.Equals(directory, Path.TrimEndingDirectorySeparator(Path.GetFullPath(reported)), StringComparison.OrdinalIgnoreCase); }
+        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException) { return false; }
+    }
+
     public string Submit(string text, bool ttsEnabled, long speechEndAt, long utteranceDoneAt, string conversationId,
-        bool streamSpeech = false)
+        bool streamSpeech = false, string? memoryDirectory = null)
     {
         if (Active != null) throw new InvalidOperationException("上一句对话仍在处理中");
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
@@ -60,12 +67,15 @@ internal sealed class DialogueClient
         var now = DateTimeOffset.Now;
         long tFinal = now.ToUnixTimeMilliseconds();
         var beat = Heartbeat(tFinal) ?? throw new InvalidOperationException("前台对话不可用，请检查或重载新版语音桥");
+        if (memoryDirectory != null && (beat.memory != 1 || !MatchesDirectory(memoryDirectory, beat.memoryDir)))
+            throw new InvalidOperationException("请重载新版语音桥，并核对记忆库目录。");
         var name = $"cmd-{now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.json";
         var packet = new
         {
             ts = now.ToString("yyyy-MM-dd HH:mm:ss"), text, tFinal, speechEndAt, utteranceDoneAt,
             ttsEnabled, instanceId = beat.instanceId, conversationId,
-            streamSpeech = ttsEnabled && streamSpeech ? 1 : (int?)null
+            streamSpeech = ttsEnabled && streamSpeech ? 1 : (int?)null,
+            useMemory = memoryDirectory != null ? true : (bool?)null
         };
         string inbox = Path.Combine(_folder, "inbox");
         Directory.CreateDirectory(inbox);
@@ -83,6 +93,7 @@ internal sealed class DialogueClient
         _instance = beat.instanceId;
         _ttsEnabled = ttsEnabled;
         _streamSpeech = ttsEnabled && streamSpeech;
+        _withMemory = memoryDirectory != null;
         _prefix = null;
         _lastBeat = beat.at;
         _started = tFinal;
@@ -167,6 +178,7 @@ internal sealed class DialogueClient
 
         var path = Path.Combine(_folder, "out", name);
         var ev = Read(path, name, out bool invalid);
+        if (ev != null && (!_withMemory || ev.memoryCount is < 0 or > 3)) ev.memoryCount = null;
         if (invalid || (ev?.state is "working" or "done" && !AcceptSpeech(ev)))
             return Abort("分句语音与回答不一致，已停止播报");
         if (ev?.state is "done" or "error" or "cancelled")
@@ -190,7 +202,7 @@ internal sealed class DialogueClient
             if (_progress == progress) return null;
             _progress = progress;
             return new BridgeClient.Event { file = name, state = "working", stage = ev.stage,
-                action = ev.action, speechParts = ev.speechParts };
+                action = ev.action, speechParts = ev.speechParts, memoryCount = ev.memoryCount };
         }
         if (_progress == null && now - _started >= 5000) return Abort("前台对话未响应，请检查语音桥");
         return null;

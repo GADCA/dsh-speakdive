@@ -158,5 +158,6 @@ internal sealed partial class TrayContext
         Write(Path.Combine(bridge, "heartbeat.json"),
             new { version = 2, duplex = 1, instanceId, at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
         CheckStreaming(dialogue, instanceId);
+        CheckNotebook(dialogue, instanceId);
     }
 }

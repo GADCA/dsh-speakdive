@@ -39,6 +39,7 @@ internal sealed class BridgeClient
         public string? text { get; set; }
         public string? speechText { get; set; }
         public SpeechPart[]? speechParts { get; set; }
+        public int? memoryCount { get; set; }
         public string? audioPath { get; set; }
         public bool followUp { get; set; }
         public bool endConversation { get; set; }

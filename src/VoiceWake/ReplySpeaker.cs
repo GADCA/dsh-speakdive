@@ -181,8 +181,23 @@ internal sealed class ReplySpeaker
     private async Task PlayAsync(string mp3, CancellationToken ct, string? sentence = null)
     {
         ct.ThrowIfCancellationRequested();
+        using var reader = new AudioFileReader(mp3);
+        await PlayProviderAsync(reader, ct, sentence).ConfigureAwait(false);
+    }
+
+    // Personal notes must not use a network voice or persist in the TTS cache.
+    internal async Task SpeakMemoryAsync(string text, CancellationToken ct)
+    {
+        var pcm = await Task.Run(() => MemorySpeech.Render(text), ct)
+            .WaitAsync(TimeSpan.FromSeconds(6), ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        using var reader = new RawSourceWaveStream(new MemoryStream(pcm, false), new WaveFormat(22050, 16, 1));
+        await PlayProviderAsync(reader.ToSampleProvider().ToWaveProvider(), ct, null).ConfigureAwait(false);
+    }
+
+    private async Task PlayProviderAsync(IWaveProvider reader, CancellationToken ct, string? sentence)
+    {
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using (var reader = new AudioFileReader(mp3))
         using (var output = new WaveOutEvent())
         {
             output.PlaybackStopped += (_, e) =>

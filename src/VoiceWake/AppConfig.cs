@@ -109,6 +109,8 @@ public sealed class AppSettings
     public bool DuplexOnWake { get; set; }
     public bool DuplexStreamSpeech { get; set; } = true;
     public bool DuplexNoiseGuard { get; set; }
+    // An optional local override for installations whose DSH bridge uses memoryDir.
+    public string MemoryDir { get; set; } = "";
     private int _duplexIdleSeconds = 60;
     public int DuplexIdleSeconds
     {

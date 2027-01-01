@@ -80,6 +80,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _menu.Stop.Click += (_, _) => { if (_assistantWorking) CancelBackground(); else StopInteraction(); };
         _menu.Start.Click += (_, _) => ListenNow();
         _menu.Preferences.Click += (_, _) => ShowPreferences();
+        _menu.Memories.Click += (_, _) => ShowMemory();
         _menu.Preview.Click += (_, _) => Preview();
         _menu.Share.Checked = !_settings.YieldToOtherMicApps;
         _menu.Share.Click += (_, _) => _engine.SetYieldToOtherMicApps(!_menu.Share.Checked);
@@ -114,7 +115,7 @@ internal sealed partial class TrayContext : ApplicationContext
             _overlay.ShowNotice(text);
             if (_desk.Active || _sideTurn) _replyHold = Environment.TickCount64 + 1800;
         });
-        _engine.FastEyeStopped += () => InputUi(EndContinuous);
+        _engine.FastEyeStopped += () => InputUi(() => { CloseNote(); EndContinuous(); });
         if (args.Contains("--paused")) _engine.SetUserPaused(true);
         _engine.Start();
         InitializeUpdates(args);
@@ -197,6 +198,7 @@ internal sealed partial class TrayContext : ApplicationContext
                 _overlay.ShowThinking();
                 break;
             case EngineState.Error:
+                CloseNote();
                 if (_desk.Active) EndChat(announce: false);
                 if (!_replySpeaking) _overlay.ShowNotice("麦克风暂不可用", "请检查设备连接或麦克风权限");
                 break;
@@ -204,6 +206,7 @@ internal sealed partial class TrayContext : ApplicationContext
             case EngineState.Paused:
             case EngineState.Yielding:
             case EngineState.Starting:
+                if (st is EngineState.Paused or EngineState.Yielding) CloseNote();
                 if ((st is EngineState.Paused or EngineState.Yielding) && _desk.Active) EndChat(announce: false);
                 if (st == EngineState.Listening && (_desk.Active || _assistantWorking) && _replyHold == 0)
                 {
@@ -254,6 +257,7 @@ internal sealed partial class TrayContext : ApplicationContext
     // The user's voice owns the foreground. Never send a desktop cancellation on a wake.
     private void InterruptVoice()
     {
+        _memoryAnswer = null;
         _awaitResume = null;
         _dialogue.Cancel();
         _desk.DropQuestion();
@@ -266,6 +270,15 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void StopInteraction()
     {
+        bool stopNote = PendingNote || _activeNote != null || _memoryAnswer != null;
+        CloseNote();
+        if (stopNote)
+        {
+            InterruptVoice();
+            if (_engine.FollowUpActive) _engine.CancelListening();
+            RenderStandby();
+            return;
+        }
         ++_previewId;
         if (_previewing) { _previewing = false; _overlay.FadeOut(); return; }
         if (_desk.Active && (_replySpeaking || _dialogue.Active != null))
@@ -286,6 +299,7 @@ internal sealed partial class TrayContext : ApplicationContext
         if (handsFree && !_desk.Active) return;
         if (handsFree && ConversationDesk.IsAside(text, _settings.DuplexNoiseGuard))
         {
+            CloseNote();
             // No clipboard write, request, or approval for a bystander's aside.
             _desk.Decline();
             TaskChanged();
@@ -293,6 +307,7 @@ internal sealed partial class TrayContext : ApplicationContext
             return;
         }
         _lastActivity = Environment.TickCount64;
+        if (HandleMemory(text)) return;
         var route = ConversationDesk.Route(text, _desk.Proposal != null, DateTime.Now);
         if (_desk.Active && HandleStreamControl(route, text)) return;
         InterruptVoice();
@@ -354,7 +369,7 @@ internal sealed partial class TrayContext : ApplicationContext
         try
         {
             int interval = _assistantWorking || _dialogue.Active != null || _desk.Active || _desk.Proposal != null ||
-                _desk.Answer != null || _desk.Completion != null || _replyHold != 0 ? 80 : 700;
+                _desk.Answer != null || _desk.Completion != null || _replyHold != 0 || _memoryAnswer != null || PendingNote ? 80 : 700;
             if (_poll.Interval != interval) _poll.Interval = interval;
             PollConversation();
             _pollWarned = false;
@@ -367,7 +382,8 @@ internal sealed partial class TrayContext : ApplicationContext
     }
 
     private bool OnAssistantReply(string rawText, bool followUpFlag, bool endConversationFlag, string audioPath,
-        string? spokenText, bool unconfirmed, BridgeClient.SpeechPart[]? parts = null, bool partial = false, bool silent = false)
+        string? spokenText, bool unconfirmed, BridgeClient.SpeechPart[]? parts = null, bool partial = false, bool silent = false,
+        int? memoryCount = null)
     {
         var parsed = FollowUp.StripMarker(rawText);
         string text = DisplayReply(parsed.Text, unconfirmed);
@@ -380,6 +396,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _lastReply = string.IsNullOrWhiteSpace(parsed.Text) ? text : parsed.Text;
         _lastSummary = text;
         _menu.Read.Enabled = true;
+        _memoryCount = memoryCount;
         bool audible = _settings.TtsEnabled && !silent;
         ShowAnswer(text, audible);
         _replySpeaking = true;
@@ -406,7 +423,7 @@ internal sealed partial class TrayContext : ApplicationContext
     {
         if (_desk.Proposal is { } proposal)
             _overlay.ShowConversation(proposal, _desk.Active ? "核对后说「确认执行」或「取消」" : "点任务条核对并确认");
-        else _overlay.ShowReply(text, spoken);
+        else _overlay.ShowReply(text, spoken, _memoryCount);
     }
 
     /// <summary>
@@ -414,7 +431,7 @@ internal sealed partial class TrayContext : ApplicationContext
     /// CancelReplySpeech() stops WaveOut/Edge-TTS immediately, so two replies never overlap.
     /// </summary>
     private async Task SpeakReplyAfterAsync(Task previous, string text, int epoch, CancellationTokenSource cts,
-        string audioPath, SpeechStream? stream)
+        string audioPath, SpeechStream? stream, bool privateSpeech = false)
     {
         var speaker = new ReplySpeaker(_settings.TtsVoice, _settings.TtsRate,
             Path.Combine(AppPaths.Root, "scripts", "edge_tts_helper.py"), Path.Combine(_bridge.Folder, "tts-cache"), _settings.TtsPython, _engine);
@@ -443,6 +460,7 @@ internal sealed partial class TrayContext : ApplicationContext
                     throw new InvalidOperationException("No offline playback fixture");
                 await _offlineStreamPlayer(stream, cts.Token).ConfigureAwait(false);
             }
+            else if (privateSpeech) await speaker.SpeakMemoryAsync(text, cts.Token).ConfigureAwait(false);
             else if (stream != null) await speaker.SpeakStreamAsync(stream, cts.Token).ConfigureAwait(false);
             else if (!string.IsNullOrWhiteSpace(audioPath) && File.Exists(audioPath))
             {
@@ -466,7 +484,7 @@ internal sealed partial class TrayContext : ApplicationContext
         {
             if (epoch != _replyEpoch) { cts.Dispose(); return; }
             if (ReferenceEquals(_replyCts, cts)) _replyCts = null;
-            if (error != null) Log.Warn("tts speak failed: " + (error.GetBaseException().Message ?? error.ToString()));
+            if (error != null) Log.Warn(privateSpeech ? "Local note voice unavailable" : "tts speak failed: " + error.GetBaseException().Message);
             cts.Dispose();
             FinishReply(ok);
         });
@@ -475,6 +493,7 @@ internal sealed partial class TrayContext : ApplicationContext
     /// <summary>Stop the current reply audio and invalidate its continuation (new reply / barge-in).</summary>
     private void CancelReplySpeech()
     {
+        _activeNote = null;
         RetireStream(interrupted: true);
         _replyEpoch++;
         var old = _replyCts;
@@ -500,6 +519,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _replySpeaking = false;
         _engine.SetTtsSpeaking(false);
         UpdateStatusText();
+        if (_activeNote != null) { FinishNote(spoke); return; }
         bool followUp = _replyFollowUp;
         _replyFollowUp = false;
         bool endConversation = _replyEndConversation;

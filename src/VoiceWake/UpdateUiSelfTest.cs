@@ -53,6 +53,7 @@ internal static class UpdateUiSelfTest
             Environment.SetEnvironmentVariable("VOICEWAKE_ROOT", root.FullName);
             AppPaths.FindRoot();
             TrayContext.RunConversationUiSelfTest(root);
+            MemoryUiSelfTest.Run();
             var release = new Releases();
             using var http = new HttpClient(release);
             var service = new UpdateService(root.FullName, http, "1.3.0");
@@ -158,6 +159,12 @@ internal static class UpdateUiSelfTest
                     throw new InvalidOperationException("Voice selection must follow speech playback");
             }
             Visit("唤醒与识别", "唤醒阈值");
+            Visit("记忆库", "搜索记忆");
+            var allow = (SettingSwitch)Editor("允许模型参考");
+            allow.PerformToggle();
+            if (allow.Checked || MemoryLocation.AllowReferences) throw new InvalidOperationException("Privacy switch was not applied");
+            allow.PerformToggle();
+            if (!allow.Checked || !MemoryLocation.AllowReferences) throw new InvalidOperationException("Privacy switch stayed disabled");
             VerifyDraft(true);
             if (release.Requests != 0) throw new InvalidOperationException("Switching settings pages triggered an update check");
             form.WindowState = FormWindowState.Minimized;

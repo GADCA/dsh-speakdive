@@ -143,16 +143,26 @@ internal sealed class OverlayForm : Form
         UpdateContent(new(CapsuleState.Work, title.TrimEnd('…'), hint));
     }
 
-    public void ShowReply(string text, bool spoken = true)
+    private static string? SourceLabel(int? memories) => memories switch
+    {
+        > 0 => $"参考了 {memories} 条记忆",
+        0 => "未找到相关记忆",
+        _ => null
+    };
+
+    public void ShowReply(string text, bool spoken = true, int? memories = null)
         => UpdateContent(new(CapsuleState.Reply, text, Duplex
-            ? spoken ? "正在播报 · 点小球插话" : "可以接着说 · 点击查看全文"
+            ? (SourceLabel(memories) ?? (spoken ? "正在播报" : "可以接着说")) + (spoken ? " · 点小球插话" : " · 点击查看全文")
             : spoken ? "正在播报 · 点击查看全文" : "点击查看全文"));
 
     public void ShowConversation(string title, string detail, bool thinking = false) =>
         UpdateContent(new(thinking ? CapsuleState.Work : CapsuleState.Listen, title, detail));
 
-    public void ShowSentence(string text, int number) =>
-        UpdateContent(new(CapsuleState.Reply, text, $"第 {number} 句 · 点小球插话"));
+    public void ShowSentence(string text, int number, int? memories = null) =>
+        UpdateContent(new(CapsuleState.Reply, text, (SourceLabel(memories) ?? $"第 {number} 句") + " · 点小球插话"));
+
+    internal void ShowNote(MemoryAnswer note) =>
+        UpdateContent(new(CapsuleState.Reply, note.Title, note.Caption));
 
     public void SetTask(string? text)
     {

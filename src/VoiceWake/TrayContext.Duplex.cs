@@ -48,6 +48,7 @@ internal sealed partial class TrayContext
 
     private void EndChat(bool announce = true)
     {
+        CloseNote();
         bool active = _desk.Active;
         bool discarded = _desk.Waiting != 0;
         InterruptVoice();
@@ -199,14 +200,16 @@ internal sealed partial class TrayContext
                 try
                 {
                     _dialogue.Submit(request.Text, _settings.TtsEnabled, _engine.LastSpeechEndUtcMs,
-                        _engine.LastUtteranceFinishedUtcMs, _desk.Id, _desk.Active && _settings.DuplexStreamSpeech);
+                        _engine.LastUtteranceFinishedUtcMs, _desk.Id, _desk.Active && _settings.DuplexStreamSpeech,
+                        _desk.Active && MemoryConversation.WantsContext(request.Text) ? MemoryLocation.DirectoryFor(_settings) : null);
                     _silentTurn = null;
                     _desk.Question = request.Text;
                     _poll.Interval = 80;
                     TaskChanged();
                     _overlay.ShowConversation(request.Text, "正在想 · 可随时插话", true);
                 }
-                catch (InvalidOperationException) { Say("前台对话未连接，请在 DSH 重载新版语音桥。"); }
+                catch (InvalidOperationException) { Say(MemoryConversation.WantsContext(request.Text)
+                    ? "无法使用记忆库，请重载新版语音桥并核对目录。" : "前台对话未连接，请在 DSH 重载新版语音桥。"); }
                 catch (Exception ex)
                 {
                     Log.Warn("dialogue submit: " + ex.GetType().Name);
@@ -240,6 +243,11 @@ internal sealed partial class TrayContext
     {
         long tick = Environment.TickCount64;
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (_notebook?.Expire(tick) == true && !_inputBusy)
+        {
+            if (_activeNote != null) CancelReplySpeech();
+            _memoryAnswer = new("确认已过期，未更改记忆。", "请重新说一遍", "确认已过期。");
+        }
         if (_desk.Expire(tick))
         {
             TaskChanged();
@@ -251,7 +259,7 @@ internal sealed partial class TrayContext
             _engine.State is EngineState.Listening or EngineState.Showing);
         if (task != null && (task.id != null || task.state == "error"))
         {
-            _managedCompletion = _managedTask || _desk.Active || _sideTurn || _inputBusy;
+            _managedCompletion = _managedTask || _desk.Active || _sideTurn || _inputBusy || PendingNote || _memoryAnswer != null || _activeNote != null;
             EndWorkingState();
             _desk.Completed(task, tick);
             _announceAfter = tick + (_managedCompletion ? 500 : 0);
@@ -268,11 +276,16 @@ internal sealed partial class TrayContext
             _lastProgress = tick;
             _desk.Report(task);
             TaskChanged();
-            if (_canPresent && !_desk.Active && !_sideTurn && _replyHold == 0)
+            if (_canPresent && !_desk.Active && !_sideTurn && _replyHold == 0 && !PendingNote && _memoryAnswer == null)
                 _overlay.ShowWorking(task.step, task.stage ?? "正在处理", task.action ?? "");
         }
 
-        if (_replySpeaking || _inputBusy || _dialogue.Active != null) _lastActivity = tick;
+        if (_replySpeaking || _inputBusy || _dialogue.Active != null || PendingNote || _memoryAnswer != null) _lastActivity = tick;
+        if (_memoryAnswer != null || PendingNote || _activeNote != null)
+        {
+            if (_memoryAnswer is { } answer && _canPresent) PresentNote(answer);
+            return;
+        }
         if (_desk.Active && tick - _lastActivity > _settings.DuplexIdleSeconds * 1000L &&
             _desk.Answer == null && _desk.Proposal == null && _desk.Waiting == 0)
         {
@@ -310,7 +323,8 @@ internal sealed partial class TrayContext
             }
             var parts = isTask ? null : ready.speechParts;
             if (!OnAssistantReply(text, ready.followUp, ready.endConversation, audio, spoken, ready.resultUnconfirmed,
-                parts, silent: !isTask && ready.file != null && ready.file == _silentTurn)) return;
+                parts, silent: !isTask && ready.file != null && ready.file == _silentTurn,
+                memoryCount: isTask ? null : ready.memoryCount)) return;
             // Replaying speech must not repeat a desktop effect or re-arm an old confirmation.
             if (_desk.Active && _desk.Proposal == null && !ready.endConversation && ready.error == null &&
                 !ReferenceEquals(ready, _resuming))
