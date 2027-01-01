@@ -9,6 +9,7 @@ internal sealed partial class TrayContext
     private TasksForm? _tasks;
     private BridgeClient.Event? _repeatable;
     private bool _sideTurn, _managedTask, _managedCompletion, _announcingTask, _autoSession;
+    private string? _lastPreviewFile;
     private long _lastActivity, _replyHold, _announceAfter, _refreshStandby;
     private bool _showStandby;
     private bool _inputBusy => _engine.State is EngineState.Woken or EngineState.Recognizing;
@@ -202,7 +203,8 @@ internal sealed partial class TrayContext
                 {
                     _dialogue.Submit(request.Text, _settings.TtsEnabled, _engine.LastSpeechEndUtcMs,
                         _engine.LastUtteranceFinishedUtcMs, _desk.Id, _desk.Active && _settings.DuplexStreamSpeech,
-                        _desk.Active && MemoryConversation.WantsContext(request.Text) ? MemoryLocation.DirectoryFor(_settings) : null);
+                        _desk.Active && MemoryConversation.WantsContext(request.Text) ? MemoryLocation.DirectoryFor(_settings) : null,
+                        preferLocalVoice: _settings.PreferLocalVoice);
                     _silentTurn = null;
                     _desk.Question = request.Text;
                     _poll.Interval = 80;
@@ -272,8 +274,10 @@ internal sealed partial class TrayContext
                 return;
             }
         }
-        else if (task?.state == "working" && tick - _lastProgress >= 300)
+        else if (task?.state == "working" && (tick - _lastProgress >= 300 ||
+            task.stage == "正在准备语音" && _lastPreviewFile != task.file))
         {
+            if (task.stage == "正在准备语音") _lastPreviewFile = task.file;
             _lastProgress = tick;
             _desk.Report(task);
             TaskChanged();

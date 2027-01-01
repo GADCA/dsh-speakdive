@@ -1,6 +1,6 @@
 {
   "name": "@local/voice-wake-bridge",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": false,
   "type": "module",
   "description": "连接 SpeakDive 和 DSH，分别处理前台对话与后台语音任务，支持流式问答和独立打断。",

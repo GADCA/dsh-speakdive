@@ -14,6 +14,9 @@ internal sealed class UpdatePage : Panel
     private readonly Label _title = Caption("准备检查更新", 12, true);
     private readonly Label _detail = Caption("连接 GitHub 正式版…", 9);
     private readonly Label _last = Caption("", 9);
+    private readonly Label _bridgeInfo = Caption("", 8.7f);
+    private readonly Label _bridgeState = Caption("", 9, true);
+    private readonly System.Windows.Forms.Timer _bridgeTimer = new() { Interval = 2500 };
     private readonly Label _icon = new() { TextAlign = ContentAlignment.MiddleCenter, Font = new("Segoe Fluent Icons", 19) };
     private readonly Button _action = new SettingsButton("检查更新", true);
     private readonly LinkLabel _refresh = new() { Text = "重新检查", AutoSize = true, Visible = false,
@@ -40,7 +43,7 @@ internal sealed class UpdatePage : Panel
         _blocked = blocked;
         _handoff = handoff;
         _updateSucceeded = updateSucceeded;
-        Bounds = new Rectangle(26, 65, ContentWidth, 320);
+        Bounds = new Rectangle(26, 60, ContentWidth, 338);
         var card = new SettingsGroup { Bounds = new Rectangle(0, 0, ContentWidth, 172) };
         _icon.Bounds = new Rectangle(12, 9, 38, 40);
         _title.Location = new Point(51, 16);
@@ -61,7 +64,7 @@ internal sealed class UpdatePage : Panel
         };
         card.Controls.AddRange([_icon, _title, _detail, _progress, local, _action, _refresh]);
 
-        var options = new SettingsGroup { Bounds = new Rectangle(0, 192, ContentWidth, RowHeight * 2) };
+        var options = new SettingsGroup { Bounds = new Rectangle(0, 182, ContentWidth, 153) };
         AutoCheck = Toggle(automatic);
         Row(options, 0, "自动检查更新", "启动后及每 12 小时检查一次。此开关立即生效。", AutoCheck);
         AutoCheck.Click += (_, _) =>
@@ -74,7 +77,15 @@ internal sealed class UpdatePage : Panel
             }
         };
         var separator = new Panel { Bounds = new(16, RowHeight, ContentWidth - 32, 1), BackColor = Line };
-        _last.Location = new Point(14, 87);
+        var bridge = Caption("DSH 语音桥", 9.7f);
+        bridge.ForeColor = Ink;
+        bridge.Location = new Point(14, 72);
+        _bridgeInfo.Location = new Point(14, 94);
+        _bridgeState.AutoSize = false;
+        _bridgeState.TextAlign = ContentAlignment.MiddleRight;
+        _bridgeState.SetBounds(ContentWidth - 170, 70, 154, 22);
+        var divider = new Panel { Bounds = new(16, 121, ContentWidth - 32, 1), BackColor = Line };
+        _last.Location = new Point(14, 128);
         _last.Text = updateSucceeded switch
         {
             true => "已更新至 " + CurrentVersion,
@@ -83,7 +94,7 @@ internal sealed class UpdatePage : Panel
         };
         var notes = new LinkLabel
         {
-            Text = "版本记录  ↗", AutoSize = true, Location = new Point(398, 87),
+            Text = "版本记录  ↗", AutoSize = true, Location = new Point(398, 128),
             LinkColor = Blue, LinkBehavior = LinkBehavior.HoverUnderline
         };
         notes.LinkClicked += (_, _) =>
@@ -91,8 +102,27 @@ internal sealed class UpdatePage : Panel
             try { Process.Start(new ProcessStartInfo("https://github.com/GADCA/dsh-speakdive/releases") { UseShellExecute = true }); }
             catch { MessageBox.Show(this, "无法打开系统浏览器，请检查默认浏览器设置。", "版本记录"); }
         };
-        options.Controls.AddRange([separator, _last, notes]);
+        options.Controls.AddRange([separator, bridge, _bridgeState, _bridgeInfo, divider, _last, notes]);
         Controls.AddRange([card, options]);
+        _bridgeTimer.Tick += (_, _) => RefreshBridge();
+        VisibleChanged += (_, _) =>
+        {
+            if (IsDisposed || Disposing) return;
+            _bridgeTimer.Enabled = Visible;
+            if (Visible) RefreshBridge();
+        };
+    }
+
+    internal void RefreshBridge()
+    {
+        var status = BridgeClient.ReadStatus(Path.Combine(AppPaths.DataDir, "voice-bridge"),
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        _bridgeState.ForeColor = HC ? Ink : status.NeedsReload ? Color.FromArgb(159, 87, 16) :
+            status.Online ? Color.FromArgb(11, 130, 101) : Muted;
+        _bridgeState.Text = !status.Online ? "未连接" : status.NeedsReload ? "待重载" : $"已连接   {status.Release}";
+        _bridgeInfo.Text = !status.Online ? "启动 DSH，并确认已启用「语音唤醒桥」。" :
+            status.NeedsReload ? $"请在 DSH 重新启用「语音唤醒桥」，加载 {BridgeClient.RequiredVersion} 或更新版。" :
+            status.Duplex ? "快速问答、电脑操作和边聊边办均已连接。" : "普通任务已连接，边聊边办暂不可用。";
     }
 
     // Repeated clicks from outside the page must never act as consent to install.
@@ -228,6 +258,7 @@ internal sealed class UpdatePage : Panel
     {
         if (disposing && !_lifetime.IsCancellationRequested)
         {
+            _bridgeTimer.Dispose();
             _lifetime.Cancel();
             if (!_busy) DiscardStage();
             _lifetime.Dispose();

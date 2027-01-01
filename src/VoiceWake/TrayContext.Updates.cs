@@ -67,6 +67,7 @@ internal sealed partial class TrayContext
             {
                 if (RestartBlocker() != null) return;
                 _overlay.ShowNotice("dsh-speakdive " + _updates.CurrentVersion,
+                    _bridge.Status(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).NeedsReload ? "请在 DSH 中重载语音唤醒桥" :
                     args.Contains("--updated") ? "更新成功 · 已运行新版本" :
                     _engine.UserPaused ? "已更新 · 监听已暂停" :
                     _engine.State == EngineState.Error ? "请检查麦克风和语音模型" :

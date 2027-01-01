@@ -32,6 +32,8 @@ internal static class ClientSelfTest
             Check(edit.OverlayScalePercent == 82, "existing installations start compact");
             Check(!edit.DuplexOnWake && edit.DuplexIdleSeconds == 60, "existing installations wait for an explicit chat");
             Check(edit.DuplexStreamSpeech && !edit.DuplexNoiseGuard, "streaming and guard defaults");
+            Check(!edit.PreferLocalVoice, "keep the existing voice by default");
+            edit.PreferLocalVoice = true;
             edit.DuplexStreamSpeech = false;
             edit.DuplexNoiseGuard = true;
             edit.DuplexOnWake = true;
@@ -44,6 +46,7 @@ internal static class ClientSelfTest
             using (var saved = JsonDocument.Parse(File.ReadAllBytes(local)))
             {
                 var root = saved.RootElement;
+                Check(settings.PreferLocalVoice && AppSettings.Load().PreferLocalVoice, "remember local voice preference");
                 Check(root.GetProperty("untouched").GetInt32() == 42 && root.GetProperty("vad").GetProperty("private").GetBoolean(),
                     "preserve user-defined fields");
                 Check(!root.TryGetProperty("reduceMotion", out _) && settings.Vad.SilenceMs == 1400 &&
@@ -84,9 +87,17 @@ internal static class ClientSelfTest
             Check(rejected && !Directory.Exists(Path.Combine(dir.FullName, "inbox")), "never dispatch to legacy bridge");
             Post("heartbeat", new { at = now, version = 2, instanceId = "first" });
             Check(client.IsOnline(now) && !client.IsOnline(now + 20000), "heartbeat TTL");
+            Check(client.Status(now).NeedsReload && !client.Status(now + 20000).NeedsReload, "legacy runtime versus offline");
+            Post("heartbeat", new { at = now, version = 2, instanceId = "first", bridgeVersion = "untrusted label", duplex = 1 });
+            Check(client.Status(now) is { Release: null, NeedsReload: true }, "ignore invalid bridge display text");
+            Post("heartbeat", new { at = now, version = 2, instanceId = "first", bridgeVersion = "1.7.0", duplex = 1 });
+            Check(client.Status(now).NeedsReload, "detect pre-upgrade module");
+            Post("heartbeat", new { at = now, version = 2, instanceId = "first", bridgeVersion = "1.8.0", duplex = 1 });
+            Check(client.Status(now) is { Release: "1.8.0", NeedsReload: false, Duplex: true }, "live bridge capabilities");
             string a = client.Submit("打开编辑器", false, 1, 2);
             using (var record = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(dir.FullName, "inbox", a))))
-                Check(!record.RootElement.GetProperty("ttsEnabled").GetBoolean(), "text-only setting");
+                Check(!record.RootElement.GetProperty("ttsEnabled").GetBoolean() && record.RootElement.GetProperty("preview").GetInt32() == 1,
+                    "text-only setting and explicit preview");
             Check(client.Cancel() && File.Exists(Path.Combine(client.Folder, "cancel", a)), "independent cancellation marker");
             string b = client.Submit("接着查天气", true, 3, 4);
             Post("reply", new { file = a, id = "a", text = "迟到的回复" });
@@ -141,6 +152,7 @@ internal static class ClientSelfTest
             MeetingWorkflowSelfTest.Run(Check);
             MeetingTranscriptionSelfTest.Run(Check);
             ScreenClipSelfTest.Run(Check);
+            BridgeNotificationsSelfTest.Run(dir.FullName, Check);
             Check(DialogueClientSelfTest.Run() == 0, "independent dialogue mailbox");
             Console.WriteLine($"client: {passed} passed");
             return 0;

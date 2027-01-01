@@ -155,12 +155,14 @@ internal static class UpdateUiSelfTest
             Visit("悬浮窗", "减少动效");
             Visit("声音与播报", "朗读回复");
             var speech = (CheckBox)Editor("朗读回复");
+            var localVoice = (CheckBox)Editor("优先本机播报");
+            if (!localVoice.Visible || localVoice.Checked) throw new InvalidOperationException("Local voice must be opt-in");
             var voice = Editor("Edge 备用音色");
             bool initialSpeech = speech.Checked;
             foreach (bool enabled in new[] { !initialSpeech, initialSpeech })
             {
                 speech.Checked = enabled;
-                if (!voice.Visible || voice.Enabled != enabled || streaming.Enabled != enabled)
+                if (!voice.Visible || voice.Enabled != enabled || streaming.Enabled != enabled || localVoice.Enabled != enabled)
                     throw new InvalidOperationException("Voice selection must follow speech playback");
             }
             Visit("唤醒与识别", "唤醒阈值");
@@ -182,6 +184,21 @@ internal static class UpdateUiSelfTest
             VerifyVisible();
             if (!Tab("软件更新").Checked || !page.Visible || available != release.Version || !item.AccessibleName!.Contains(release.Version))
                 throw new InvalidOperationException("Failed to reach the update page");
+            var bridgeDir = Directory.CreateDirectory(Path.Combine(AppPaths.DataDir, "voice-bridge")).FullName;
+            void CheckBridge(string? version, string expected, int age = 0)
+            {
+                File.WriteAllText(Path.Combine(bridgeDir, "heartbeat.json"), JsonSerializer.Serialize(new
+                {
+                    version = 2, bridgeVersion = version, at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - age,
+                    instanceId = "ui-test", duplex = 1
+                }));
+                page.RefreshBridge();
+                if (!Descendants(page).OfType<Label>().Any(l => l.Visible && l.Text == expected))
+                    throw new InvalidOperationException("Bridge runtime state missing");
+            }
+            CheckBridge(null, "待重载");
+            CheckBridge("1.8.0", "已连接   1.8.0");
+            CheckBridge("1.8.0", "未连接", 22000);
             item.PerformClick();
             if (release.Requests != 1) throw new InvalidOperationException("Second click must not install");
             query.Text = "检查更新";

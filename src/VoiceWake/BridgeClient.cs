@@ -66,22 +66,39 @@ internal sealed class BridgeClient
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return null; }
     }
 
-    public bool IsOnline(long now) => Heartbeat(now) != null;
+    internal const string RequiredVersion = "1.8.0";
+    internal readonly record struct Connection(string? Instance, string? Release, bool Duplex)
+    {
+        public bool Online => Instance != null;
+        public bool NeedsReload => Online && (!Version.TryParse(Release, out var v) || v < Version.Parse(RequiredVersion));
+    }
 
-    private string? Heartbeat(long now)
+    public bool IsOnline(long now) => Status(now).Online;
+    private string? Heartbeat(long now) => Status(now).Instance;
+    internal Connection Status(long now) => ReadStatus(Folder, now);
+
+    internal static Connection ReadStatus(string folder, long now)
     {
         try
         {
-            var file = Path.Combine(Folder, "heartbeat.json");
-            if (!File.Exists(file)) return null;
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(file));
-            return doc.RootElement.TryGetProperty("version", out var version) && version.TryGetInt32(out int protocol)
-                && protocol >= 2 && doc.RootElement.TryGetProperty("at", out var at) && at.TryGetInt64(out long stamp)
-                && now - stamp is >= -5000 and < 18000
-                && doc.RootElement.TryGetProperty("instanceId", out var id) && id.GetString() is { Length: > 0 } instance
-                ? instance : null;
+            var file = Path.Combine(folder, "heartbeat.json");
+            if (!File.Exists(file)) return default;
+            using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (input.Length > 16384) return default;
+            using var doc = JsonDocument.Parse(input);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("version", out var version) || !version.TryGetInt32(out int protocol) ||
+                protocol < 2 || !root.TryGetProperty("at", out var at) || !at.TryGetInt64(out long stamp) ||
+                now - stamp is < -5000 or >= 18000 || !root.TryGetProperty("instanceId", out var id) ||
+                string.IsNullOrWhiteSpace(id.GetString())) return default;
+            string? release = root.TryGetProperty("bridgeVersion", out var v) && v.ValueKind == JsonValueKind.String &&
+                v.GetString() is { Length: <= 15 } label && Version.TryParse(label, out var parsed) &&
+                parsed.Build >= 0 && parsed.Revision < 0 && parsed.ToString() == label ? label : null;
+            bool duplex = root.TryGetProperty("duplex", out var flag) && flag.ValueKind == JsonValueKind.Number &&
+                flag.TryGetInt32(out var enabled) && enabled == 1;
+            return new(id.GetString(), release, duplex);
         }
-        catch (Exception e) when (e is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException) { return null; }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException) { return default; }
     }
 
     public string Submit(string text, bool ttsEnabled, long speechEndAt, long utteranceDoneAt)
@@ -91,7 +108,7 @@ internal sealed class BridgeClient
         string name = $"cmd-{now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.json";
         long tFinal = Now;
         _instance = Heartbeat(tFinal) ?? throw new InvalidOperationException("语音桥未连接");
-        var record = new { ts = now.ToString("yyyy-MM-dd HH:mm:ss"), text, tFinal, speechEndAt, utteranceDoneAt, ttsEnabled, instanceId = _instance };
+        var record = new { ts = now.ToString("yyyy-MM-dd HH:mm:ss"), text, tFinal, speechEndAt, utteranceDoneAt, ttsEnabled, preview = 1, instanceId = _instance };
         string json = JsonSerializer.Serialize(record, new JsonSerializerOptions
             { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
         var inbox = Path.Combine(_data, "inbox");

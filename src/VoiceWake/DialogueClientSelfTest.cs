@@ -68,6 +68,14 @@ internal static class DialogueClientSelfTest
             Check(client.Poll(now + 7000)?.action == "好的", "progress past initial deadline");
             Check(client.Cancel() && client.Cancel() && File.Exists(PathFor("cancel", a)) && !File.Exists(output),
                 "foreground cancellation and cleanup");
+            string localVoice = client.Submit("打个招呼", true, 123, 456, "chat-1", true, preferLocalVoice: true);
+            using (var command = JsonDocument.Parse(File.ReadAllBytes(PathFor("inbox", localVoice))))
+            {
+                var rec = command.RootElement;
+                Check(rec.GetProperty("localVoice").GetInt32() == 1 && rec.GetProperty("streamSpeech").GetInt32() == 1 &&
+                    rec.GetProperty("ttsEnabled").GetBoolean(), "local synthesis keeps streaming segmentation");
+            }
+            Check(client.Cancel(), "retire local speech request");
             string b = Ask();
             Post(output, new { file = a, instanceId = "one", state = "done", id = "late", text = "晚到" });
             Check(a != b && client.Poll(now) == null && client.Active == b, "late response cannot steal next turn");

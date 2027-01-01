@@ -13,7 +13,7 @@ internal sealed class SettingsForm : Form
     private readonly SettingsSearch _search = new();
     private readonly LinkLabel _version = new();
     private readonly Label _status = Caption("", 8.7f);
-    private readonly SettingSwitch _followUp, _copy, _reduce, _followScreen, _cue, _mute, _speech;
+    private readonly SettingSwitch _followUp, _copy, _reduce, _followScreen, _cue, _mute, _speech, _localVoice;
     private readonly SettingNumber _wait, _initialWait, _silence, _early, _threshold, _rate;
     private readonly VoicePicker _voice;
     private readonly SettingSwitch _duplex, _streamSpeech, _noiseGuard;
@@ -115,10 +115,13 @@ internal sealed class SettingsForm : Form
         UpdateSample();
 
         var sound = Page("声音与播报", "\uE767", out _);
-        var playback = Group(sound, "播放", 0);
+        var playback = new SettingsGroup { Bounds = new(26, 61, ContentWidth, RowHeight * 3) };
+        var backup = new SettingsGroup { Bounds = new(26, 267, ContentWidth, RowHeight * 2) };
+        sound.Controls.AddRange([playback, backup]);
         _mute = SwitchRow(playback, 0, "聆听时静音", "收音和识别时静音系统声音，结束后自动恢复。", settings.MuteOtherSpeakersWhileListening);
         _speech = SwitchRow(playback, 1, "朗读回复", "关闭后只在悬浮窗中显示文字。", settings.TtsEnabled);
-        var backup = Group(sound, "Edge 备用语音", 1);
+        _localVoice = SwitchRow(playback, 2, "优先本机播报", "使用 Windows 语音，省去等待云端合成的时间。", settings.PreferLocalVoice);
+        _search.Add("快速播报", "本地 语音 立即 延迟 速度", _tab, _localVoice);
         _voice = new VoicePicker(settings.TtsVoice);
         AddRow(backup, 0, "Edge 备用音色", "仅在使用 Edge 语音时生效。", _voice, aliases: "男声 女声 晓晓 云希 晓伊 云健");
         int.TryParse(settings.TtsRate?.TrimEnd('%'), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rate);
@@ -127,9 +130,9 @@ internal sealed class SettingsForm : Form
         _speech.CheckedChanged += (_, _) =>
         {
             if (!_speech.Checked) _rate.CancelInvalidInput();
-            _voice.Enabled = _rate.Enabled = _streamSpeech.Enabled = _speech.Checked;
+            _voice.Enabled = _rate.Enabled = _streamSpeech.Enabled = _localVoice.Enabled = _speech.Checked;
         };
-        _voice.Enabled = _rate.Enabled = _streamSpeech.Enabled = _speech.Checked;
+        _voice.Enabled = _rate.Enabled = _streamSpeech.Enabled = _localVoice.Enabled = _speech.Checked;
 
         var recognition = Page("唤醒与识别", "\uE720", out _);
         var wake = Group(recognition, "唤醒", 0);
@@ -227,6 +230,7 @@ internal sealed class SettingsForm : Form
         // Repeating Enter in search must never trigger the install action.
         _search.Add("检查更新", "下载 安装 版本 升级 GitHub 重启", _updatesTab, _updatesTab);
         _search.Add("自动检查更新", "自动更新 定时", _updatesTab, _updates.AutoCheck);
+        _search.Add("DSH 语音桥", "版本 插件 重载 连接", _updatesTab, _updatesTab);
         _content.Controls.Add(_search.Results);
         _updatesTab.CheckedChanged += (_, _) =>
         {
@@ -493,7 +497,7 @@ internal sealed class SettingsForm : Form
             DuplexStreamSpeech = _streamSpeech.Checked, DuplexNoiseGuard = _noiseGuard.Checked,
             OverlayScalePercent = _scale.Percent, FollowActiveScreen = _followScreen.Checked, ReduceMotion = _reduce.Checked, CopyTranscript = _copy.Checked,
             PlayCueSound = _cue.Checked, MuteOtherSpeakersWhileListening = _mute.Checked, TtsEnabled = _speech.Checked,
-            TtsVoice = _voice.VoiceId,
+            TtsVoice = _voice.VoiceId, PreferLocalVoice = _localVoice.Checked,
             TtsRate = _rate.Value == _originalRate ? _settings.TtsRate : _rate.Value.ToString("+0;-0;+0", CultureInfo.InvariantCulture) + "%",
             Vad = new VadSettings
             {

@@ -16,6 +16,7 @@ const B = 'cmd-002.json'
 async function fixture(t, opts = {}) {
   let now = opts.now ?? Date.now()
   const disk = new Map()
+  const watchers = new Map(), scans = []
   const events = {}
   const snapshots = [], logs = [], reads = [], tools = new Map()
   const notePath = path.join(opts.config?.memoryDir || 'state/memory', 'MEMORY.md')
@@ -25,6 +26,14 @@ async function fixture(t, opts = {}) {
   const has = (file) => disk.has(path.normalize(file))
   const missing = () => { throw Object.assign(Error('not present in test'), { code: 'ENOENT' }) }
   const fileOps = {
+    watch(dir, options, callback) {
+      if (opts.noWatch) throw Error('not supported')
+      const watcher = new EventEmitter()
+      watcher.on('change', callback)
+      watcher.close = () => watchers.delete(dir)
+      watchers.set(dir, watcher)
+      return watcher
+    },
     mkdirSync() {}, appendFileSync() {}, existsSync: has,
     readFileSync: (k, encoding) => {
       const data = disk.get(k) ?? missing()
@@ -46,6 +55,7 @@ async function fixture(t, opts = {}) {
       if (path.dirname(to) === path.join('state', 'dialogue', 'out')) snapshots.push(get(to))
     },
     readdirSync(dir, options) {
+      scans.push(dir)
       return [...disk.keys()].filter(k => path.dirname(k) === dir)
         .map(k => options?.withFileTypes ? { name: path.basename(k), isFile: () => true } : path.basename(k))
     },
@@ -118,6 +128,7 @@ async function fixture(t, opts = {}) {
   await start()
   const emit = (type, data = {}) => events['session/event']({ id: 'test' }, { type, data })
   return {
+    watchers, scans, signal: (dir, file) => watchers.get(path.normalize(dir)).emit('change', 'rename', file),
     disk, put, get, has, deliveries, prompts, cancels, launches, synths, emit, created, snapshots,
     reads, tools, logs, selections, notes: text => disk.set(notePath, text),
     lookup: query => tools.get('voice_memory').execute({ query }),
@@ -148,13 +159,86 @@ async function fixture(t, opts = {}) {
   }
 }
 
+test('renames wake only affected inboxes, ignore temporary files and coalesce notification bursts', async t => {
+  const h = await fixture(t, { async *stream() { yield delta('{"answer":"二楼","evidence":[{"source":1,"quote":"二楼"}]}') } })
+  assert.equal(h.watchers.size, 6)
+  h.command(A, '现在几点了', { ttsEnabled: false })
+  h.ask(A, '现在几点了')
+  h.read(A)
+  h.scans.length = 0
+  h.signal('inbox', A + '.tmp')
+  h.signal('inbox', 'other.json')
+  await flush()
+  assert.equal(h.scans.length, 0)
+  for (let i = 0; i < 20; i++) h.signal('inbox', A)
+  await flush()
+  assert.equal(h.scans.filter(x => x === 'inbox').length, 1)
+  assert.equal(h.reply().file, A)
+  assert.equal(h.answer(A), null)
+  assert.equal(h.result(A), null)
+  h.signal('state/dialogue/inbox', A)
+  h.signal('state/knowledge/inbox', null) // filename can be missing
+  await flush()
+  assert.equal(h.answer(A).state, 'done')
+  assert.equal(h.result(A).state, 'done')
+  await h.tick()
+  assert.equal(h.deliveries.filter(x => x.status === 'delivered').length, 1)
+})
+
+test('cancellation wakes each mailbox and wins over simultaneous publication', async t => {
+  const h = await fixture(t)
+  h.command(A, '打开记事本')
+  h.ask(A, '现在几点了')
+  h.read(A)
+  h.mark(A)
+  h.interrupt(A)
+  h.put('state/knowledge/cancel/' + A, {})
+  h.signal('inbox', A)
+  h.signal('state/cancel', A)
+  h.signal('state/dialogue/cancel', A)
+  h.signal('state/knowledge/cancel', A)
+  await flush()
+  assert.equal(h.ack().status, 'cancelled')
+  assert.equal(h.launches.length, 0)
+  assert.equal(h.answer(A), null)
+  assert.equal(h.result(A), null)
+  assert.ok(!h.has('state/dialogue/inbox/' + A) && !h.has('state/knowledge/inbox/' + A))
+})
+
+test('watch errors and interrupted writers preserve poll retries; unload cancels pending wakes', async t => {
+  const h = await fixture(t)
+  h.disk.set(path.join('inbox', A), '{')
+  for (let i = 0; i < 4; i++) { h.signal('inbox', A); await flush() }
+  assert.equal(h.ack(), null)
+  h.watchers.get('inbox').emit('error', Error('watch failed'))
+  assert.equal(h.watchers.size, 5)
+  h.command(A, '现在几点了', { ttsEnabled: false })
+  await h.tick()
+  assert.equal(h.reply().file, A)
+  h.ask(B, '现在几点了')
+  const stale = h.watchers.get(path.join('state', 'dialogue', 'inbox'))
+  h.signal('state/dialogue/inbox', B)
+  h.stop()
+  stale.emit('change', 'rename', B)
+  await flush()
+  assert.equal(h.watchers.size, 0)
+  assert.equal(h.answer(B), null)
+})
+
+test('filesystems without watch support still run the original poll loop', async t => {
+  const h = await fixture(t, { noWatch: true })
+  h.command(A, '现在几点了', { ttsEnabled: false })
+  await h.tick()
+  assert.equal(h.reply().file, A)
+})
+
 test('heartbeat is written at startup, refreshed after five seconds and stops with the plugin', async t => {
   const h = await fixture(t)
   const start = Date.now()
   const { instanceId } = h.get('state/heartbeat.json')
   assert.ok(instanceId)
   assert.deepEqual(h.get('state/heartbeat.json'), {
-    at: start, version: 2, instanceId, duplex: 1, knowledge: 1, memory: 1, memoryDir: path.resolve('state/memory'),
+    at: start, version: 2, bridgeVersion: '1.8.0', instanceId, duplex: 1, knowledge: 1, memory: 1, memoryDir: path.resolve('state/memory'),
   })
   await h.tick(4900)
   assert.equal(h.get('state/heartbeat.json').at, start)
@@ -1762,4 +1846,84 @@ test('streaming requires an explicit numeric opt-in and enabled speech, includin
   const [part] = assertParts(h, 'cmd-math.json')
   assert.equal(part.text, '等于3。')
   assert.ok(part.audioPath)
+})
+
+test('routine desktop gestures skip both extra model calls and still use the same DSH session', async t => {
+  const calls = []
+  const h = await fixture(t, { config: { conversationEndCheck: true }, async *stream(req) {
+    calls.push(req)
+    yield delta('{"effort":"high"}')
+  } })
+  let turn = 0
+  for (const text of ['请切换到浏览器窗口。', '帮我把当前窗口最大化', '点击右上角的搜索按钮', '最小化当前窗口', '切换到微信']) {
+    const file = 'cmd-ui-' + (++turn) + '.json'
+    h.command(file, text, { ttsEnabled: false })
+    await h.tick()
+    assert.equal(h.ack().effort, 'low', text)
+    const request = h.prompts.at(-1)
+    assert.equal(request.sessionId, 'test')
+    assert.equal(request.content[0].text, text)
+    assert.equal(request.requestId, 'voice-wake:' + file)
+    h.emit('turn/start', { turn })
+    h.complete('已切换。', turn)
+    await flush()
+    assert.equal(h.reply().file, file)
+  }
+  assert.equal(calls.length, 0)
+  assert.equal(h.launches.length, 0)
+  assert.equal(h.synths.length, 0)
+})
+
+test('complex, negative, destructive and externally visible actions keep normal routing', async t => {
+  const h = await fixture(t, { async *stream() { yield delta('{"effort":"high"}') } })
+  let turn = 0
+  for (const text of ['点击右上角的搜索按钮，然后发给小王', '别切换到微信', '点击确认支付', '关闭所有窗口', '打开微信给同事发消息', '点击删除按钮', '切换到浏览器，研究这个问题']) {
+    h.command('cmd-risk-' + (++turn) + '.json', text, { ttsEnabled: false })
+    await h.tick()
+    assert.equal(h.ack().effort, 'high', text)
+    h.emit('turn/start', { turn })
+    h.complete('收到。', turn)
+    await flush()
+  }
+  assert.equal(h.launches.length, 0)
+})
+
+test('show a safe final preview before cloud audio but never expose a tool result or cancelled reply', async t => {
+  let release
+  const h = await fixture(t, { tts: new Promise(resolve => { release = resolve }) })
+  h.command(A, '你会做哪些事情', { preview: 1 })
+  await h.tick()
+  h.emit('turn/start', { turn: 1 })
+  h.complete('可以帮你整理资料。')
+  await flush()
+  assert.equal(h.get('state/progress.json').action, '可以帮你整理资料。')
+  assert.equal(h.reply(), null)
+  h.mark(A)
+  await h.tick()
+  h.command(B, '点击搜索按钮', { preview: 1 })
+  await h.tick()
+  h.emit('turn/start', { turn: 2 })
+  h.emit('assistant/message', { turn: 2, message: { content: [{ type: 'tool-call', name: 'cua_run_code' }] } })
+  h.emit('tool/result', { turn: 2, message: { isError: false } })
+  h.complete('工具返回的详情。', 2)
+  await flush()
+  assert.equal(h.get('state/progress.json').action, '')
+  assert.equal(h.reply(), null)
+  release()
+  await flush()
+  assert.equal(h.reply().file, B)
+})
+
+test('local speech preference preserves foreground sentence order and never calls cloud TTS', async t => {
+  const h = await fixture(t, { async *stream() { yield delta('月亮反射阳光。今天是满月。') } })
+  h.ask(A, '讲讲月亮', { ...streaming, localVoice: 1 })
+  await h.tick()
+  const parts = assertParts(h, A)
+  assert.deepEqual(parts.map(p => p.text), ['月亮反射阳光。', '今天是满月。'])
+  assert.ok(parts.every(p => !p.audioPath))
+  h.ask(B, '换个说法', { ttsEnabled: true, localVoice: 1 })
+  await h.tick()
+  assert.equal(h.answer(B).state, 'done')
+  assert.equal(h.answer(B).audioPath, undefined)
+  assert.equal(h.synths.length, 0)
 })

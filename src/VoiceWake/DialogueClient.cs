@@ -60,7 +60,7 @@ internal sealed class DialogueClient
     }
 
     public string Submit(string text, bool ttsEnabled, long speechEndAt, long utteranceDoneAt, string conversationId,
-        bool streamSpeech = false, string? memoryDirectory = null, string[]? excerpts = null)
+        bool streamSpeech = false, string? memoryDirectory = null, string[]? excerpts = null, bool preferLocalVoice = false)
     {
         if (Active != null) throw new InvalidOperationException("上一句对话仍在处理中");
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
@@ -80,6 +80,7 @@ internal sealed class DialogueClient
         {
             ts = now.ToString("yyyy-MM-dd HH:mm:ss"), text, tFinal, speechEndAt, utteranceDoneAt,
             ttsEnabled, instanceId = beat.instanceId, conversationId,
+            localVoice = ttsEnabled && preferLocalVoice ? 1 : (int?)null,
             streamSpeech = ttsEnabled && streamSpeech ? 1 : (int?)null,
             useMemory = memoryDirectory != null ? true : (bool?)null, excerpts
         };

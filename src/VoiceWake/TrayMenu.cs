@@ -37,6 +37,7 @@ internal sealed class TrayMenu : ContextMenuStrip
     private readonly Font _small = new("Microsoft YaHei UI", 8f);
     private readonly Font _icons = new("Segoe Fluent Icons", 10f);
     private bool? _online;
+    private bool _needsReload;
 
     internal TrayMenu(ToolStripMenuItem updates, string currentVersion)
     {
@@ -78,7 +79,13 @@ internal sealed class TrayMenu : ContextMenuStrip
         _header.Invalidate();
     }
 
-    private string Connection => _online switch
+    internal void SetConnection(BridgeClient.Connection connection)
+    {
+        _needsReload = connection.NeedsReload;
+        SetStatus(online: connection.Online);
+    }
+
+    private string Connection => _needsReload ? "语音桥待重载" : _online switch
     {
         true => "语音桥已连接", false => "语音桥未连接", _ => "正在检查连接"
     };
@@ -164,7 +171,7 @@ internal sealed class TrayMenu : ContextMenuStrip
             g.SmoothingMode = SmoothingMode.AntiAlias;
             if (item == root._header)
             {
-                using var dot = new SolidBrush(HC ? Ink : root._online == true ? Color.FromArgb(20, 160, 121) : Color.DarkOrange);
+                using var dot = new SolidBrush(HC ? Ink : root._online == true && !root._needsReload ? Color.FromArgb(20, 160, 121) : Color.DarkOrange);
                 g.FillEllipse(dot, D(12), D(27), D(5), D(5));
                 TextRenderer.DrawText(g, item.Text, root._title, new Rectangle(D(11), D(2), w - D(18), D(19)), Ink, Left);
                 TextRenderer.DrawText(g, root.Connection, root._small, new Rectangle(D(22), D(20), D(66), D(18)), Muted, Left);

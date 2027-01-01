@@ -98,6 +98,7 @@ public sealed class AppSettings
     public double AsrIdleMinutes { get; set; } = 5;
     /// <summary>是否朗读回复。下方音色和语速用于 Edge-TTS 备用语音。</summary>
     public bool TtsEnabled { get; set; } = true;
+    public bool PreferLocalVoice { get; set; }
     public string TtsVoice { get; set; } = "zh-CN-XiaoxiaoNeural";
     public string TtsRate { get; set; } = "+0%";
     public string TtsPython { get; set; } = "";
@@ -200,6 +201,7 @@ public sealed class AppSettings
         Set("followActiveScreen", s => s.FollowActiveScreen, v => FollowActiveScreen = v);
         Set("overlayScalePercent", s => s.OverlayScalePercent, v => OverlayScalePercent = v);
         Set("ttsEnabled", s => s.TtsEnabled, v => TtsEnabled = v);
+        Set("preferLocalVoice", s => s.PreferLocalVoice, v => PreferLocalVoice = v);
         Set("ttsVoice", s => s.TtsVoice, v => TtsVoice = v);
         Set("ttsRate", s => s.TtsRate, v => TtsRate = v);
         Set("silenceMs", s => s.Vad.SilenceMs, v => Vad.SilenceMs = v, "vad");

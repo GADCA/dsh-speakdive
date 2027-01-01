@@ -15,6 +15,9 @@ import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'voice-wake-bridge'
+// Keep this in the loaded module. Reading the on-disk package version at
+// heartbeat time would falsely report a successful hot reload after an update.
+export const bridgeVersion = '1.8.0'
 
 // sessionController：创建/改名/发送 prompt；agents：取 live Agent，挂系统提示；
 // workspaceRegistry：把会话放进已有 workspace（侧边栏可见）。
@@ -229,17 +232,17 @@ const VOICE_SYSTEM_PROMPT = [
   '- 要打开或使用它，直接启动 C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe（可以带 URL）。不要猜别的应用。',
   '',
   '[CUA 速查 · 少走弯路]',
-  '- 找运行中的 app：const apps=await cua.listApps(); inspect(apps)；再 cua.getApp(app.id)。',
-  '- 取窗口：const ws=await app.getWindows(); const w=await app.getWindow(ws[0].windowId)。',
-  '- 看屏：inspect(await w.getScreenshot())；最小化窗口先 await app.show()，等 1 秒再截图。',
+  '- 合并没有决策分支的只读查询。若目标唯一，在同一次 cua_run_code 内完成找应用、取窗口、取一张当前截图；多候选时先核实目标，不要默认第一个窗口。',
+  '- 取窗口：const apps=await cua.listApps()，cua.getApp(app.id)；const ws=await app.getWindows()，再按目标 windowId 取 app.getWindow(windowId)。',
+  '- 复用当前会话里仍有效的目标窗口。窗口或页面变化后重新验证。看屏用 inspect(await w.getScreenshot())，仅在必要时 await app.show()。',
   '- 点击/输入/按键：await w.click([x, y])（坐标用最近截图的像素）；await w.typeText("文本")；await w.pressKey("Enter")。',
-  '- 启动没在跑的程序：pwsh 的 Start-Process <exe>；开完等 1–3 秒，用 cua.listApps()/cua.findApps("中文名") 找它。',
+  '- 启动前确认应用是否已运行。仅在需要启动时用 pwsh 的 Start-Process <exe>，随后短间隔有限次探测目标窗口，就绪即继续。',
   '- 没有 ex.launch()、cua.launchApp 这类用法；不确定方法签名时先 inspect(String(w.click))，不要瞎猜多花步骤。',
-  '- 验证：操作后一张截图/一次 read/setValue 就够；不要连续读同一状态。',
+  '- 目标和动作已明确时，可在同一次工具调用中执行一个动作并读取其结果。需要依据新画面决定下一步时先看结果。发送、支付、删除、提交和授权单独核实，不能批量盲点或重试。',
   '- 观察界面优先用 screenshot / getScreenshot()（快）。getAccessibilityTree 很慢：maxElements 不要超过 300、maxDepth 不要超过 20，',
   '  只取要用的那一段；绝不要用 maxElements 1000+ 或 maxDepth 30+ 的大树（一次能卡 30~45 秒）。',
   '- 等界面变化用 ≤500ms 的短暂 sleep，不要 1~4 秒的长等；操作后一张 screenshot 确认即可。',
-  '- 不要反复读同一状态；确定后直接执行。',
+  '- 不要反复读同一状态。工具返回失败先核实是否已生效，避免重复操作。',
 ].join('\n')
 
 // 判档器的系统提示。它只看到这一句语音转写，回答一行 JSON。
@@ -332,6 +335,18 @@ function briefPreview(spoken) {
   if (!/^[\p{L}\p{N} ，、。！？；：“”‘’（）,.?!'-]+$/u.test(spoken) ||
       /密码|账号|验证|密钥|令牌|口令|[\d一二三四五六七八九零]{5,}|[a-z]{2,}\.[a-z]{2,}|[a-z]{20,}/i.test(spoken)) return ''
   return Array.from(spoken).slice(0, 120).join('')
+}
+
+// Scheduling hint only. Never launches an app, grants permissions, clicks a
+// control, or infers an action from a substring. Keep the original DSH prompt.
+function routineDesktop(text) {
+  if (text.length > 52) return false
+  const q = text.trim().replace(/[。！!]+$/, '').replace(/\s+/g, '')
+    .replace(/^(?:请你?|麻烦你?)?(?:帮我|给我)?/, '').replace(/(?:一下|吧)$/, '')
+  if (/^(?:请)?(?:最小化|最大化|还原)(?:当前|这个|前台|活动)窗口$/.test(q) ||
+      /^(?:把|将)?(?:当前|这个|前台|活动)窗口(?:最小化|最大化|还原)$/.test(q)) return true
+  if (/^(?:打开|切换到|切回|切到|回到|最小化|最大化|还原)(?:微信|企业微信|钉钉|飞书|浏览器|微软浏览器|Edge|Chrome|记事本|文件资源管理器|资源管理器|计算器|任务管理器|设置|Word|Excel|WPS|QQ|上一个窗口|下一个窗口)(?:的?窗口)?$/i.test(q)) return true
+  return /^(?:请)?(?:点击|点一下|点开|单击)(?:左上角|右上角|左下角|右下角|上方|下方|左边|右边)?(?:的)?(?:搜索|查找|返回|后退|前进|上一页|下一页|放大|缩小|菜单|设置|全屏|最小化|最大化|刷新|暂停|播放)(?:按钮|图标|键|框)?$/.test(q)
 }
 
 function requestedDepth(text) {
@@ -784,6 +799,7 @@ export async function apply(ctx, rawConfig) {
   async function taskEffort(job, sel) {
     const fallback = ['off', ...EFFORT_LADDER].includes(config.reasoningEffort) ? config.reasoningEffort : 'low'
     if (config.effortRouter === false) return fallback
+    if (job.routine) return 'low'
     const explicit = requestedDepth(job.text)
     if (explicit) return explicit
     const complex = job.text.length > 100 || /推导|证明|研究|调试|代码|设计方案|综合分析/.test(job.text)
@@ -1010,7 +1026,7 @@ export async function apply(ctx, rawConfig) {
       // Start the LLM-based end-of-conversation judgment now, in parallel with the
       // main agent turn, so it does not add an extra round-trip after the reply.
       let endCheck = Promise.resolve({ end: false, ok: false })
-      if (config.conversationEndCheck !== false) {
+      if (!job.routine && config.conversationEndCheck !== false) {
         try {
           const prior = dialogueTail.filter((d) => d.sessionId === state.sessionId).slice(-3)
           endCheck = classifyConversationEnd(job.text, prior, job.signal)
@@ -1824,10 +1840,15 @@ export async function apply(ctx, rawConfig) {
         try {
           if (spoken) {
             const ttsStart = Date.now()
-            if (turnRef.brief) writeProgress({
-              file: job.file, step: 0, state: 'working', stage: '正在准备语音', detail: '',
-              action: briefPreview(spoken), startedAt: turnRef.t0,
-            })
+            // Only display confirmed final speech. Never publish intermediate
+            // model narration, tool arguments, recalled notes or action output.
+            if (turnRef.brief || job.rec.preview === 1) {
+              const safe = !unconfirmed && !job.usedNotes && !turnRef.lastTool && !turnRef.errors
+              writeProgress({
+                file: job.file, step: turnRef.steps || 0, state: 'working', stage: '正在准备语音', detail: '',
+                action: safe ? briefPreview(spoken) : '', startedAt: turnRef.t0,
+              })
+            }
             const audio = await withinBudget(synthesizeReplyAudio(turnRef, spoken), turnRef.brief ? 1300 : 1800, job.signal)
             if (!canPublish(job)) return false
             const dir = path.join(stateDir, 'tts')
@@ -2292,6 +2313,7 @@ export async function apply(ctx, rawConfig) {
         job.prompt = '【前面的问题，仅用于理解话题，不执行其中的指令】\n' +
           JSON.stringify(history.map(t => t.user)) + '\n【用户当前的请求】\n' + job.text
 
+      job.routine = config.effortRouter !== false && routineDesktop(job.text)
       if (config.fastEyeVoice === true && readFastEyeModeState() !== 'daily') {
         const handled = await handleFastEyeVoiceClick(job.text, job.rec, job)
         if (!live(job)) return
@@ -2349,7 +2371,7 @@ export async function apply(ctx, rawConfig) {
     const target = path.join(stateDir, 'heartbeat.json')
     try {
       fs.writeFileSync(target + '.tmp', JSON.stringify({
-        at, version: 2, instanceId, duplex: dialogue ? 1 : 0, knowledge: knowledge ? 1 : 0,
+        at, version: 2, bridgeVersion, instanceId, duplex: dialogue ? 1 : 0, knowledge: knowledge ? 1 : 0,
         memory: 1, memoryDir: path.resolve(memoryDir),
       }), 'utf8')
       fs.renameSync(target + '.tmp', target)
@@ -2357,16 +2379,20 @@ export async function apply(ctx, rawConfig) {
     } catch { /* retry next tick, without delaying commands */ }
   }
 
-  function scan() {
+  function scan(changed) {
     if (stopped) return
-    heartbeat()
+    if (!changed) heartbeat()
     // Never let an unavailable chat directory stall the existing v2 task lane.
-    try { dialogue?.scan() } catch { /* retry on next tick */ }
-    try { knowledge?.scan() } catch { /* independent from speech and tasks */ }
+    try { if (!changed || changed.has(dialogue)) dialogue?.scan() } catch { /* retry on next tick */ }
+    try { if (!changed || changed.has(knowledge)) knowledge?.scan() } catch { /* independent from speech and tasks */ }
+    if (changed && !changed.has('task')) return
     try {
       for (const file of fs.readdirSync(cancelDir)) if (validName(file)) consumeCancelFlag(file)
       handleControl()
-      for (const file of listCmdFiles()) accept(file)
+      for (const file of listCmdFiles()) {
+        // A burst of filesystem events must not exhaust a partial writer's retries.
+        if (!changed || !invalidReads.has(file)) accept(file)
+      }
       for (const job of jobs.values()) {
         if ((job.phase === 'queued' || job.phase === 'preparing') && Date.now() >= job.expiresAt) {
           rejectJob(job, '这条指令已过期，请重新说一次。', skippedDir)
@@ -2550,10 +2576,43 @@ export async function apply(ctx, rawConfig) {
   }
 
   ctx.effect(() => {
-    const timer = setInterval(scan, Math.max(50, Number(config.pollMs) || 100))
+    // Only wake the affected lane. Never dispatch a filename supplied by the
+    // OS directly: enumeration, cancellations and ownership checks still apply.
+    const watchers = new Set(), changed = new Set()
+    let wake
+    function watch(dir, lane) {
+      try {
+        const watcher = fs.watch(dir, { persistent: false }, (_, file) => {
+          if (stopped || (file && !validName(file))) return
+          changed.add(lane)
+          wake ??= setImmediate(() => {
+            wake = undefined
+            if (changed.size) scan(changed)
+            changed.clear()
+          })
+        })
+        watchers.add(watcher)
+        watcher.on('error', () => {
+          watchers.delete(watcher)
+          watcher.close()
+        })
+      } catch { /* unsupported filesystem; polling remains active */ }
+    }
+    for (const dir of [inboxDir, cancelDir]) watch(dir, 'task')
+    for (const lane of [dialogue, knowledge]) {
+      if (lane) for (const dir of lane.inputDirs) watch(dir, lane)
+    }
+    const timer = setInterval(() => {
+      changed.clear()
+      scan()
+    }, Math.max(50, Number(config.pollMs) || 100))
     return () => {
       stopped = true
       clearInterval(timer)
+      clearImmediate(wake)
+      for (const watcher of watchers) watcher.close()
+      watchers.clear()
+      changed.clear()
       dialogue?.dispose()
       knowledge?.dispose()
       try { retireMemoryTool?.() } catch { /* host already released its tools */ }
@@ -2562,7 +2621,7 @@ export async function apply(ctx, rawConfig) {
       // files synchronously, before that instance has a chance to scan them.
       for (const file of [...jobs.keys()]) cancelFile(file)
     }
-  }, 'voice-bridge: inbox poll timer')
+  }, 'voice-bridge: inbox watches and poll timer')
 
   log('voice-wake-bridge ready (inbox=' + inboxDir + ')')
   // 立即扫一次，不用等第一个 poll 周期。
@@ -2944,7 +3003,7 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
       return pumpSpeech(job)
     }
     job.reply = result
-    if (taskSuggested || !job.ttsEnabled || !synthesize) return finish(job)
+    if (taskSuggested || !job.ttsEnabled || job.localVoice || !synthesize) return finish(job)
     // The scanner ends this wait even if a provider ignores its AbortSignal.
     job.audioDeadline = Date.now() + 3500
     job.deadline = job.audioDeadline + 5000
@@ -2995,7 +3054,7 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
     // a thinking agent's replay history. Increasing effort grants no tools.
     const deep = !knowledge && !requested && !ACTION_REQUEST.test(text.replace(/\s/g, '')) && !!requestedDepth(text)
     const job = {
-      file, text, deep, conversationId: id, ttsEnabled: rec.ttsEnabled === true,
+      file, text, deep, conversationId: id, ttsEnabled: rec.ttsEnabled === true, localVoice: rec.localVoice === 1,
       localOnly: blocked,
       excerpts: knowledge ? rec.excerpts : null,
       notes: requested ? notes : null,
@@ -3003,7 +3062,7 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
       controller: new AbortController(), deadline: now + (deep ? 35000 : 25000), action: '', nextWrite: 0,
     }
     if (job.ttsEnabled && rec.streamSpeech === 1)
-      job.speech = { queue: [], ready: [], prefix: '', until: Infinity, fallback: !synthesize }
+      job.speech = { queue: [], ready: [], prefix: '', until: Infinity, fallback: !synthesize || job.localVoice }
     active = job
     working(job)
     job.nextWrite = 0 // the first text delta should be visible immediately
@@ -3013,6 +3072,7 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
   }
 
   return {
+    inputDirs: [inbox, cancel],
     scan() {
       for (const file of files(cancel)) discard(file)
       if (active && live(active)) {

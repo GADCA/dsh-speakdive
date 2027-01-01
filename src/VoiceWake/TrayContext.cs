@@ -17,6 +17,8 @@ internal sealed partial class TrayContext : ApplicationContext
     private ToolStripMenuItem _autostartItem => _menu.Autostart;
     private ToolStripMenuItem _continuousItem => _menu.Continuous;
     private readonly System.Windows.Forms.Timer _poll = new() { Interval = 100 };
+    private readonly BridgeNotifications? _bridgeNotifications;
+    private bool _pollingBridge;
     private string _lastReply = "";
     private string _lastSummary = "";
     private string? _pinnedReply;
@@ -101,13 +103,18 @@ internal sealed partial class TrayContext : ApplicationContext
             _menu.Duplex.Checked = _desk.Active;
             _menu.Duplex.Text = _desk.Active ? "结束边聊边办" : "边聊边办";
             _menu.Tasks.Text = _assistantWorking ? "后台任务 · 进行中" : "后台任务";
-            _menu.SetStatus(online: _bridge.IsOnline(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+            _menu.SetConnection(_bridge.Status(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
         };
         _iconColor = Color.FromArgb(47, 125, 236);
         _icon = BuildIcon(_iconColor);
         _tray = new NotifyIcon { Icon = _icon, Text = "dsh-speakdive", Visible = true, ContextMenuStrip = _menu };
         _tray.DoubleClick += (_, _) => ListenNow();
-        _poll.Tick += (_, _) => PollBridge();
+        _bridgeNotifications = new BridgeNotifications(_bridge.Folder, Ui, PollBridge);
+        _poll.Tick += (_, _) =>
+        {
+            _bridgeNotifications.Maintain(Environment.TickCount64);
+            PollBridge();
+        };
         _poll.Start();
 
         _engine.StateChanged += (st, detail) => InputUi(() => OnStateChanged(st, detail));
@@ -363,7 +370,7 @@ internal sealed partial class TrayContext : ApplicationContext
         try
         {
             // Never hand a command to a legacy bridge that cannot acknowledge scoped cancellation.
-            _bridge.Submit(text, _settings.TtsEnabled, _engine.LastSpeechEndUtcMs, _engine.LastUtteranceFinishedUtcMs);
+            _bridge.Submit(text, _settings.TtsEnabled && !_settings.PreferLocalVoice, _engine.LastSpeechEndUtcMs, _engine.LastUtteranceFinishedUtcMs);
         }
         catch (InvalidOperationException)
         {
@@ -398,6 +405,8 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void PollBridge()
     {
+        if (_exiting || _pollingBridge) return;
+        _pollingBridge = true;
         try
         {
             int interval = _assistantWorking || _dialogue.Active != null || _desk.Active || _desk.Proposal != null ||
@@ -411,6 +420,7 @@ internal sealed partial class TrayContext : ApplicationContext
             if (!_pollWarned) Log.Warn("bridge poll: " + ex.GetType().Name);
             _pollWarned = true;
         }
+        finally { _pollingBridge = false; }
     }
 
     private bool OnAssistantReply(string rawText, bool followUpFlag, bool endConversationFlag, string audioPath,
@@ -776,6 +786,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _reminder?.Dispose();
         _libraryWindow?.Close();
         ShutdownUpdates();
+        _bridgeNotifications?.Dispose();
         _poll.Dispose();
         InterruptVoice();
         _bridge.Cancel();
