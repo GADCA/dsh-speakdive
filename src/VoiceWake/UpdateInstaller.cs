@@ -22,6 +22,30 @@ internal static class UpdateInstaller
     private static string Safe(string root, string p) => UpdateService.SafePath(root, p);
     private static bool StageName(string name) => Regex.IsMatch(name, @"^update-[a-f0-9]{32}$");
 
+    // Each randomly named stage has its own pair of session-local events.
+    // The helper runs the current client code. Only the new tray can confirm startup.
+    private static string EventName(string stage, string phase) => $@"Local\VoiceWake_{stage}_{phase}";
+
+    private static bool Signal(string stage, string phase)
+    {
+        if (!EventWaitHandle.TryOpenExisting(EventName(stage, phase), out var signal)) return false;
+        using (signal) return signal.Set();
+    }
+
+    internal static void ConfirmStartup(string stage)
+    {
+        // Older helpers have no event. Their original startup check still applies.
+        if (StageName(stage)) Signal(stage, "tray");
+    }
+
+    private static bool AwaitReady(Process child, WaitHandle ready, int milliseconds)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (!ready.WaitOne(50))
+            if (child.HasExited || elapsed.ElapsedMilliseconds >= milliseconds) return false;
+        return true;
+    }
+
     internal static void Discard(string root, string stage)
     {
         try
@@ -112,9 +136,12 @@ internal static class UpdateInstaller
 
     internal static void Handoff(string stage, string digest, bool paused)
     {
+        string name = new DirectoryInfo(stage).Name;
+        using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, EventName(name, "runner"));
         using var helper = Start(Safe(stage, "runner/VoiceWake.exe"), stage, "--apply-update",
             Environment.ProcessId.ToString(), digest, paused ? "paused" : "running");
-        if (helper.WaitForExit(180)) throw new IOException("无法启动更新程序，当前版本仍可使用。");
+        if (!AwaitReady(helper, ready, 4000) || helper.HasExited)
+            throw new InvalidOperationException("更新程序未能接管安装，当前版本仍在运行。请稍后重试。");
     }
 
     // Production and offline rollback tests use exactly the same transaction.
@@ -184,34 +211,44 @@ internal static class UpdateInstaller
         string stage = source.FullName;
         string exe = Safe(root, Client + "/VoiceWake.exe");
         string pause = args[3] == "paused" ? "--paused" : "--resume";
-        try
-        {
-            using var old = Process.GetProcessById(parentId);
-            if (!old.WaitForExit(30000)) return 3;
-        }
-        catch (ArgumentException) { /* parent already exited */ }
         var log = Path.Combine(root, "logs", "updates.log");
         void Record(string result)
         {
             try { File.AppendAllText(log, $"{DateTimeOffset.Now:O} {result}\n"); } catch { }
         }
+        string phase = "handoff";
+        bool parentExited = false;
         try
         {
             using var gate = new Mutex(true, @"Local\VoiceWake_Install", out var first);
-            if (!first) return 3;
+            if (!first) { Record("Another installation is running"); return 3; }
+            using var old = Process.GetProcessById(parentId);
+            if (!Signal(source.Name, "runner")) { Record("Handoff cancelled"); return 3; }
+            if (!old.WaitForExit(30000)) { Record("Parent exit timed out"); return 3; }
+            parentExited = true;
+            phase = "verify";
             Plan plan = Verify(root, stage, args[2]);
             bool plugin = plan.files.Any(f => f.path.StartsWith("dsh-voice-bridge/", StringComparison.Ordinal));
+            phase = "replace";
+            bool confirmed = false;
             Swap(root, stage, plan, () =>
             {
+                phase = "startup";
+                using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, EventName(source.Name, "tray"));
                 using var process = Start(exe, root, "--updated", pause, plugin ? "--bridge-changed" : "--client-only", source.Name);
-                if (process.WaitForExit(3000)) throw new IOException("Client closed during startup");
+                confirmed = AwaitReady(process, ready, 30000);
+                if (process.WaitForExit(confirmed ? 3000 : 0))
+                    throw new IOException("Client closed during startup");
             });
+            // Never try to move a live client or terminate it after a slow startup.
+            if (!confirmed) { Record("Tray startup unconfirmed for " + plan.version + ", backup retained"); return 4; }
             Record("Updated to " + plan.version);
             return 0;
         }
         catch (Exception ex)
         {
-            Record("Update failed: " + ex.GetType().Name);
+            Record($"Update failed during {phase}: {ex.GetType().Name} (0x{ex.HResult:X8})");
+            if (!parentExited) return 3;
             try { using var process = Start(exe, root, "--update-failed", pause); } catch { }
             return 1;
         }
@@ -224,6 +261,16 @@ internal static class UpdateInstaller
         {
             string root = temp.FullName;
             string stage = Directory.CreateDirectory(Path.Combine(root, "dist", "update-" + Guid.NewGuid().ToString("N"))).FullName;
+            string nameOfStage = Path.GetFileName(stage);
+            ConfirmStartup(nameOfStage); // Launch by a pre-handshake client must still work.
+            using (var helper = new EventWaitHandle(false, EventResetMode.ManualReset, EventName(nameOfStage, "runner")))
+            using (var tray = new EventWaitHandle(false, EventResetMode.ManualReset, EventName(nameOfStage, "tray")))
+            {
+                ConfirmStartup("update-" + Guid.NewGuid().ToString("N"));
+                if (!Signal(nameOfStage, "runner") || !helper.WaitOne(0) || tray.WaitOne(0)) return 1;
+                ConfirmStartup(nameOfStage);
+                if (!tray.WaitOne(0)) return 1;
+            }
             string[] files = { "dist/VoiceWake/VoiceWake.exe", "dist/VoiceWake/VoiceWake.dll", "dist/VoiceWake/VoiceWake.deps.json",
                 "dist/VoiceWake/VoiceWake.runtimeconfig.json", "dist/VoiceWake/voicewake.protocol.json",
                 "dsh-voice-bridge/index.js", "scripts/edge_tts_helper.py" };
@@ -249,7 +296,7 @@ internal static class UpdateInstaller
             Swap(root, stage, plan, () => { });
             if (files.Any(p => File.ReadAllText(Safe(root, p)) != "after") ||
                 File.ReadAllText(Path.Combine(root, "data/settings.local.json")) != "keep") return 1;
-            Console.WriteLine("Installer: verification, tamper rejection, rollback, replacement and user data preservation passed.");
+            Console.WriteLine("Installer: startup signals, verification, tamper rejection, rollback, replacement and user data preservation passed.");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }

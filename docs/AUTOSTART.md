@@ -1,6 +1,6 @@
 # Windows 登录时启动 dsh-speakdive
 
-可以在 VoiceWake 托盘菜单勾选或取消「开机自启」。它只影响当前用户，登录 Windows 时生效。也可在仓库根目录用 Windows PowerShell 5.1 操作。
+可以在 VoiceWake 托盘菜单的「更多」中勾选或取消「开机自启」。它只影响当前用户，登录 Windows 时生效。也可在仓库根目录用 Windows PowerShell 5.1 操作。
 
 ```powershell
 # 启用

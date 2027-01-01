@@ -258,7 +258,8 @@ internal sealed class UpdateService(string root)
         };
     }
 
-    private static async Task FetchAsync(HttpClient http, Uri url, Stream target, long limit, string? hash, CancellationToken ct)
+    private static async Task FetchAsync(HttpClient http, Uri url, Stream target, long limit, string? hash,
+        CancellationToken ct, Action<int>? received = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(hash == null ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(10));
@@ -266,6 +267,8 @@ internal sealed class UpdateService(string root)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.UserAgent.ParseAdd("dsh-speakdive-updater/1");
+            // The latest release URL changes its redirect target at each publication.
+            if (hash == null) request.Headers.CacheControl = new() { NoCache = true };
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                 .ConfigureAwait(false);
             if (response.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found
@@ -283,13 +286,14 @@ internal sealed class UpdateService(string root)
             if (response.Content.Headers.ContentLength is long size && (size > limit || hash != null && size != limit))
                 throw new InvalidDataException("更新资源长度不符。");
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
-            await CopyAsync(stream, target, limit, hash, timeout.Token).ConfigureAwait(false);
+            await CopyAsync(stream, target, limit, hash, timeout.Token, received).ConfigureAwait(false);
             return;
         }
         throw new InvalidDataException("下载重定向次数过多。");
     }
 
-    private static async Task CopyAsync(Stream input, Stream output, long limit, string? expected, CancellationToken ct)
+    private static async Task CopyAsync(Stream input, Stream output, long limit, string? expected,
+        CancellationToken ct, Action<int>? received = null)
     {
         using var hash = expected == null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = new byte[65536];
@@ -300,6 +304,7 @@ internal sealed class UpdateService(string root)
             if ((total += count) > limit) throw new InvalidDataException("更新数据超过清单声明的大小。");
             hash?.AppendData(buffer, 0, count);
             await output.WriteAsync(buffer.AsMemory(0, count), ct).ConfigureAwait(false);
+            received?.Invoke(count);
         }
         if (hash != null && (total != limit || !Convert.ToHexString(hash.GetHashAndReset()).Equals(expected, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("更新文件大小或 SHA-256 校验失败。");
@@ -336,7 +341,8 @@ internal sealed class UpdateService(string root)
         }
     }
 
-    public async Task<string> StageAsync(UpdatePlan plan, IProgress<string> progress, CancellationToken ct)
+    public async Task<string> StageAsync(UpdatePlan plan, IProgress<string> progress, CancellationToken ct,
+        IProgress<long>? downloaded = null)
     {
         ct.ThrowIfCancellationRequested();
         if (!_root.Equals(plan.Root, StringComparison.OrdinalIgnoreCase) || !IsNewerVersion(plan.Version, CurrentVersion))
@@ -366,6 +372,18 @@ internal sealed class UpdateService(string root)
 
             var packages = plan.Entries.GroupBy(e => e.File.Asset)
                 .Where(g => g.Any(e => e.Changed)).ToArray();
+            // Count wire bytes once per package, excluding local copies and decompression.
+            long bytes = 0, lastReport = 0;
+            void Received(int count)
+            {
+                bytes += count;
+                long now = Environment.TickCount64;
+                if (bytes < plan.DownloadBytes && (bytes == count || now - lastReport >= 100))
+                {
+                    downloaded?.Report(bytes);
+                    lastReport = now;
+                }
+            }
             int index = 0;
             foreach (var package in packages)
             {
@@ -376,11 +394,12 @@ internal sealed class UpdateService(string root)
                 string zipPath = SafePath(stage, "part-" + Guid.NewGuid().ToString("N") + ".zip");
                 await using var zip = new FileStream(zipPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
                     65536, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
-                await FetchAsync(_http, uri, zip, file.AssetSize, file.AssetSha256, ct).ConfigureAwait(false);
+                await FetchAsync(_http, uri, zip, file.AssetSize, file.AssetSha256, ct, Received).ConfigureAwait(false);
                 await ExtractAsync(stage, zip, package.ToArray(), ct).ConfigureAwait(false);
             }
 
             ct.ThrowIfCancellationRequested();
+            downloaded?.Report(bytes);
             var marker = SafePath(stage, Client + "voicewake.protocol.json");
             if (new FileInfo(marker).Length > 4096) throw new InvalidDataException("语音协议标记异常。");
             using var protocol = JsonDocument.Parse(await File.ReadAllBytesAsync(marker, ct).ConfigureAwait(false));

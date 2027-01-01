@@ -86,6 +86,13 @@ public sealed class AppSettings
     public bool CopyTranscript { get; set; }
     public bool ReduceMotion { get; set; }
     public bool FollowActiveScreen { get; set; } = true;
+    public const int CompactScale = 82;
+    private int _overlayScalePercent = CompactScale;
+    public int OverlayScalePercent
+    {
+        get => _overlayScalePercent;
+        set => _overlayScalePercent = value is CompactScale or 90 or 100 ? value : CompactScale;
+    }
     public int OverlayMs { get; set; } = 6000;
     /// <summary>ASR 模型空闲多少分钟后卸载（0 = 不卸载）。下次唤醒时再懒加载。</summary>
     public double AsrIdleMinutes { get; set; } = 5;
@@ -175,6 +182,7 @@ public sealed class AppSettings
         Set("copyTranscript", s => s.CopyTranscript, v => CopyTranscript = v);
         Set("reduceMotion", s => s.ReduceMotion, v => ReduceMotion = v);
         Set("followActiveScreen", s => s.FollowActiveScreen, v => FollowActiveScreen = v);
+        Set("overlayScalePercent", s => s.OverlayScalePercent, v => OverlayScalePercent = v);
         Set("ttsEnabled", s => s.TtsEnabled, v => TtsEnabled = v);
         Set("ttsVoice", s => s.TtsVoice, v => TtsVoice = v);
         Set("ttsRate", s => s.TtsRate, v => TtsRate = v);

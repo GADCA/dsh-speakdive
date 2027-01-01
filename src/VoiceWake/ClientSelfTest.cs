@@ -29,6 +29,8 @@ internal static class ClientSelfTest
             var settings = AppSettings.Load();
             var edit = AppSettings.Load();
             Check(edit.ReduceMotion && edit.Vad.SilenceMs == 950 && !edit.CopyTranscript, "merge local preferences");
+            Check(edit.OverlayScalePercent == 82, "existing installations start compact");
+            edit.OverlayScalePercent = 90;
             edit.Vad.SilenceMs = 1400;
             edit.ReduceMotion = false;
             edit.TtsRate = "-10%";
@@ -40,7 +42,16 @@ internal static class ClientSelfTest
                     "preserve user-defined fields");
                 Check(!root.TryGetProperty("reduceMotion", out _) && settings.Vad.SilenceMs == 1400 &&
                       AppSettings.Load().TtsRate == "-10%", "store overrides only and apply immediately");
+                Check(settings.OverlayScalePercent == 90 && AppSettings.Load().OverlayScalePercent == 90,
+                    "resize immediately and persist the chosen scale");
             }
+            edit.OverlayScalePercent = 100;
+            settings.SavePreferences(edit);
+            Check(AppSettings.Load().OverlayScalePercent == 100, "original overlay size remains available");
+            edit.OverlayScalePercent = 0;
+            settings.SavePreferences(edit);
+            Check(settings.OverlayScalePercent == 82 && !File.ReadAllText(local).Contains("overlayScalePercent"),
+                "invalid overlay scale reverts to compact without a local override");
             edit.FollowUpWaitMs = 6200;
             using (File.Open(local, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
@@ -101,8 +112,11 @@ internal static class ClientSelfTest
             Check(release < 1 && 1 - release < attack, "the light fades more slowly than it rises");
             Check(Math.Abs(CapsuleRenderer.SmoothEnergy(attack, 1, .05f)
                 - CapsuleRenderer.SmoothEnergy(0, 1, .1f)) < 1e-5f, "consistent light response across frame rates");
-            foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f })
-                CheckCapsule(scale, Check);
+            foreach (int dpi in new[] { 96, 120, 144, 192 })
+                foreach (int percent in new[] { 82, 90, 100 })
+                    CheckCapsule(dpi, percent, Check);
+            Check(CapsuleRenderer.CanvasSize(192, 100, new Size(640, 360)).Width == 640,
+                "fit a narrow monitor at large display scaling");
             Console.WriteLine($"client: {passed} passed");
             return 0;
         }
@@ -114,21 +128,33 @@ internal static class ClientSelfTest
         }
     }
 
-    private static void CheckCapsule(float scale, Action<bool, string> check)
+    private static void CheckCapsule(int dpi, int percent, Action<bool, string> check)
     {
         const float mid = 71, radius = 37, center = CapsuleRenderer.Width / 2f;
-        int w = (int)(scale * CapsuleRenderer.Width), h = (int)(scale * CapsuleRenderer.Height);
+        var size = CapsuleRenderer.CanvasSize(dpi, percent, new Size(1920, 1080));
+        int w = size.Width, h = size.Height;
+        float scale = CapsuleRenderer.ScaleFor(w);
+        check(MathF.Abs(w - CapsuleRenderer.Width * dpi / 96f * percent / 100) <= .5f &&
+              MathF.Abs(h - CapsuleRenderer.Height * scale) <= .5f, $"physical size at {dpi} DPI and {percent}%");
         var content = new CapsuleContent(CapsuleState.Listen, new string('字', 180) + "天气", "正在听");
         float[] levels = [.1f, .8f, .2f, .5f, .8f, .5f, .2f, .7f];
         using var bitmap = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
 
         // Fresh renderers give every sample the same initial history. Read the premultiplied
         // pixels directly so a one-bit change in a nearly transparent pixel stays one bit.
-        (int[] Pixels, float HalfWidth) Frame(float time, float energy, bool reducedMotion = false)
+        (int[] Pixels, float HalfWidth) Frame(float time, float energy, bool reducedMotion = false, bool checkTargets = false)
         {
             using var renderer = new CapsuleRenderer();
             renderer.SetContent(content);
             renderer.CurrentWidth = renderer.DesiredWidth;
+            if (checkTargets)
+            {
+                float x = center + renderer.CurrentWidth / 2 - 31;
+                var stop = CapsuleRenderer.ToLogical(Point.Round(new PointF(x * scale, mid * scale)), w);
+                check(renderer.StopArea.Contains(stop) && renderer.OnBody(stop) &&
+                      renderer.OnBody(new PointF(center, mid)) && !renderer.OnBody(PointF.Empty),
+                    $"stop, body and transparent margins at {dpi} DPI and {percent}%");
+            }
             renderer.Paint(bitmap, time, energy, levels, false, reducedMotion: reducedMotion);
             var pixels = new int[w * h];
             var data = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, bitmap.PixelFormat);
@@ -141,7 +167,7 @@ internal static class ClientSelfTest
             return (pixels, renderer.CurrentWidth / 2);
         }
 
-        var (start, half) = Frame(0, .15f);
+        var (start, half) = Frame(0, .15f, checkTargets: true);
         var later = Frame(1.5f, .15f).Pixels;
         var loud = Frame(0, .95f).Pixels;
         check(start.AsSpan().SequenceEqual(Frame(0, .15f).Pixels), $"reproducible frame at {scale}");

@@ -11,15 +11,10 @@ internal sealed partial class TrayContext : ApplicationContext
     private readonly BridgeClient _bridge = new(AppPaths.DataDir);
     private readonly OverlayForm _overlay;
     private readonly NotifyIcon _tray;
-    private readonly ContextMenuStrip _menu = new();
+    private readonly TrayMenu _menu;
     private readonly Control _ui = new();
-    private readonly ToolStripMenuItem _pauseItem = new("暂停监听");
-    private readonly ToolStripMenuItem _autostartItem = new("开机自启") { CheckOnClick = true };
-    private readonly ToolStripMenuItem _statusItem = new("正在启动") { Enabled = false };
-    private readonly ToolStripMenuItem _continuousItem = new("连续对话") { CheckOnClick = true };
-    private readonly ToolStripMenuItem _readItem = new("查看最近回复") { Enabled = false };
-    private readonly ToolStripMenuItem _stopItem = new("停止当前任务");
-    private readonly ToolStripMenuItem _hostItem = new("正在检查连接") { Enabled = false };
+    private ToolStripMenuItem _autostartItem => _menu.Autostart;
+    private ToolStripMenuItem _continuousItem => _menu.Continuous;
     private readonly System.Windows.Forms.Timer _poll = new() { Interval = 100 };
     private string _lastReply = "";
     private string _lastSummary = "";
@@ -54,7 +49,8 @@ internal sealed partial class TrayContext : ApplicationContext
         _overlay.StopRequested += StopInteraction;
         _overlay.ReadRequested += () => { if (_previewing) StopInteraction(); else ShowLastReply(); };
 
-        _pauseItem.Click += (_, _) =>
+        _menu = new TrayMenu(_updatesItem, _updates.CurrentVersion);
+        _menu.Pause.Click += (_, _) =>
         {
             if (!_engine.UserPaused) StopInteraction();
             _engine.SetUserPaused(!_engine.UserPaused);
@@ -69,36 +65,20 @@ internal sealed partial class TrayContext : ApplicationContext
         };
         _autostartItem.Checked = Autostart.IsEnabled();
         _autostartItem.Click += (_, _) => SetAutostart(_autostartItem.Checked);
-        _readItem.Click += (_, _) => ShowLastReply();
-        _stopItem.Click += (_, _) => StopInteraction();
-        _menu.Font = new Font("Microsoft YaHei UI", 9.5f);
-        _menu.Items.Add(_statusItem);
-        _menu.Items.Add(_hostItem);
-        _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("开始说话", null, (_, _) => ListenNow());
-        _menu.Items.Add(_stopItem);
-        _menu.Items.Add(_pauseItem);
-        _menu.Items.Add(_continuousItem);
-        _menu.Items.Add(_readItem);
-        _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("设置…", null, (_, _) => ShowPreferences());
-        _menu.Items.Add(_updatesItem);
-        _menu.Items.Add("预览悬浮窗", null, (_, _) => Preview());
-        _menu.Items.Add(_autostartItem);
-        var more = new ToolStripMenuItem("更多");
-        var share = new ToolStripMenuItem("共享麦克风") { CheckOnClick = true, Checked = !_settings.YieldToOtherMicApps };
-        share.Click += (_, _) => _engine.SetYieldToOtherMicApps(!share.Checked);
-        more.DropDownItems.Add(share);
-        more.DropDownItems.Add("数据目录", null, (_, _) => OpenFolder(AppPaths.DataDir));
-        more.DropDownItems.Add("查看日志", null, (_, _) => OpenFolder(AppPaths.LogDir));
-        _menu.Items.Add(more);
-        _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("退出", null, (_, _) => ExitApp());
+        _menu.Read.Click += (_, _) => ShowLastReply();
+        _menu.Stop.Click += (_, _) => StopInteraction();
+        _menu.Start.Click += (_, _) => ListenNow();
+        _menu.Preferences.Click += (_, _) => ShowPreferences();
+        _menu.Preview.Click += (_, _) => Preview();
+        _menu.Share.Checked = !_settings.YieldToOtherMicApps;
+        _menu.Share.Click += (_, _) => _engine.SetYieldToOtherMicApps(!_menu.Share.Checked);
+        _menu.DataFolder.Click += (_, _) => OpenFolder(AppPaths.DataDir);
+        _menu.Logs.Click += (_, _) => OpenFolder(AppPaths.LogDir);
+        _menu.Quit.Click += (_, _) => ExitApp();
         _menu.Opening += (_, _) =>
         {
-            _stopItem.Enabled = _overlay.HasAction || _assistantWorking || _continuous || _replySpeaking;
-            _hostItem.Text = _bridge.IsOnline(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-                ? "语音桥已连接" : "语音桥未就绪 · 请检查 DSH 插件";
+            _menu.Stop.Available = _overlay.HasAction || _assistantWorking || _continuous || _replySpeaking;
+            _menu.SetStatus(online: _bridge.IsOnline(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
         };
         _iconColor = Color.FromArgb(47, 125, 236);
         _icon = BuildIcon(_iconColor);
@@ -348,7 +328,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _replyEndConversation = endConversationFlag;
         _lastReply = string.IsNullOrWhiteSpace(parsed.Text) ? text : parsed.Text;
         _lastSummary = text;
-        _readItem.Enabled = true;
+        _menu.Read.Enabled = true;
         _overlay.ShowReply(text, _settings.TtsEnabled);
         _replySpeaking = true;
         UpdateStatusText();
@@ -513,9 +493,9 @@ internal sealed partial class TrayContext : ApplicationContext
             EngineState.Starting => "正在启动",
             _ => $"说「{_settings.WakeWord}」唤醒",
         };
-        _statusItem.Text = s;
+        _menu.SetStatus(s);
         _tray.Text = Shorten("dsh-speakdive · " + s, 60);
-        _pauseItem.Text = _engine.UserPaused ? "恢复监听" : "暂停监听";
+        _menu.Pause.Text = _engine.UserPaused ? "恢复监听" : "暂停监听";
         var color = _state switch
         {
             EngineState.Paused or EngineState.Yielding => Color.SlateGray,
@@ -530,20 +510,32 @@ internal sealed partial class TrayContext : ApplicationContext
         old?.Dispose();
     }
 
-    private void ShowPreferences()
+    private void ShowPreferences(bool updates = false)
     {
-        if (_preferences != null) { _preferences.Activate(); return; }
-        using var form = new SettingsForm(_settings);
-        _preferences = form;
+        if (_exiting) return;
         try
         {
-            if (form.ShowDialog() != DialogResult.OK || _exiting) return;
-            if (!_settings.TtsEnabled && _replySpeaking) StopInteraction();
-            ApplyListeningMute(_state, false);
-            if (!_overlay.HasAction)
-                _overlay.ShowNotice("已保存设置", form.RestartRequired ? "重启助手后应用唤醒灵敏度" : "新的偏好已生效", 2100);
+            if (_preferences == null || _preferences.IsDisposed)
+            {
+                var settings = new SettingsForm(_settings, CreateUpdatePage());
+                _preferences = settings;
+                settings.FormClosed += (_, _) => _preferences = null;
+                settings.Saved += restart =>
+                {
+                    if (!_settings.TtsEnabled && _replySpeaking) StopInteraction();
+                    ApplyListeningMute(_state, false);
+                    if (!_overlay.HasAction)
+                        _overlay.ShowNotice("已保存设置", restart ? "重启助手后应用唤醒灵敏度" : "新的偏好已生效", 2100);
+                };
+            }
+            _preferences.Present(updates);
         }
-        finally { _preferences = null; }
+        catch (Exception e)
+        {
+            Log.Warn("settings open: " + e.GetType().Name);
+            if (_preferences is { Visible: false }) { _preferences.Dispose(); _preferences = null; }
+            _overlay.ShowNotice("无法打开设置", "请从托盘的更多菜单查看日志", 4500);
+        }
     }
 
     private void ShowLastReply()
@@ -575,6 +567,7 @@ internal sealed partial class TrayContext : ApplicationContext
         reader.FormClosed += (_, _) => _reader = null;
         _reader = reader;
         reader.Show();
+        Program.EnsureVisible(reader);
         message.Select(0, 0);
     }
 

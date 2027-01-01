@@ -22,12 +22,14 @@ internal static class UpdateSelfTest
     {
         internal readonly Dictionary<string, byte[]> Responses = new();
         internal readonly List<string> Requests = new();
+        internal readonly List<string> Uncached = new();
         internal string? Redirect;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
             string url = request.RequestUri!.AbsoluteUri;
             Requests.Add(url);
+            if (request.Headers.CacheControl?.NoCache == true) Uncached.Add(url);
             if (url == Latest && Redirect != null)
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = new Uri(Redirect) } });
             if (!Responses.TryGetValue(url, out var body)) throw new InvalidOperationException("Unexpected URL " + url);
@@ -36,6 +38,7 @@ internal static class UpdateSelfTest
     }
 
     private sealed class ProgressSink : IProgress<string> { public void Report(string value) { } }
+    private sealed class DownloadSink : List<long>, IProgress<long> { public void Report(long value) => Add(value); }
     private static string Hash(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
     private static byte[] Zip(IEnumerable<KeyValuePair<string, byte[]>> members)
     {
@@ -161,7 +164,9 @@ internal static class UpdateSelfTest
         await Reject(() => service.CheckAsync(default), "redirect host");
         mock.Redirect = "https://release-assets.githubusercontent.com/fake/manifest";
         mock.Responses[mock.Redirect] = original;
+        mock.Uncached.Clear();
         Check((await service.CheckAsync(default))!.ChangedFiles == values.Count - 1, "missing files and trusted CDN");
+        Check(mock.Uncached.SequenceEqual([Latest, mock.Redirect]), "revalidate manifest across redirects");
         mock.Redirect = null;
         mock.Responses[Latest] = original;
         foreach (var (path, data) in values.Where(it => it.Key != Runtime)) Put(path, data);
@@ -174,7 +179,10 @@ internal static class UpdateSelfTest
         Check(plan.DownloadBytes == mock.Responses[Download + "part-client.zip"].Length
             + mock.Responses[Download + "part-bridge.zip"].Length, "shared ZIP counted once");
         mock.Requests.Clear();
-        var stage = await service.StageAsync(plan, progress, default);
+        var bytes = new DownloadSink();
+        var stage = await service.StageAsync(plan, progress, default, bytes);
+        Check(bytes.SequenceEqual([mock.Responses[Download + "part-client.zip"].LongLength, plan.DownloadBytes]),
+            "cumulative compressed bytes exclude reused files and extraction");
         Check(mock.Requests.Count == 2 && mock.Requests.Distinct().Count() == 2, "download only changed packages");
         Check(!File.Exists(Path.Combine(stage, Script)) && !File.Exists(Path.Combine(stage, Runtime)), "unchanged helper omitted and fd selected");
         Check(File.ReadAllText(Path.Combine(root, Client + "VoiceWake.exe")) == "previous", "live client untouched");
@@ -192,7 +200,9 @@ internal static class UpdateSelfTest
         await Reject(() => service.StageAsync(plan, progress, default), "local reuse changed since check");
         Put(Client + "VoiceWake.deps.json", values[Client + "VoiceWake.deps.json"]);
         mock.Responses[Download + "part-bridge.zip"][0] ^= 1;
-        await Reject(() => service.StageAsync(plan, progress, default), "download hash");
+        bytes.Clear();
+        await Reject(() => service.StageAsync(plan, progress, default, bytes), "download hash");
+        Check(bytes.All(n => n < plan.DownloadBytes), "no completed download on bad hash");
         Inventory(wrongFileHash: true);
         var badFile = (await service.CheckAsync(default))!;
         await Reject(() => service.StageAsync(badFile, progress, default), "wrong file hash in a valid ZIP");

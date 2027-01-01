@@ -26,8 +26,8 @@ powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 |---|---|
 | 语音输入 | `src/VoiceWake/VoiceEngine.cs`、`UtterancePolicy.cs`、`FollowUp.cs` |
 | 任务和播报 | `TrayContext.cs`、`BridgeClient.cs`、`ReplySpeaker.cs`、`scripts/edge_tts_helper.py` |
-| 桌面交互 | `OverlayForm.cs`、`CapsuleRenderer.cs`、`SettingsForm.cs`、`AppConfig.cs` |
-| 版本更新 | `TrayContext.Updates.cs`、`UpdateWindow.cs`、`UpdateService.cs`、`UpdateInstaller.cs`、`UpdateSelfTest.cs` |
+| 桌面交互 | `TrayMenu.cs`、`OverlayForm.cs`、`CapsuleRenderer.cs`、`SettingsForm.cs`、`AppConfig.cs` |
+| 版本更新 | `TrayContext.Updates.cs`、`UpdatePage.cs`、`UpdateUiSelfTest.cs`、`UpdateService.cs`、`UpdateInstaller.cs`、`UpdateSelfTest.cs` |
 | 语音桥 | `dsh-voice-bridge/index.js`，使用 DSH 的 `sessionController`、`agents`、`workspaceRegistry` 等宿主 API |
 | 参数 | `config/settings.json` 和 `dsh-voice-bridge/cordis.patch.yml`。偏好覆盖保存在 `data/settings.local.json`。 |
 
@@ -54,6 +54,8 @@ foreach ($flag in '--selftest-followup', '--selftest-client', '--selftest-update
 }
 Get-Content .\data\followup-selftest.txt -Encoding UTF8 -TotalCount 2
 ```
+
+从 1.3.3 起，另用隐藏启动模式运行 `--selftest-ui`，验证托盘更新入口能显示真实窗口。
 
 预期进程退出码为 0，输入自检显示 `PASS` 和 `0 failed`。`--selftest-followup` 检查标记、实体和短指令、等待时间、长静默、取消和迟到回调。`--selftest-client` 检查文件协议、状态处理和渲染。`--selftest-update` 使用模拟下载和临时目录检查增量选择、校验、替换与失败回退。桥接测试使用模拟宿主。
 

@@ -37,7 +37,7 @@ dsh-speakdive 是一个 Windows 桌面语音助手。VoiceWake 在本机唤醒�
 
 收音时，波形实时显示麦克风电平，一道蓝白反光沿胶囊内侧缓慢滑过，随说话声轻轻亮起。执行任务时小球转得稍快，回复时放缓。悬浮窗默认跟随当前窗口所在的显示器，可以在托盘设置里开启「减少动效」或固定到主屏。
 
-右键托盘图标，选择「预览悬浮窗」即可用示例音量查看三个阶段。也可以在仓库根目录用 PowerShell 运行 `& .\dist\VoiceWake\VoiceWake.exe --preview`，单独预览时不会开启麦克风。详见[版本说明与验证记录](docs/TESTING.md)。
+在「设置 → 悬浮窗」选择小巧（82%）、标准（90%）或宽松（100%）。右键托盘图标，选择「更多 → 预览悬浮窗」即可用示例音量查看三个阶段。也可以在仓库根目录用 PowerShell 运行 `& .\dist\VoiceWake\VoiceWake.exe --preview`，单独预览时不会开启麦克风。详见[版本说明与验证记录](docs/TESTING.md)。
 
 > **本页对应文件协议 v2，客户端与语音桥需要配套更新。** [自定义索引](docs/market/index.json) 固定在旧提交 `3ba917d`，要求 DSH `^0.3.0-rc.2`。请勿将该索引中的旧插件或不带 v2 标记的旧预编译包与当前源码混用。使用同一份仓库里的本地插件，按[安装说明](docs/SETUP.md#2-安装-voicewake)核验两端版本。
 
@@ -71,7 +71,11 @@ powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 
 ## 检查更新
 
-从 1.3.0 起，右键托盘图标选择 **「检查更新…」**。程序默认在启动约 20 秒后检查一次，此后每 12 小时检查。**后台只检查，不自动安装。** 可以在检查更新窗口关闭自动检查。
+从 1.3.3 起，托盘顶部显示**当前版本**。点击「检查更新」或「设置 → 软件更新」，即可查看可用版本、下载量、检查时间和安装结果。程序默认在启动约 20 秒后检查一次，此后每 12 小时检查。支持在这个页面关闭自动检查。只有点击「更新并重启」才会安装。
+
+![软件更新页面](docs/images/settings-update.png)
+
+1.3.0 至 1.3.2 若点击更新无响应，请在托盘退出后直接双击安装目录内的 `dist\VoiceWake\VoiceWake.exe`，再点「检查更新」。旧版请先关闭设置窗口。
 
 检查时只读取 [GADCA/dsh-speakdive 最新稳定版](https://github.com/GADCA/dsh-speakdive/releases/latest)的 `speakdive-update.json`。发现新版本后，在本机比对 SHA-256。确认安装后才下载有变化的 ZIP 包，校验、自检并重启 VoiceWake。语音桥和 Edge 语音辅助脚本也可按需更新，保留 `cordis.patch.yml` 和个人偏好。
 

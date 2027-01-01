@@ -21,7 +21,7 @@ internal sealed class CapsuleRenderer : IDisposable
     public const int Width = 480, Height = 148;
     private const float Mid = Height / 2f - 3, Radius = 37, Center = Width / 2f;
     private readonly Font _title = new("Microsoft YaHei UI", 17, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font _caption = new("Microsoft YaHei UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+    private readonly Font _caption = new("Microsoft YaHei UI", 14, FontStyle.Regular, GraphicsUnit.Pixel);
     private readonly StringFormat _format = new(StringFormat.GenericTypographic)
     {
         FormatFlags = StringFormatFlags.NoWrap,
@@ -36,6 +36,24 @@ internal sealed class CapsuleRenderer : IDisposable
     private string _sub = "";
     public float DesiredWidth { get; private set; } = 300;
     public float CurrentWidth { get; set; } = 300;
+
+    // Render at the selected physical resolution. Painting and hit testing both
+    // use the rounded width, including on displays with fractional scaling.
+    public static Size CanvasSize(int dpi, int percent, Size available)
+    {
+        float scale = Math.Max(1, dpi / 96f) * percent / 100f;
+        float fit = Math.Min(available.Width / (float)Width, available.Height / (float)Height);
+        int width = Math.Max(1, (int)MathF.Round(Width * Math.Min(scale, fit)));
+        return new Size(width, Math.Max(1, (int)MathF.Round(width * (Height / (float)Width))));
+    }
+
+    public static float ScaleFor(int canvasWidth) => canvasWidth / (float)Width;
+    public static PointF ToLogical(Point pixel, int canvasWidth)
+    {
+        float scale = ScaleFor(canvasWidth);
+        return new PointF(pixel.X / scale, pixel.Y / scale);
+    }
+
     // Meter bars respond immediately. A short attack and longer release keep
     // individual syllables from flashing the glass or jolting the orb.
     public static float SmoothEnergy(float previous, float level, float seconds) =>
@@ -60,7 +78,7 @@ internal sealed class CapsuleRenderer : IDisposable
     {
         _content = content;
         using var g = Graphics.FromImage(_measure);
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
         float Measure(string s, Font f) => g.MeasureString(s, f, 10000, _format).Width;
         float inset = content.HasStop ? 132 : 96;
         float subInset = content.IsListening ? 43 : 0;
@@ -88,7 +106,7 @@ internal sealed class CapsuleRenderer : IDisposable
         bool reducedMotion = false)
     {
         if (reducedMotion) time = energy = 0;
-        float scale = target.Width / (float)Width;
+        float scale = ScaleFor(target.Width);
         float left = Center - CurrentWidth / 2, top = Mid - Radius;
         var bounds = new RectangleF(left, top, CurrentWidth, Radius * 2);
         float intensity = _content.State switch
@@ -99,7 +117,7 @@ internal sealed class CapsuleRenderer : IDisposable
         using var g = Graphics.FromImage(target);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        g.TextRenderingHint = TextRenderingHint.AntiAlias;
         g.ScaleTransform(scale, scale);
         float r = 21.7f + 0.52f * MathF.Sin(time * 1.9f) + energy * 1.55f;
         _orb.Draw(g, left + 37, Mid - .85f * MathF.Sin(time * 1.6f), r, time, scale);

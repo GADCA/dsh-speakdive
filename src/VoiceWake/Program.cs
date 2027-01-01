@@ -2,6 +2,14 @@ namespace VoiceWake;
 
 internal static class Program
 {
+    internal const string UpdateEvent = @"Local\VoiceWake_ShowUpdates";
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
+
+    // WinForms Visible can be true while STARTUPINFO.wShowWindow has suppressed
+    // the first native ShowWindow call. Preserve non-activation for the overlay.
+    internal static void EnsureVisible(Form form, bool activate = true) =>
+        ShowWindow(form.Handle, activate ? 5 : 4); // SW_SHOW / SW_SHOWNOACTIVATE
     public static string? SimulateText;
 
     [STAThread]
@@ -11,6 +19,7 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         if (args.Contains("--apply-update")) { Environment.ExitCode = UpdateInstaller.Apply(args); return; }
+        if (args.Contains("--selftest-ui")) { Environment.ExitCode = UpdateUiSelfTest.Run(); return; }
         if (args.Contains("--selftest-update"))
         {
             Environment.ExitCode = UpdateSelfTest.Run();
@@ -72,6 +81,14 @@ internal static class Program
         using var mutex = new Mutex(true, @"Local\VoiceWake_SingleInstance", out bool createdNew);
         if (!createdNew)
         {
+            if (args.Contains("--updates"))
+            {
+                if (EventWaitHandle.TryOpenExisting(UpdateEvent, out var open))
+                {
+                    using (open) open.Set();
+                }
+                else Environment.ExitCode = 2;
+            }
             return; // already running
         }
 

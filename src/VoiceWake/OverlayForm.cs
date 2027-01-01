@@ -19,7 +19,9 @@ internal sealed class OverlayForm : Form
     private Rectangle _workArea;
     private Bitmap? _canvas;
     private IntPtr _dc, _dib, _previous;
-    private float ScaleFactor => Width / (float)CapsuleRenderer.Width;
+    private int _scalePercent;
+    private bool _followScreen;
+    private float ScaleFactor => CapsuleRenderer.ScaleFor(Width);
     private string _transcript = "";
     private bool CanRead => _content.State == CapsuleState.Reply || _content.PinnedReply;
     public Func<float>? LevelSource { get; set; }
@@ -53,7 +55,7 @@ internal sealed class OverlayForm : Form
         }
     }
 
-    private PointF Logical(Point p) => new(p.X / ScaleFactor, p.Y / ScaleFactor);
+    private PointF Logical(Point p) => CapsuleRenderer.ToLogical(p, Width);
 
     protected override void WndProc(ref Message m)
     {
@@ -156,7 +158,11 @@ internal sealed class OverlayForm : Form
         {
             _energy = 0;
             Place();
-            if (!Visible) Show();
+            if (!Visible)
+            {
+                Show();
+                Program.EnsureVisible(this, activate: false);
+            }
             _renderer.CurrentWidth = _renderer.DesiredWidth;
             _tick = _clock.ElapsedMilliseconds;
         }
@@ -169,12 +175,13 @@ internal sealed class OverlayForm : Form
     {
         if (IsDisposed || Disposing) return;
         var hwnd = GetForegroundWindow();
-        var monitor = _settings.FollowActiveScreen && hwnd != IntPtr.Zero ? Screen.FromHandle(hwnd) : Screen.PrimaryScreen!;
+        _scalePercent = _settings.OverlayScalePercent;
+        _followScreen = _settings.FollowActiveScreen;
+        var monitor = _followScreen && hwnd != IntPtr.Zero ? Screen.FromHandle(hwnd) : Screen.PrimaryScreen!;
         _workArea = monitor.WorkingArea;
-        float scale = Math.Min(Math.Max(1, DeviceDpi / 96f), _workArea.Width / (float)CapsuleRenderer.Width);
-        int w = (int)MathF.Round(CapsuleRenderer.Width * scale);
-        int h = (int)MathF.Round(CapsuleRenderer.Height * scale);
-        Bounds = new Rectangle(_workArea.Left + (_workArea.Width - w) / 2, _workArea.Bottom - h, w, h);
+        var size = CapsuleRenderer.CanvasSize(DeviceDpi, _scalePercent, _workArea.Size);
+        var origin = new Point(_workArea.Left + (_workArea.Width - size.Width) / 2, _workArea.Bottom - size.Height);
+        Bounds = new Rectangle(origin, size);
     }
 
     private void Advance()
@@ -190,6 +197,7 @@ internal sealed class OverlayForm : Form
             _timer.Stop();
             return;
         }
+        if (_scalePercent != _settings.OverlayScalePercent || _followScreen != _settings.FollowActiveScreen) Place();
         float input = _content.IsListening ? Math.Clamp(LevelSource?.Invoke() ?? 0, 0, 1) : 0;
         _level += (input - _level) * (1 - MathF.Exp(-dt * (input > _level ? 34 : 11)));
         _energy = CapsuleRenderer.SmoothEnergy(_energy, _level, dt);

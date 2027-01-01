@@ -61,7 +61,7 @@ jobs:
         timeout-minutes: 3
         run: |
           $exe = Join-Path $env:GITHUB_WORKSPACE 'dist\VoiceWake\VoiceWake.exe'
-          foreach ($flag in '--selftest-followup', '--selftest-client', '--selftest-update') {
+          foreach ($flag in '--selftest-followup', '--selftest-client', '--selftest-update', '--selftest-ui') {
             $process = Start-Process -FilePath $exe -ArgumentList $flag -WindowStyle Hidden -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "$flag failed with exit code $($process.ExitCode)" }
             Write-Host "$flag passed"

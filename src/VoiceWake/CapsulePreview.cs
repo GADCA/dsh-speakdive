@@ -12,8 +12,9 @@ internal static class CapsulePreview
     {
         Directory.CreateDirectory(folder);
         using var renderer = new CapsuleRenderer();
-        using var canvas = new Bitmap(720, 222, PixelFormat.Format32bppPArgb);
-        using var preview = new Bitmap(canvas.Width, canvas.Height);
+        using var preview = new Bitmap(720, 222);
+        var size = CapsuleRenderer.CanvasSize(144, AppSettings.CompactScale, preview.Size);
+        using var canvas = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
         var listen = new CapsuleContent(CapsuleState.Listen, "帮我打开浏览器，查一下天气", "正在听");
         var work = new CapsuleContent(CapsuleState.Work, "正在查看天气预报", "第 2 步 · 正在查资料");
         var reply = new CapsuleContent(CapsuleState.Reply, "下午有雨，出门记得带伞。", "正在播报 · 点击查看全文");
@@ -28,7 +29,7 @@ internal static class CapsulePreview
             {
                 using var g = Graphics.FromImage(preview);
                 g.Clear(desktop);
-                g.DrawImageUnscaled(canvas, 0, 0);
+                g.DrawImageUnscaled(canvas, (preview.Width - canvas.Width) / 2, (preview.Height - canvas.Height) / 2);
                 preview.Save(Path.Combine(folder, name + suffix + ".png"), ImageFormat.Png);
             }
             var night = Color.FromArgb(11, 19, 37);

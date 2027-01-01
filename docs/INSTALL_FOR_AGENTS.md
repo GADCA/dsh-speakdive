@@ -90,9 +90,9 @@ Expect `PASS` and `0 failed`. If `VOICEWAKE_ROOT` already points elsewhere, reso
 
 ### Updating an existing 1.3.0 or newer installation
 
-Use the tray item 「检查更新…」 while the app is running. By default the client checks about 20 seconds after startup and every 12 hours thereafter. It never installs automatically. The checkbox in this window turns off scheduled checks. The optional online command `& $Exe --check-update | Out-String` only fetches `speakdive-update.json` from the [latest stable GADCA/dsh-speakdive release](https://github.com/GADCA/dsh-speakdive/releases/latest) and compares versions. It skips the main UI and downloads no packages.
+Use 「设置 → 软件更新」 or the tray item 「检查更新」 on 1.3.3 and later. On 1.3.0 through 1.3.2, if hidden startup suppresses the first window, exit from the tray and launch the installed executable normally before checking again. By default the client checks about 20 seconds after startup and every 12 hours thereafter. It never installs automatically. The checkbox in this window turns off scheduled checks. The optional online command `& $Exe --check-update | Out-String` only fetches `speakdive-update.json` from the [latest stable GADCA/dsh-speakdive release](https://github.com/GADCA/dsh-speakdive/releases/latest) and compares versions. It skips the main UI and downloads no packages.
 
-When an update is requested, save local code changes first. End active tasks and continuous conversation, then close settings. The tray updater compares local SHA-256 hashes with the release inventory. Clicking 「更新并重启」 downloads only ZIPs containing missing or changed files. Self-contained .NET runtime files are grouped. The updater checks archives and files, runs the staged client self-test, then replaces and restarts VoiceWake.
+When an update is requested, save local code changes first. End active tasks and continuous conversation. Save pending settings. Close the separate settings dialog on versions before 1.3.3. The tray updater compares local SHA-256 hashes with the release inventory. Clicking 「更新并重启」 downloads only ZIPs containing missing or changed files. Self-contained .NET runtime files are grouped. The updater checks archives and files, runs the staged client self-test, then replaces and restarts VoiceWake.
 
 The update can replace local bridge code and `scripts/edge_tts_helper.py`. It preserves `cordis.patch.yml`, local preferences, models and user data. The tray updater stores the old client in `dist\VoiceWake-previous-<id>\VoiceWake` and replaced auxiliary files at their relative paths under the same backup. Scripted replacements use a different layout. See [recovery instructions](SETUP.md#版本检查与更新).
 
@@ -181,7 +181,7 @@ If the user cannot speak now, mark the microphone and audible playback checks pe
 
 ## 5. Optional login startup
 
-Only enable login startup when requested. Use the tray item 「开机自启」 or `powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\set-autostart.ps1"`. This sets up the launcher for DSH and VoiceWake. See [AUTOSTART.md](AUTOSTART.md).
+Only enable login startup when requested. Use the tray item 「更多 → 开机自启」 or `powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\set-autostart.ps1"`. This sets up the launcher for DSH and VoiceWake. See [AUTOSTART.md](AUTOSTART.md).
 
 ## Acceptance checklist
 
