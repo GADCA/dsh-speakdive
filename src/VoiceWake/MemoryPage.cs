@@ -8,13 +8,11 @@ internal sealed class MemoryPage : UserControl
 {
     private readonly Func<MemoryBook> _openBook;
     private readonly MemorySectionPicker _filter = new("全部分类") { AccessibleName = "筛选记忆分类" };
-    private readonly Button _add = new SettingsButton("添加记忆", true);
+    private readonly Button _add = new LibraryAction("添加记忆", "", ActionStyle.Primary);
     private readonly Label _count = Caption("", 8.7f);
     private readonly Label _privacy = Caption("", 8.8f);
-    internal void DescribeSharing(bool enabled) => _privacy.Text = enabled
-        ? "本机明文保存。回答个人问题时，模型可参考相关记忆。"
-        : "本机明文保存。新版语音桥不再提取记忆，原有对话不变。";
-    private readonly Label _hint = Caption("点击条目可编辑或删除", 8.7f);
+    internal void DescribeSharing(bool enabled) => _privacy.Text = enabled ? "个人记忆" : "个人记忆  ·  仅本机";
+    private readonly Label _hint = Caption("", 8.7f);
     private readonly ListBox _items = new()
     {
         AccessibleName = "记忆列表", AccessibleDescription = "按回车编辑，按 Delete 删除",
@@ -196,6 +194,8 @@ internal sealed class MemoryPage : UserControl
         _items.EndUpdate();
         int total = _snapshot.Entries.Length, found = _items.Items.Count;
         _count.Text = total == found ? $"共 {total} 条记忆" : $"找到 {found} 条，共 {total} 条记忆";
+        int expired = _items.Items.Cast<RowItem>().Count(r => MemoryLifetime.Expired(r.Entry.Body));
+        _hint.Text = expired == 0 ? "" : $"{expired} 条已过期";
         if (total == 0) EmptyState("\uE70B", "还没有保存的记忆", "点击「添加记忆」，或试着说「记住，我喜欢喝淡茶」。");
         else if (found == 0) EmptyState("\uE721", "没有找到相关记忆", "试试其他关键词，或切换到「全部分类」。");
         else
@@ -276,9 +276,12 @@ internal sealed class MemoryPage : UserControl
         var icon = new Rectangle(D(10), r.Top + D(11), D(30), D(30));
         if (!HC) Box(e.Graphics, icon, D(9), selected ? Hover : Side);
         Symbol(e.Graphics, glyph, 11, icon, main);
-        TextRenderer.DrawText(e.Graphics, entry.Body, _items.Font,
-            new Rectangle(D(51), r.Top + D(5), r.Width - D(95), D(22)), main, LeftText);
-        TextRenderer.DrawText(e.Graphics, entry.Section, _count.Font,
+        var end = MemoryLifetime.Until(entry.Body);
+        var expired = end != null && end < MemoryLifetime.Today;
+        var section = entry.Section + (end == null ? "" : expired ? "   ·   已过期" : $"   ·   {end:yyyy/M/d} 到期");
+        TextRenderer.DrawText(e.Graphics, MemoryLifetime.Content(entry.Body), _items.Font,
+            new Rectangle(D(51), r.Top + D(5), r.Width - D(95), D(22)), expired ? sub : main, LeftText);
+        TextRenderer.DrawText(e.Graphics, section, _count.Font,
             new Rectangle(D(51), r.Top + D(27), r.Width - D(95), D(18)), sub, LeftText);
         Symbol(e.Graphics, "\uE70F", 9.5f, new(r.Right - D(36), r.Top, D(26), r.Height), sub);
     }

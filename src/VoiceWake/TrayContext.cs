@@ -272,6 +272,7 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void StopInteraction()
     {
+        if (ScreenClipBusy) { CancelScreenClip(); return; }
         bool stopNote = PendingNote || _activeNote != null || _memoryAnswer != null;
         CloseNote();
         if (stopNote)
@@ -298,6 +299,12 @@ internal sealed partial class TrayContext : ApplicationContext
         _previewing = false;
         ++_previewId;
         ApplyListeningMute(EngineState.Showing, false);
+        if (ScreenClipBusy)
+        {
+            if (FollowUp.NormalizeStopText(text) is "取消" or "停止" or "取消截图" or "取消收藏" or "停止识别")
+                CancelScreenClip();
+            return;
+        }
         if (handsFree && !_desk.Active) return;
         if (handsFree && ConversationDesk.IsAside(text, _settings.DuplexNoiseGuard))
         {
@@ -706,6 +713,7 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void ExitApp()
     {
+        if (ScreenClipBusy) { _quitAfterSelection = true; CancelScreenClip(); return; }
         if (_libraryWindow is { Busy: true } editing) { editing.Present(); return; }
         if (_preferences is { Enabled: false } || _libraryWindow is { Enabled: false }) return;
         // A cancelled draft-discard prompt must also cancel Quit, before any services stop.

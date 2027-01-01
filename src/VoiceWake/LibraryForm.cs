@@ -2,16 +2,17 @@ using static VoiceWake.SettingsUi;
 
 namespace VoiceWake;
 
-internal sealed partial class LibraryForm : Form
+internal sealed partial class LibraryForm : ModernWindow
 {
     private const string All = "全部收藏", Recent = "最近七天", Pinned = "已置顶", Tasks = "待办", Done = "已完成";
     private readonly ClipLibrary _library;
     private readonly Action<Clip[], string> _ask;
     internal Action<Clip>? Promote { get; set; }
+    internal event Action? CaptureRequested;
     internal bool Busy => _reading != null || _editor != null;
     private readonly ToolTip _tips = new() { ShowAlways = true };
-    private readonly Panel _side = new() { BackColor = Side };
-    private readonly Label _brand = Caption("随手记", 13.5f, true), _groups = Caption("智能合集", 8.5f);
+    private readonly Panel _side = new() { BackColor = LibraryUi.Canvas };
+    private readonly Label _brand = Caption("随手记", 14f, true), _groups = Caption("智能合集", 9f);
     private readonly PictureBox _logo = new() { SizeMode = PictureBoxSizeMode.Zoom };
     private readonly LibraryTab[] _tabs = [
         new(All, "\uE8B7"), new(Recent, "\uE823"), new(Pinned, "\uE718"), new(Tasks, "\uE73A"), new(Done, "\uE73E"),
@@ -22,25 +23,28 @@ internal sealed partial class LibraryForm : Form
     private readonly TextBox _search = new()
     {
         BorderStyle = BorderStyle.None, MaxLength = 300,
-        AccessibleName = "搜索收藏", ForeColor = Ink, BackColor = Surface
+        AccessibleName = "搜索收藏", ForeColor = Ink, BackColor = LibraryUi.Canvas
     };
-    private readonly LibraryButton _clear = new("", "\uE711") { ForeColor = Muted, Visible = false };
-    private readonly LibraryButton _paste = new("粘贴", "\uE77F"), _import = new("导入", "\uE8E5"),
-        _askAll = new("问收藏", "\uE8BD", accent: true), _new = new("速记", "\uE710", solid: true),
-        _cancelImport = new("取消", "\uE711"), _refresh = new("", "\uE72C") { ForeColor = Muted };
-    private readonly Panel _topLine = new() { BackColor = Line }, _split = new() { BackColor = Line };
-    private readonly Label _scope = Caption(All, 10.5f, true), _count = Caption("");
+    private readonly LibraryAction _clear = new("", "\uE711", ActionStyle.Plain) { ForeColor = Muted, Visible = false };
+    private readonly LibraryAction _capture = new("截图", "\uE722", ActionStyle.Plain), _paste = new("粘贴", "\uE77F", ActionStyle.Plain), _import = new("导入", "\uE8B7", ActionStyle.Plain),
+        _askAll = new("问收藏", "\uE8F2", ActionStyle.Tint), _new = new("速记", "\uE710", ActionStyle.Primary),
+        _cancelImport = new("取消", "\uE711", ActionStyle.Plain), _refresh = new("", "\uE72C", ActionStyle.Plain) { ForeColor = Muted };
+    private readonly Panel _topLine = new() { BackColor = LibraryUi.Hairline }, _split = new() { BackColor = LibraryUi.Hairline };
+    private readonly Label _scope = Caption(All, 12.3f, true), _count = Caption("", 9.7f);
     private readonly LibraryList _list = new();
+    private readonly LibraryViewport _gallery;
     private readonly Label _noResults = Caption("");
-    private readonly Label _status = Caption("", 8.5f);
+    private readonly Label _status = Caption("", 9f);
+    private readonly System.Windows.Forms.Timer _notice = new() { Interval = 2600 };
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 145 };
     private string _tab = All;
+    private bool _reloading;
     private Clip[] _clips = [], _filtered = [];
     private CancellationTokenSource? _reading;
     private string? _readError;
     private LibraryEditor? _editor;
 
-    internal LibraryForm(ClipLibrary library, Action openMemory, Action<Clip[], string> ask)
+    internal LibraryForm(ClipLibrary library, Action openMemory, Action<Clip[], string> ask) : base(true, 64)
     {
         _library = library;
         _ask = ask;
@@ -49,14 +53,15 @@ internal sealed partial class LibraryForm : Form
         ShowIcon = false;
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        Font = new Font("Microsoft YaHei UI", 9f);
+        Font = new Font("Microsoft YaHei UI", 9.8f);
         ForeColor = Ink;
         BackColor = Surface;
         DoubleBuffered = true;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(744, 446);
-        ClientSize = new Size(990, 613);
+        MinimumSize = new Size(766, 462);
+        ClientSize = new Size(1024, 642);
 
+        _gallery = new LibraryViewport(_list);
         var icon = new Bitmap(88, 88);
         using (var orb = new LightOrb())
         using (var g = Graphics.FromImage(icon))
@@ -74,12 +79,12 @@ internal sealed partial class LibraryForm : Form
         _searchBox.Paint += (_, e) =>
         {
             int w = _searchBox.Width, h = _searchBox.Height;
-            Box(e.Graphics, _searchBox.ClientRectangle, D(9), Surface, _search.Focused ? Blue : Edge);
-            Symbol(e.Graphics, "\uE721", 9.5f, new(D(8), 0, D(20), h), Muted);
+            Box(e.Graphics, _searchBox.ClientRectangle, D(11), LibraryUi.Canvas, _search.Focused ? Blue : null);
+            Symbol(e.Graphics, "\uE721", 10.8f, new(D(10), 0, D(20), h), Muted);
             if (_search.Focused || _search.TextLength != 0) return;
-            string hint = w < D(244) ? "搜索收藏" : "搜索标题、正文或标签";
-            TextRenderer.DrawText(e.Graphics, hint, Font, new Rectangle(D(34), 0, w - D(105), h), Muted, LeftText);
-            TextRenderer.DrawText(e.Graphics, "Ctrl+F", Font, new Rectangle(w - D(58), 0, D(47), h), Muted, LeftText | TextFormatFlags.Right);
+            string hint = w < D(260) ? "搜索收藏" : "搜索标题、正文或标签";
+            TextRenderer.DrawText(e.Graphics, hint, Font, new Rectangle(D(37), 0, w - D(103), h), Muted, LeftText);
+            TextRenderer.DrawText(e.Graphics, "Ctrl+F", Font, new Rectangle(w - D(59), 0, D(47), h), LibraryUi.Faint, LeftText | TextFormatFlags.Right);
         };
         _searchBox.Cursor = Cursors.IBeam;
         _searchBox.Click += (_, _) => _search.Focus();
@@ -96,6 +101,7 @@ internal sealed partial class LibraryForm : Form
         _clear.Click += (_, _) => { _search.Clear(); ApplyFilter(); _search.Focus(); };
         _refresh.Click += (_, _) => RefreshLibrary();
         _new.Click += (_, _) => NewDraft(ClipLibrary.Draft("", "速记"));
+        _capture.Click += (_, _) => { if (!Busy) CaptureRequested?.Invoke(); };
         _paste.Click += (_, _) => PasteClip();
         _cancelImport.Visible = false;
         _cancelImport.Click += (_, _) => _reading?.Cancel();
@@ -109,22 +115,24 @@ internal sealed partial class LibraryForm : Form
             if (_debounce.Enabled) ApplyFilter();
             if (_filtered.Length > 0) _ask(_filtered, Query);
         };
-        _list.SelectedIndexChanged += (_, _) => ShowSelection();
+        _list.SelectedIndexChanged += (_, _) => { if (!_reloading) ShowSelection(); };
         _list.MouseDoubleClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left && _list.IndexFromPoint(e.Location) >= 0) EditSelection();
         };
+        Tip(_capture, "截图收藏   Ctrl+Shift+S");
         Tip(_paste, "粘贴文字、图片或文件   Ctrl+V");
         Tip(_import, "导入单个文件或图片   Ctrl+I");
         Tip(_cancelImport, "取消提取文字   Esc");
         Tip(_new, "新建速记   Ctrl+N");
         Tip(_refresh, "刷新   F5");
         Tip(_clear, "清空搜索");
+        _notice.Tick += (_, _) => Status();
         _status.AutoSize = false;
         _status.AutoEllipsis = true;
         _status.TextAlign = ContentAlignment.MiddleLeft;
-        Controls.AddRange([_searchBox, _paste, _import, _cancelImport, _askAll, _new, _side, _topLine, _split, _scope, _count,
-            _refresh, _list, _noResults, _status]);
+        Controls.AddRange([_searchBox, _capture, _paste, _import, _cancelImport, _askAll, _new, _side, _topLine, _split, _scope, _count,
+            _refresh, _gallery, _noResults, _status]);
         BuildPreview();
         AllowDrop = true;
         DragEnter += (_, e) =>
@@ -158,7 +166,7 @@ internal sealed partial class LibraryForm : Form
     private void LayoutSearch()
     {
         int width = _search.Focused || _search.TextLength != 0 ? Math.Max(1, _searchBox.Width - D(67)) : 1;
-        _search.SetBounds(D(33), (_searchBox.Height - _search.Height) / 2, width, _search.Height);
+        _search.SetBounds(D(37), (_searchBox.Height - _search.Height) / 2, width, _search.Height);
         _searchBox.Invalidate();
     }
 
@@ -172,48 +180,56 @@ internal sealed partial class LibraryForm : Form
     {
         if (WindowState == FormWindowState.Minimized || ClientSize.Width < D(500)) return;
         int w = ClientSize.Width, h = ClientSize.Height;
-        bool slim = w < D(890);
-        int side = D(slim ? 146 : 176), pad = D(slim ? 13 : 18), gap = D(slim ? 6 : 9);
-        int top = h < D(510) ? D(56) : D(69);
+        bool slim = w < D(928);
+        int side = D(slim ? 167 : 191), pad = D(slim ? 12 : 19), top = D(64);
         _side.SetBounds(0, 0, side, h);
-        _logo.SetBounds(D(17), (top - D(31)) / 2, D(31), D(31));
-        _brand.Location = new(D(54), (top - _brand.Height) / 2);
-        int lh = Math.Min(D(37), (h - top - D(4)) / (_tabs.Length + 2));
-        int y = top;
+        _logo.SetBounds(D(17), D(15), D(34), D(34));
+        _brand.Location = new(D(57), (top - _brand.Height) / 2);
+        int lh = Math.Min(D(39), (h - top - D(18)) / (_tabs.Length + 2));
+        int y = top + D(5);
         for (int i = 0; i < _tabs.Length; i++)
         {
             if (i == 5)
             {
-                _groups.Location = new(D(21), y + (lh - _groups.Height) / 2 + D(2));
+                _groups.Location = new(D(23), y + (lh - _groups.Height) / 2 + D(2));
                 y += lh;
             }
-            _tabs[i].SetBounds(D(9), y, side - D(18), lh - D(2));
+            _tabs[i].SetBounds(D(10), y, side - D(20), lh - D(2));
             y += lh;
         }
-        _personal.SetBounds(D(9), h - lh - D(4), side - D(18), lh - D(2));
-        _topLine.SetBounds(side, top, w - side, 1);
-        int x = w - pad, buttonH = D(34);
-        foreach (var button in new[] { _new, _askAll, _import, _paste })
+        _personal.SetBounds(D(10), h - lh - D(9), side - D(20), lh - D(2));
+
+        int x = w - D(134), buttonH = D(36);
+        foreach (var button in new[] { _new, _import, _paste, _capture })
         {
-            int bw = D(slim ? 68 : 80) + (button == _askAll ? D(12) : 0);
+            int bw = button == _new ? D(82) : D(slim ? 37 : 72);
+            button.Compact = slim && button != _new;
             x -= bw;
             button.SetBounds(x, (top - buttonH) / 2, bw, buttonH);
-            x -= gap;
+            x -= button == _new ? D(10) : D(3);
         }
         _cancelImport.Bounds = _import.Bounds;
-        _searchBox.SetBounds(side + pad, (top - buttonH) / 2, x - side - pad - gap, buttonH);
+        int listW = Math.Clamp((w - side) * 39 / 100, D(246), D(388));
+        int split = side + listW, header = D(63);
+        int searchW = Math.Min(x - side - pad - D(12), listW - pad);
+        _searchBox.SetBounds(side + pad, (top - buttonH) / 2, searchW, buttonH);
         LayoutSearch();
-        _clear.SetBounds(_searchBox.Width - D(30), D(5), D(24), buttonH - D(10));
-        int listW = Math.Clamp((w - side) * 39 / 100, D(224), D(402));
-        int split = side + listW, header = D(50);
+        _clear.SetBounds(searchW - D(31), D(5), D(26), buttonH - D(10));
+        _topLine.SetBounds(side, top, w - side, 1);
         _split.SetBounds(split, top, 1, h - top);
         _scope.Location = new(side + pad, top + (header - _scope.Height) / 2);
-        _count.Location = new(_scope.Right + D(7), top + (header - _count.Height) / 2);
-        _refresh.SetBounds(split - D(44), top + (header - D(30)) / 2, D(30), D(30));
-        _list.SetBounds(side + D(9), top + header, listW - D(18), h - top - header - D(34));
+        _count.Location = new(_scope.Right + D(4), top + (header - _count.Height) / 2 + D(1));
+        _askAll.SetBounds(split - pad - D(90), top + (header - D(32)) / 2, D(90), D(32));
+        _refresh.SetBounds(_askAll.Left - D(35), _askAll.Top, D(31), D(32));
+        bool welcome = _clips.Length == 0 && _readError == null && _tab == All && Query.Length == 0;
+        _scope.Visible = _count.Visible = _split.Visible = _askAll.Visible = !welcome;
+        _refresh.Visible = !welcome && _refresh.Left > _count.Right + D(4);
+        _noResults.Visible = !welcome && _filtered.Length == 0;
+        _gallery.SetBounds(side + D(10), top + header, listW - D(13), h - top - header - D(_status.Text.Length == 0 ? 9 : 35));
         _noResults.Location = new(side + pad, top + header + D(14));
         _status.SetBounds(side + pad, h - D(34), listW - pad * 2, D(34));
-        ArrangePreview(split + 1, top + 1, w - split - 1, h - top - 1);
+        int detail = welcome ? side : split + 1;
+        ArrangePreview(detail, top + 1, w - detail, h - top - 1);
     }
 
     internal void Present(string query = "", string? id = null)
@@ -257,29 +273,43 @@ internal sealed partial class LibraryForm : Form
     {
         _debounce.Stop();
         var query = Query;
-        var matches = query.Length == 0 ? _clips : ClipLibrary.Search(_clips, query);
+        var matches = FilterByQuery(_clips, query);
         foreach (var tab in _tabs) tab.UpdateTab(_tab, matches.Count(c => Matches(c, tab.Key)));
         _filtered = matches.Where(c => Matches(c, _tab)).ToArray();
         if (_tab == Tasks && query.Length == 0)
             _filtered = _filtered.OrderBy(c => c.Due ?? DateTimeOffset.MaxValue).ToArray();
         _scope.Text = _tab;
-        _count.Text = $"{_filtered.Length} 条";
+        _count.Text = $"{_filtered.Length}";
         _askAll.Enabled = _reading == null && _filtered.Length > 0;
         Tip(_askAll, $"向当前列表中的 {_filtered.Length} 条收藏提问");
-        _noResults.Visible = _filtered.Length == 0;
         _noResults.Text = _readError != null ? "读取失败，请重试" : query.Length != 0 ? "没有匹配的收藏"
             : _tab == Tasks ? "没有未完成的待办" : _tab == Done ? "还没有已完成的待办" : "这里还没有收藏";
-        _list.Visible = _filtered.Length != 0;
-        _list.LoadItems(_filtered, query, id);
+        _gallery.Visible = _filtered.Length != 0;
+        _reloading = true;
+        try { _list.LoadItems(_filtered, query, id); }
+        finally { _reloading = false; }
         ShowSelection();
         Status();
+    }
+
+    private static Clip[] FilterByQuery(Clip[] clips, string query)
+    {
+        if (query.Length == 0) return clips;
+        if (query[0] != '#' || query.Length == 1) return ClipLibrary.Search(clips, query);
+        string tag = query[1..].Trim();
+        return clips.Where(c => c.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray();
     }
 
     private void Status(string? message = null)
     {
         string? error = _readError ?? (_library.SkippedCount > 0 ? $"已跳过 {_library.SkippedCount} 条异常记录" : null);
-        _status.ForeColor = error == null ? Muted : ErrorColor;
-        _status.Text = _reading != null ? "正在本机提取文字…    Esc 取消" : error ?? message ?? "仅保存在本机";
+        _notice.Stop();
+        string previous = _status.Text;
+        _status.ForeColor = error == null ? LibraryUi.Subtle : ErrorColor;
+        _status.Text = _reading != null ? "正在提取文字…    Esc 取消" : error ?? message ?? "";
+        _status.Visible = _status.Text.Length != 0;
+        if (message != null && error == null && _reading == null) _notice.Start();
+        if ((previous.Length == 0) != (_status.Text.Length == 0)) Arrange();
         _tips.SetToolTip(_status, _status.Text);
     }
 
@@ -289,10 +319,11 @@ internal sealed partial class LibraryForm : Form
         if (!Visible || WindowState == FormWindowState.Minimized) Present();
         using var editor = new LibraryEditor(_library, draft);
         _editor = editor;
+        _capture.Enabled = false;
         try
         {
             if (editor.ShowDialog(this) != DialogResult.OK || editor.Saved is not { } saved) return;
-            if (draft.Id.Length == 0 || !Matches(saved, _tab) || Query.Length > 0 && ClipLibrary.Search([saved], Query).Length == 0)
+            if (draft.Id.Length == 0 || !Matches(saved, _tab) || FilterByQuery([saved], Query).Length == 0)
             {
                 _tab = All;
                 _search.Clear();
@@ -300,7 +331,7 @@ internal sealed partial class LibraryForm : Form
             Reload(saved.Id);
             Status("已保存到本机");
         }
-        finally { _editor = null; }
+        finally { _editor = null; if (!IsDisposed) _capture.Enabled = true; }
     }
 
     private void EditSelection() { if (!Busy && _list.Current is { } clip) NewDraft(clip); }
@@ -368,7 +399,7 @@ internal sealed partial class LibraryForm : Form
         _cancelImport.Visible = !ready;
         _import.Visible = ready;
         _askAll.Enabled = ready && _filtered.Length > 0;
-        foreach (Button button in new Button[] { _paste, _new, _personal, _single, _promote, _edit, _delete, _pin, _finish, _start })
+        foreach (Button button in new Button[] { _capture, _paste, _new, _personal, _single, _promote, _edit, _delete, _pin, _finish, _start })
             button.Enabled = ready;
         Status();
     }
@@ -397,7 +428,8 @@ internal sealed partial class LibraryForm : Form
             case Keys.Control | Keys.F: _search.Focus(); _search.SelectAll(); return true;
             case Keys.Control | Keys.V when !_search.Focused: _paste.PerformClick(); return true;
             case Keys.Control | Keys.N: _new.PerformClick(); return true;
-            case Keys.Control | Keys.I: _import.PerformClick(); return true;
+            case Keys.Control | Keys.Shift | Keys.S: _capture.PerformClick(); return true;
+            case Keys.Control | Keys.I when !Busy: _import.PerformClick(); return true;
             case Keys.F5: RefreshLibrary(); return true;
             case Keys.Escape when _reading != null: _reading.Cancel(); return true;
             case Keys.Escape when _search.TextLength != 0: _clear.PerformClick(); return true;
@@ -414,6 +446,7 @@ internal sealed partial class LibraryForm : Form
         {
             _reading?.Cancel();
             _debounce.Dispose();
+            _notice.Dispose();
             _tips.Dispose();
         }
         base.Dispose(disposing);

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using static VoiceWake.SettingsUi;
 
 namespace VoiceWake;
@@ -6,6 +7,12 @@ namespace VoiceWake;
 // (including the list box and text selection) for scaling and keyboard support.
 internal static class LibraryUi
 {
+    internal static Color Canvas => HC ? Side : Color.FromArgb(246, 248, 251);
+    internal static Color SoftBlue => HC ? Selected : Color.FromArgb(234, 242, 255);
+    internal static Color Hairline => HC ? Line : Color.FromArgb(233, 237, 243);
+    internal static Color Subtle => HC ? Ink : Color.FromArgb(90, 100, 117);
+    internal static Color Faint => HC ? Muted : Color.FromArgb(111, 122, 140);
+
     internal static string Glyph(string source) => source switch
     {
         "语音" => "\uE720", "剪贴板" => "\uE77F", "图片" => "\uE91B", "文件" => "\uE8A5",
@@ -37,54 +44,6 @@ internal static class LibraryUi
             0 => "今天", 1 => "明天", _ => date.ToString(date.Year == DateTime.Now.Year ? "M 月 d 日" : "yyyy/M/d")
         };
         return day + " " + date.ToString("HH:mm");
-    }
-}
-
-internal sealed class LibraryButton : Button
-{
-    private readonly string _icon;
-    private readonly bool _solid, _accent;
-    private bool _hover;
-    internal bool Active { get; set; }
-
-    internal LibraryButton(string text, string icon, bool solid = false, bool accent = false)
-    {
-        _icon = icon;
-        _solid = solid;
-        _accent = accent;
-        DoubleBuffered = true;
-        FlatStyle = FlatStyle.Flat;
-        FlatAppearance.BorderSize = 0;
-        Cursor = Cursors.Hand;
-        Text = text;
-        Font = new("Microsoft YaHei UI", 9f);
-        UseMnemonic = false;
-    }
-
-    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Invalidate(); }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        int D(int v) => LogicalToDeviceUnits(v);
-        bool iconOnly = Text.Length == 0;
-        var fg = !Enabled ? Muted : _solid || (HC && Active) ? (HC ? SystemColors.HighlightText : Surface)
-            : _accent || Active ? Blue : iconOnly ? ForeColor : Ink;
-        var bg = _solid && Enabled ? HC ? Selected : _hover ? Color.FromArgb(60, 62, 67) : Ink
-            : _hover && Enabled ? Hover : _accent && !HC ? Color.FromArgb(237, 244, 255)
-            : Active ? Selected : Parent?.BackColor ?? Surface;
-        g.Clear(Parent?.BackColor ?? Surface);
-        Box(g, ClientRectangle, D(8), bg, Focused && ShowFocusCues ? Blue : !iconOnly && !_accent && !_solid ? Edge : null);
-        if (iconOnly)
-        {
-            Symbol(g, _icon, 11.2f, ClientRectangle, fg);
-            return;
-        }
-        int w = TextRenderer.MeasureText(g, Text, Font, ClientSize, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
-        int x = Math.Max(0, (Width - w - D(22)) / 2);
-        Symbol(g, _icon, 10, new(x, 0, D(17), Height), fg);
-        TextRenderer.DrawText(g, Text, Font, new Rectangle(x + D(22), 0, Width - x - D(22), Height), fg, LeftText);
     }
 }
 
@@ -122,11 +81,11 @@ internal sealed class LibraryTab : Button
     {
         var g = e.Graphics;
         int D(int v) => LogicalToDeviceUnits(v);
-        g.Clear(Side);
-        var fg = Current && HC ? SystemColors.HighlightText : Ink;
-        Box(g, ClientRectangle, D(8), Current ? HC ? Selected : Color.FromArgb(229, 235, 245) : _hover ? Hover : Side,
+        g.Clear(LibraryUi.Canvas);
+        var fg = Current ? HC ? SystemColors.HighlightText : Blue : _hover ? Ink : LibraryUi.Subtle;
+        Box(g, ClientRectangle, D(10), Current ? HC ? Selected : Color.FromArgb(228, 237, 252) : _hover ? Surface : LibraryUi.Canvas,
             Focused && ShowFocusCues ? Blue : null);
-        if (_icon.Length > 0) Symbol(g, _icon, 10.5f, new(D(9), 0, D(20), Height), Current && !HC ? Blue : fg);
+        if (_icon.Length > 0) Symbol(g, _icon, 10.5f, new(D(9), 0, D(20), Height), fg);
         else
         {
             using var brush = new SolidBrush(Current && HC ? fg : LibraryUi.Accent(Key));
@@ -139,15 +98,15 @@ internal sealed class LibraryTab : Button
         TextRenderer.DrawText(g, Text, Font, label, fg, LeftText);
         var count = new Rectangle(Width - D(48), 0, D(37), Height);
         if (_count != null)
-            TextRenderer.DrawText(g, _count, Font, count, Current && HC ? fg : Muted, LeftText | TextFormatFlags.Right);
+            TextRenderer.DrawText(g, _count == "0" && !Current ? "" : _count, Font, count, Current ? fg : LibraryUi.Faint, LeftText | TextFormatFlags.Right);
         else Symbol(g, "\uE76C", 8, count, Muted);
     }
 }
 
 internal sealed class LibraryList : ListBox
 {
-    private readonly Font _heading = new("Microsoft YaHei UI", 10f, FontStyle.Bold);
-    private readonly Font _small = new("Microsoft YaHei UI", 8.5f);
+    private readonly Font _heading = new("Microsoft YaHei UI", 10.8f, FontStyle.Bold);
+    private readonly Font _small = new("Microsoft YaHei UI", 9.1f);
     private int _hover = -1;
     private sealed class Item(Clip clip, Func<Clip, string> excerpt)
     {
@@ -163,13 +122,14 @@ internal sealed class LibraryList : ListBox
     {
         AccessibleName = "收藏列表";
         AccessibleDescription = "方向键选择，按回车编辑";
+        ScrollAlwaysVisible = true;
         IntegralHeight = false;
         BorderStyle = BorderStyle.None;
         DrawMode = DrawMode.OwnerDrawFixed;
         BackColor = Surface;
         Cursor = Cursors.Hand;
-        HandleCreated += (_, _) => ItemHeight = LogicalToDeviceUnits(91);
-        DpiChangedAfterParent += (_, _) => ItemHeight = LogicalToDeviceUnits(91);
+        HandleCreated += (_, _) => ItemHeight = LogicalToDeviceUnits(98);
+        DpiChangedAfterParent += (_, _) => ItemHeight = LogicalToDeviceUnits(98);
     }
 
     internal void LoadItems(Clip[] items, string query, string? id)
@@ -208,30 +168,147 @@ internal sealed class LibraryList : ListBox
         var r = e.Bounds;
         bool selected = e.State.HasFlag(DrawItemState.Selected);
         Color ink = selected && HC ? SystemColors.HighlightText : Ink;
-        Color muted = selected && HC ? ink : Muted;
+        Color muted = selected && HC ? ink : LibraryUi.Subtle;
         using var brush = new SolidBrush(Surface);
         g.FillRectangle(brush, r);
-        var fill = selected ? HC ? Selected : Color.FromArgb(237, 243, 253) : _hover == e.Index ? Side : Surface;
-        Box(g, Rectangle.Inflate(r, -1, -D(2)), D(10), fill, selected && Focused && ShowFocusCues ? Blue : null);
+        var fill = selected ? LibraryUi.SoftBlue : _hover == e.Index ? LibraryUi.Canvas : Surface;
+        Box(g, Rectangle.Inflate(r, -1, -D(3)), D(12), fill, selected && Focused && ShowFocusCues ? Blue : null);
         int x = D(13), w = r.Width - x * 2;
         int titleX = x;
         if (item.Pinned || item.Done)
         {
-            Symbol(g, item.Done ? "\uE73E" : "\uE718", 9f, new(x, r.Top + D(10), D(15), D(21)), selected && HC ? ink : Blue);
+            Symbol(g, item.Done ? "\uE73E" : "\uE718", 9f, new(x, r.Top + D(12), D(15), D(21)), selected && HC ? ink : Blue);
             titleX += D(19);
         }
-        TextRenderer.DrawText(g, item.Title, _heading, new Rectangle(titleX, r.Top + D(10), r.Right - titleX - x, D(21)), ink, LeftText);
-        TextRenderer.DrawText(g, row.Snippet, Font, new Rectangle(x, r.Top + D(34), w, D(19)), muted, LeftText);
-        Symbol(g, LibraryUi.Glyph(item.Source), 8.7f, new(x, r.Top + D(58), D(14), D(19)), muted);
+        TextRenderer.DrawText(g, item.Title, _heading, new Rectangle(titleX, r.Top + D(12), r.Right - titleX - x, D(21)), ink, LeftText);
+        TextRenderer.DrawText(g, row.Snippet, Font, new Rectangle(x, r.Top + D(37), w, D(19)), muted, LeftText);
+        Symbol(g, LibraryUi.Glyph(item.Source), 9.4f, new(x, r.Top + D(63), D(14), D(19)), muted);
         TextRenderer.DrawText(g, item.Source + "  ·  " + item.Group, _small,
-            new Rectangle(x + D(19), r.Top + D(58), w - D(97), D(19)), muted, LeftText);
+            new Rectangle(x + D(19), r.Top + D(63), w - D(97), D(19)), muted, LeftText);
         TextRenderer.DrawText(g, LibraryUi.When(item.Created), _small,
-            new Rectangle(r.Right - x - D(78), r.Top + D(58), D(78), D(19)), muted, LeftText | TextFormatFlags.Right);
+            new Rectangle(r.Right - x - D(78), r.Top + D(63), D(78), D(19)), muted, LeftText | TextFormatFlags.Right);
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing) { _heading.Dispose(); _small.Dispose(); }
         base.Dispose(disposing);
+    }
+}
+
+
+// The native list and edit controls still own scrolling, selection and keyboard
+// accessibility. Only their non-client scroll track is covered by this narrow grip.
+internal sealed class LibraryViewport : Panel
+{
+    private readonly Control _content;
+    private readonly Rail _rail;
+    private readonly ClippedTrack _track = new();
+    [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+
+    internal LibraryViewport(Control content)
+    {
+        BackColor = content.BackColor;
+        _content = content;
+        _rail = new Rail(content);
+        Controls.AddRange([_rail, content]);
+        content.HandleCreated += (_, _) => _track.AssignHandle(content.Handle);
+        content.HandleDestroyed += (_, _) => _track.ReleaseHandle();
+        content.KeyUp += (_, _) => _rail.Invalidate();
+        content.MouseWheel += (_, _) => _rail.Invalidate();
+        content.MouseUp += (_, _) => _rail.Invalidate();
+        content.TextChanged += (_, _) => _rail.Invalidate();
+        if (content is ListBox list) list.SelectedIndexChanged += (_, _) => _rail.Invalidate();
+        Resize += (_, _) => Arrange();
+        DpiChangedAfterParent += (_, _) => Arrange();
+        HandleCreated += (_, _) => Arrange();
+    }
+
+    private void Arrange()
+    {
+        int track = HC ? 0 : LogicalToDeviceUnits(9);
+        int width = HC ? 0 : GetSystemMetricsForDpi(2, (uint)DeviceDpi);
+        _content.SetBounds(0, 0, Width - track + width, Height);
+        _rail.SetBounds(Width - track, 0, track, Height);
+        _rail.Invalidate();
+    }
+
+    // Printing a child control (e.g. a window preview) bypasses its parent clip.
+    // Exclude the covered native track from that paint as well.
+    private sealed class ClippedTrack : NativeWindow
+    {
+        protected override void WndProc(ref Message m)
+        {
+            if (!HC && m.Msg == 0x317) m.LParam &= ~2; // WM_PRINT, PRF_NONCLIENT
+            base.WndProc(ref m);
+        }
+    }
+
+    private sealed class Rail : Control
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Info { internal int Size, Mask, Min, Max, Page, Position, Tracking; }
+        [DllImport("user32.dll")] private static extern bool GetScrollInfo(IntPtr hwnd, int bar, ref Info info);
+        [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+        private readonly Control _content;
+        private int _drag = -1;
+        private bool _hot;
+        internal Rail(Control content)
+        {
+            _content = content;
+            TabStop = false;
+            DoubleBuffered = true;
+            BackColor = content.BackColor;
+            SetStyle(ControlStyles.Selectable, false);
+        }
+        private (int Top, int Extent, int Range) Metrics()
+        {
+            if (!_content.IsHandleCreated || Height <= 0) return default;
+            var info = new Info { Size = Marshal.SizeOf<Info>(), Mask = 0x07 };
+            if (!GetScrollInfo(_content.Handle, 1, ref info)) return default;
+            int total = info.Max + 1 - info.Min, range = total - info.Page;
+            if (range <= 0 || total < 2) return default;
+            int extent = Math.Max(LogicalToDeviceUnits(28), Height * info.Page / total);
+            return ((Height - extent) * (info.Position - info.Min) / range, extent, range);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var (top, extent, range) = Metrics();
+            if (range == 0) return;
+            int w = LogicalToDeviceUnits(_hot || Capture ? 6 : 4);
+            Box(e.Graphics, new((Width - w) / 2, top, w, extent), w / 2,
+                _hot || Capture ? Color.FromArgb(160, 171, 186) : Color.FromArgb(218, 224, 233));
+        }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hot = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hot = false; Invalidate(); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            var (top, extent, range) = Metrics();
+            if (e.Button != MouseButtons.Left || range == 0) return;
+            _drag = e.Y < top || e.Y >= top + extent ? extent / 2 : e.Y - top;
+            Capture = true;
+            ScrollTo(e.Y);
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (Capture && _drag >= 0) ScrollTo(e.Y);
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            _drag = -1;
+            Capture = false;
+            base.OnMouseUp(e);
+        }
+        private void ScrollTo(int y)
+        {
+            var (_, extent, range) = Metrics();
+            if (range == 0 || Height <= extent) return;
+            int target = (int)Math.Round(Math.Clamp((y - _drag) / (double)(Height - extent), 0, 1) * range);
+            if (_content is ListBox list) list.TopIndex = target;
+            else SendMessage(_content.Handle, 0x115, (target << 16) | 4, IntPtr.Zero); // WM_VSCROLL, SB_THUMBPOSITION
+            Invalidate();
+        }
     }
 }

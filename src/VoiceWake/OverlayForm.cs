@@ -31,6 +31,7 @@ internal sealed class OverlayForm : Form
     public event Action? TaskRequested;
     public bool Duplex { get; set; }
     internal bool Offscreen { get; init; }
+    internal bool ScreenClipHidden { get; set; }
     private string? _task;
     public bool Continuous { get; set; }
     internal bool PresentationFailed { get; private set; }
@@ -188,7 +189,7 @@ internal sealed class OverlayForm : Form
         if (appearing || next.State != _content.State) _changed = _clock.ElapsedMilliseconds;
         _content = next;
         AccessibleName = next.Title + "，" + next.Caption + (_task == null ? "" : "，" + _task);
-        if (Offscreen) return;
+        if (Offscreen || ScreenClipHidden) return;
         _renderer.SetContent(next);
         if (appearing)
         {

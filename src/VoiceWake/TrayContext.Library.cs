@@ -11,6 +11,8 @@ internal sealed partial class TrayContext
 
     private void OpenLibrary(LibraryCommand command = LibraryCommand.Open, string query = "", string? id = null)
     {
+        if (command == LibraryCommand.Screen) { StartScreenClip(); return; }
+        if (ScreenClipBusy) return;
         if (_libraryWindow is { Enabled: false } || _preferences is { Enabled: false })
         {
             _overlay.ShowNotice("请先处理打开的对话框", "随手记");
@@ -21,6 +23,7 @@ internal sealed partial class TrayContext
             if (_libraryWindow == null || _libraryWindow.IsDisposed)
             {
                 var form = new LibraryForm(Library, ShowMemory, AskLibrary);
+                form.CaptureRequested += StartScreenClip;
                 form.Promote = item =>
                 {
                     ShowPreferences();
@@ -50,6 +53,13 @@ internal sealed partial class TrayContext
         }
     }
 
+    private void ReviewScreenClip(Clip draft)
+    {
+        if (_exiting) return;
+        OpenLibrary();
+        _libraryWindow?.NewDraft(draft);
+    }
+
     private void AskLibrary(Clip[] scope, string query)
     {
         if (_libraryWindow == null || !_libraryWindow.Enabled) return;
@@ -66,12 +76,12 @@ internal sealed partial class TrayContext
         var schedule = new ClipReminders(LibraryPath);
         timer.Tick += async (_, _) =>
         {
-            if (_reminder != null || _exiting) return;
+            if (_reminder != null || _exiting || ScreenClipBusy) return;
             timer.Stop();
             try
             {
                 int count = await Task.Run(() => schedule.CountDue(DateTimeOffset.Now));
-                if (count == 0 || _exiting) return;
+                if (count == 0 || _exiting || ScreenClipBusy) return;
                 var notice = _reminder = new ReminderForm(count);
                 notice.FormClosed += (_, _) =>
                 {

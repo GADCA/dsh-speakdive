@@ -107,5 +107,86 @@ internal static class ClipLibrarySelfTest
             check(quote.Length <= 60 && quote.Contains("组会地点 B301") && middle.Text.Contains(quote), "长文截取命中段，不生成内容");
         }
         finally { fixture.Delete(true); }
+        TestRetrieval(check);
+    }
+
+    private static void TestRetrieval(Action<bool, string> check)
+    {
+        var now = new DateTimeOffset(new DateTime(2026, 12, 30, 22, 30, 0));
+        Clip Note(string id, string source, int ago, string text) => ClipLibrary.Draft(text, source) with
+        {
+            Id = id, Created = now.AddDays(-ago), Updated = now.AddDays(-ago)
+        };
+        Clip[] library =
+        [
+            Note("taxi", "文件", 6, "办公室开门时间另行通知。差旅期间网约车电子票需附行程单，在财务系统核销。"),
+            Note("hotel", "文件", 6, "出差住宿费报销只接受宾馆盖章的发票。"),
+            Note("ride", "速记", 0, "打车去机场，找网约车上车点。"),
+            Note("meal", "图片", 1, "餐品已由骑手放入南门右边的取餐柜。"),
+            Note("parcel", "语音", 1, "包裹在南门左边的菜鸟驿站。"),
+            Note("park", "语音", 2, "地下车库最靠近电梯的车位是 B36。"),
+            Note("article", "剪贴板", 3, "周末清单。导师在初稿上批注，先交代实验假设，再补充消融实验。"),
+            Note("submission", "文件", 0, "老师和我的论文已提交期刊编辑。"),
+            Note("speech", "速记", 0, "老师给毕业演讲提了修改意见。"),
+            Note("air", "链接", 3, "文献讨论如何在阵风扰动下保持四旋翼姿态稳定。"),
+            Note("avoid", "链接", 0, "无人机论文中重点研究了避障。"),
+            Note("cam", "图片", 1, "操作步骤分三步。惯性传感器先静置，再执行校准。"),
+            Note("flow", "图片", 0, "设备校准步骤见供应商手册。"),
+            Note("literal", "图片", 1, "宣传语是“明天的语音会议”，标题原样保留。"),
+            Note("serial", "文件", 6, "设备编号 QX-3002，通道已修改。"),
+            Note("exact", "文件", 6, "设备编号 QX-300，出厂前已校准。"),
+            Note("flight", "图片", 1, "航班在二号楼登机。"),
+            Note("station", "链接", 400, "动车 G821 从北站发车。")
+        ];
+        Clip[] Search(string q) => ClipLibrary.Search(library, q, now);
+        void Top(string q, string expected)
+        {
+            var hits = Search(q);
+            check(hits.FirstOrDefault()?.Id == expected, "口语检索 " + q);
+        }
+        Top("上周我出差叫车花的钱要怎么报", "taxi");
+        Top("上礼拜我存的打的报销凭证", "taxi");
+        Top("外地参会住酒店开发票走财务", "hotel");
+        Top("我的车子放哪儿了", "park");
+        Top("近三天语音里车停在哪里", "park");
+        Top("我点的午饭放哪了", "meal");
+        Top("昨天送来的快递去哪儿拿", "parcel");
+        Top("上次老师给论文提的修改意见是什么", "article");
+        Top("之前导师说我的稿子应该怎么改", "article");
+        Top("上周末收藏的那篇无人机遇到大风怎么飞稳的论文", "air");
+        Top("那篇研究飞行器怎么躲避障碍物的文章", "avoid");
+        Top("昨天从截图里保存的传感器校准步骤", "cam");
+        Top("昨晚照片里的机票", "flight");
+        Top("去年收藏的高铁车次", "station");
+        Top("2026-12-24 文件 qx-300", "exact");
+        Top("昨天的图片 “明天的语音会议”", "literal");
+        foreach (string q in new[] { "语音 昨天 机票", "今天收藏的差旅发票", "出差发票抬头", "外卖怎么报销",
+            "老师让改论文里的发动机设计", "有没有火星地质的无人机论文", "2026年2月30日的文献", "设备 QX-30",
+            "过去两天停车", "上周末的出租车", "「航空公司」", "「老师的论文」", "\"网约车\" 酒店", "最近新开的博物馆" })
+            check(Search(q).Length == 0, "无关或不满足筛选条件时不返回 " + q);
+
+        string query = "之前出差打车怎么报销";
+        var taxi = Search(query).First();
+        check(ClipLibrary.Excerpt(taxi, query) == "差旅期间网约车电子票需附行程单，在财务系统核销。", "返回语义匹配原句");
+        var spread = Note("spread", "文件", 0, "出差。" + new string('甲', 200) + "打车。" + new string('乙', 200) + "报销。");
+        check(ClipLibrary.Search([spread, taxi], query, now).First() == taxi, "优先命中同一段内共现的线索");
+        Clip[] people =
+        [
+            Note("li", "语音", 20, "李教授指出稿件需要修订。"),
+            Note("wang", "文件", 1, "王老师对论文给了修改意见。")
+        ];
+        check(ClipLibrary.Search(people, "李老师对论文的建议", now).Single().Id == "li" &&
+            ClipLibrary.Search(people, "陈老师对论文的建议", now).Length == 0, "保留被询问人的姓氏");
+        check(Search("今年12月29日收藏的照片").Length == 4 && Search("去年12月的高铁").Length == 0 &&
+            Search("2025年11月的车次").Single().Id == "station", "按指定月份与年份精确限定");
+        check(Search("设备「QX-30」").Length == 0 && Search("昨天外卖什么时候到").Length == 0 &&
+            Search("随便什么").Length == 0, "不以编号前缀、无时间依据或无关短语作答");
+        Clip[] parked = [Note("old", "速记", 8, "地下停车场的车位，停好车后去车库。"), Note("new", "速记", 1, "车停在 D25。")];
+        check(ClipLibrary.Search(parked, "最近停车", now).First().Id == "new", "明确要求最近记录时优先最新位置");
+        var agenda = Note("agenda", "文件", 0, "说明见附件。课题组开会。时间改为下午三点半。");
+        var far = Note("far", "文件", 0, "组会说明。" + new string('甲', 300) + "晚饭在晚上七点。");
+        const string question = "下次组会是什么时候";
+        check(ClipLibrary.Search([agenda, far], question, now).Single() == agenda &&
+            ClipLibrary.Excerpt(agenda, question) == "课题组开会。时间改为下午三点半。", "时刻与问题线索需要在同一片段");
     }
 }

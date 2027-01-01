@@ -162,6 +162,11 @@ internal static class UpdateUiSelfTest
             }
             Visit("唤醒与识别", "唤醒阈值");
             Visit("记忆库", "搜索记忆");
+            var suggestions = (SettingSwitch)Editor("主动记忆建议");
+            suggestions.PerformToggle();
+            if (suggestions.Checked || MemoryLocation.AllowSuggestions) throw new InvalidOperationException("Suggestions still on");
+            suggestions.PerformToggle();
+            if (!suggestions.Checked || !MemoryLocation.AllowSuggestions) throw new InvalidOperationException("Suggestions stayed off");
             var allow = (SettingSwitch)Editor("允许模型参考");
             allow.PerformToggle();
             if (allow.Checked || MemoryLocation.AllowReferences) throw new InvalidOperationException("Privacy switch was not applied");

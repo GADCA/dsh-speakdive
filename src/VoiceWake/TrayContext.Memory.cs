@@ -27,6 +27,8 @@ internal sealed partial class TrayContext
         var turn = (_clips ??= new ClipConversation(Library)).Handle(text, tick);
         if (turn != null) _notebook?.Clear();
         var answer = turn != null ? turn.Answer : Notebook.Handle(text, tick);
+        if (turn == null && answer == null && MemoryLocation.AllowSuggestions)
+            answer = Notebook.Suggest(text, tick);
         if (answer == null && MemoryConversation.WantsContext(text) && !MemoryLocation.AllowReferences)
             answer = new("已关闭模型参考记忆", "设置 · 记忆库", "请先在记忆库开启允许模型参考。");
         if (answer == null && turn == null) return false;

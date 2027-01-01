@@ -5,35 +5,40 @@ namespace VoiceWake;
 internal sealed partial class LibraryForm
 {
     private readonly Panel _preview = new(), _empty = new();
-    private readonly Label _headline = Caption("", 15, true), _meta = Caption(""), _origin = Caption("", 8.5f),
-        _tags = Caption("", 9f), _task = Caption(""), _group = Caption("", 9, true);
-    private readonly Panel _rule = new() { BackColor = Line }, _footLine = new() { BackColor = Line };
-    private readonly LibraryButton _pin = new("", "\uE718"), _edit = new("", "\uE70F"),
-        _delete = new("", "\uE74D"), _copy = new("复制", "\uE8C8"), _single = new("问这条", "\uE8BD", accent: true),
-        _promote = new("加入个人记忆", "\uE77B");
-    private readonly SettingsButton _finish = new("完成", false);
+    private readonly Label _headline = Caption("", 16.5f, true), _meta = Caption("", 9.6f), _origin = Caption("", 9.4f),
+        _task = Caption("", 10), _group = Caption("", 10, true);
+    private readonly Panel _rule = new() { BackColor = LibraryUi.Hairline }, _footLine = new() { BackColor = LibraryUi.Hairline };
+    private readonly LibraryAction _pin = new("", "\uE718", ActionStyle.Plain), _edit = new("", "\uE70F", ActionStyle.Plain),
+        _delete = new("", "\uE74D", ActionStyle.Plain), _copy = new("", "\uE8C8", ActionStyle.Plain),
+        _single = new("问这条", "\uE8F2", ActionStyle.Tint), _promote = new("加入个人记忆", "\uE77B", ActionStyle.Plain),
+        _finish = new("完成", "\uE73E");
+    private readonly List<LibraryAction> _tags = [];
     private readonly TextBox _body = new()
     {
         BorderStyle = BorderStyle.None, ReadOnly = true, Multiline = true, WordWrap = true, BackColor = Surface,
-        ForeColor = Ink, Font = new("Microsoft YaHei UI", 10.5f), AccessibleName = "收藏原文"
+        ScrollBars = ScrollBars.Vertical, ForeColor = Ink, Font = new("Microsoft YaHei UI", 11f), AccessibleName = "收藏原文"
     };
-    private readonly Label _emptyTitle = Caption("", 13.5f, true), _emptyHelp = Caption("", 9.5f);
-    private readonly SettingsButton _start = new("写一条速记", true);
+    private LibraryViewport _article = null!;
+    private readonly Label _emptyTitle = Caption("", 15f, true), _emptyHelp = Caption("", 10f);
+    private readonly LibraryAction _start = new("写一条速记", style: ActionStyle.Primary);
 
     private void BuildPreview()
     {
-        foreach (var label in new[] { _headline, _meta, _origin, _tags, _task, _group, _emptyTitle, _emptyHelp })
+        foreach (var label in new[] { _headline, _meta, _origin, _task, _group, _emptyTitle, _emptyHelp })
         {
             label.AutoSize = false;
             label.AutoEllipsis = true;
             label.TextAlign = ContentAlignment.MiddleLeft;
         }
-        _preview.Controls.AddRange([_group, _pin, _edit, _delete, _headline, _meta, _origin, _tags, _rule, _task,
-            _finish, _body, _footLine, _promote, _copy, _single]);
+        _article = new LibraryViewport(_body);
+        _preview.Controls.AddRange([_group, _pin, _edit, _delete, _headline, _meta, _origin, _rule, _task,
+            _finish, _article, _footLine, _promote, _copy, _single]);
         _preview.Paint += (_, e) =>
         {
-            if (_list.Current is { } c)
-                Symbol(e.Graphics, LibraryUi.Glyph(c.Source), 9.5f, new(_meta.Left - D(21), _meta.Top, D(17), _meta.Height), Muted);
+            if (_list.Current is not { } c) return;
+            var dot = new Rectangle(_group.Left - D(14), _group.Top + (_group.Height - D(8)) / 2, D(8), D(8));
+            Box(e.Graphics, dot, D(4), LibraryUi.Accent(c.Group));
+            Symbol(e.Graphics, LibraryUi.Glyph(c.Source), 10.5f, new(_meta.Left - D(21), _meta.Top, D(17), _meta.Height), Muted);
         };
         _emptyTitle.TextAlign = _emptyHelp.TextAlign = ContentAlignment.MiddleCenter;
         _empty.Controls.AddRange([_emptyTitle, _emptyHelp, _start]);
@@ -72,30 +77,44 @@ internal sealed partial class LibraryForm
     private void ShowSelection()
     {
         var clip = _list.Current;
+        foreach (var button in _tags)
+        {
+            _tips.SetToolTip(button, null);
+            button.Dispose();
+        }
+        _tags.Clear();
         _preview.Visible = clip != null;
         _empty.Visible = clip == null;
         if (clip == null)
         {
             _body.Clear();
-            _emptyTitle.Text = _readError != null ? "暂时无法读取收藏" : _clips.Length == 0 ? "把有用的内容收在一起" : "没有找到收藏";
+            _emptyTitle.Text = _readError != null ? "暂时无法读取收藏" : _clips.Length == 0 ? "记下第一条收藏" : "没有找到收藏";
             _emptyHelp.Text = _readError ?? (_clips.Length == 0
-                ? "写下灵感，粘贴文字或拖入文件和图片。\n随手记会在本机提取文字，等你确认后保存。"
+                ? "写下灵感，截取屏幕，或把文件拖到这里。"
                 : "试试更短的关键词，或查看全部收藏。");
             _start.Text = _readError != null ? "重新读取" : _clips.Length == 0 ? "写一条速记" : "查看全部";
         }
         else
         {
-            _pin.Active = clip.Pinned;
+            _pin.Style = clip.Pinned ? ActionStyle.Tint : ActionStyle.Plain;
             _pin.Invalidate();
             Tip(_pin, clip.Pinned ? "取消置顶" : "置顶");
             _headline.Text = clip.Title;
             _group.Text = clip.Group;
             _group.ForeColor = LibraryUi.Accent(clip.Group);
-            _meta.Text = $"{clip.Source}   ·   {clip.Created.LocalDateTime:yyyy 年 M 月 d 日   HH:mm}   ·   {clip.Text.Length} 字";
+            string stamp = clip.Created.LocalDateTime.ToString(clip.Created.LocalDateTime.Year == DateTime.Now.Year ? "M 月 d 日  HH:mm" : "yyyy/M/d  HH:mm");
+            _meta.Text = $"{clip.Source}    ·    {stamp}    ·    {clip.Text.Length} 字";
             _tips.SetToolTip(_meta, $"最后修改于 {clip.Updated.LocalDateTime:yyyy/M/d HH:mm}");
             _origin.Text = clip.Origin;
-            _tags.ForeColor = Blue;
-            _tags.Text = string.Join("    ", clip.Tags.Select(t => "#" + t));
+            foreach (string tag in clip.Tags)
+            {
+                var button = new LibraryAction("# " + tag) { AccessibleName = $"查找标签 {tag}" };
+                button.Click += (_, _) => { _tab = All; _search.Text = "#" + tag; ApplyFilter(); };
+                _tips.SetToolTip(button, string.Join("  ·  ", clip.Tags));
+                _tags.Add(button);
+                _preview.Controls.Add(button);
+            }
+            _finish.Glyph = clip.Done ? "\uE7A7" : "\uE73E";
             _finish.Text = clip.Done ? "标为未完成" : "标为完成";
             _task.Text = clip.Done ? "已完成" : clip.Due.HasValue ? $"{LibraryUi.DueDate(clip.Due.Value)} 到期" : "待办 · 未完成";
             _task.ForeColor = !clip.Done && clip.Due < DateTimeOffset.Now ? ErrorColor : Muted;
@@ -117,50 +136,59 @@ internal sealed partial class LibraryForm
             int center = (h - D(27)) / 2;
             _emptyTitle.SetBounds(D(12), center, w - D(24), D(29));
             _emptyHelp.SetBounds(D(12), center + D(33), w - D(24), D(55));
-            _start.SetBounds((w - D(108)) / 2, center + D(101), D(108), D(35));
+            _start.SetBounds((w - D(126)) / 2, center + D(101), D(126), D(37));
             return;
         }
-        bool small = h < D(430);
-        int pad = D(w < D(400) ? 17 : 28), right = w - pad, width = right - pad;
-        int y = D(small ? 8 : 16);
-        _group.SetBounds(pad, y, width - D(116), D(31));
-        _pin.SetBounds(right - D(108), y, D(31), D(31));
-        _edit.SetBounds(right - D(70), y, D(31), D(31));
-        _delete.SetBounds(right - D(32), y, D(31), D(31));
-        y += D(small ? 35 : 43);
+        bool small = h < D(454);
+        int pad = D(w < D(420) ? 20 : 32), right = w - pad, width = right - pad;
+        int y = D(small ? 10 : 16);
+        _group.SetBounds(pad + D(14), y, width - D(172), D(33));
+        _pin.SetBounds(right - D(144), y, D(33), D(33));
+        _copy.SetBounds(right - D(107), y, D(33), D(33));
+        _edit.SetBounds(right - D(70), y, D(33), D(33));
+        _delete.SetBounds(right - D(33), y, D(33), D(33));
+        y += D(small ? 39 : 52);
         int line = _headline.Font.Height + D(2);
         bool wrap = !small && TextRenderer.MeasureText(clip.Title, _headline.Font).Width > width;
         _headline.SetBounds(pad - D(2), y, width + D(2), wrap ? line * 2 : line);
-        y = _headline.Bottom + D(small ? 5 : 9);
-        _meta.SetBounds(pad + D(21), y, width - D(21), D(21));
-        y += D(21);
-        foreach (var label in new[] { _origin, _tags })
+        y = _headline.Bottom + D(small ? 5 : 10);
+        _meta.SetBounds(pad + D(21), y, width - D(21), D(22));
+        y += D(22);
+        _origin.Visible = clip.Origin.Length != 0;
+        if (clip.Origin.Length != 0)
         {
-            label.Visible = label.Text.Length > 0;
-            if (label.Text.Length == 0) continue;
-            y += D(small ? 2 : 6);
-            label.SetBounds(pad, y, width, D(20));
-            y += D(20);
+            _origin.SetBounds(pad, y + D(3), width, D(21));
+            y += D(24);
         }
-        y += D(small ? 9 : 17);
+        if (_tags.Count > 0)
+        {
+            y += D(small ? 6 : 13);
+            int x = pad;
+            foreach (var tag in _tags)
+            {
+                int tagW = Math.Min(width, TextRenderer.MeasureText(tag.Text, tag.Font).Width + D(14));
+                tag.Visible = x + tagW <= right;
+                tag.SetBounds(x, y, tagW, D(28));
+                x += tagW + D(7);
+            }
+            y += D(28);
+        }
+        y += D(small ? 12 : 22);
         _rule.SetBounds(pad, y, width, 1);
-        y += D(small ? 11 : 19);
+        y += D(small ? 12 : 22);
         _finish.Visible = _task.Visible = IsTask(clip);
         if (IsTask(clip))
         {
-            _task.SetBounds(pad, y, width - D(90), D(29));
-            _finish.SetBounds(right - D(85), y, D(85), D(29));
-            y += D(small ? 37 : 44);
+            _task.SetBounds(pad, y, width - D(112), D(32));
+            _finish.SetBounds(right - D(109), y, D(109), D(32));
+            y += D(small ? 39 : 48);
         }
-        int foot = h - D(small ? 54 : 67);
-        _body.SetBounds(pad + D(2), y, width - D(4), Math.Max(D(25), foot - y - D(10)));
-        int lines = _body.GetLineFromCharIndex(Math.Max(0, _body.TextLength - 1)) + 1;
-        _body.ScrollBars = lines * (_body.Font.Height + D(2)) >= _body.Height ? ScrollBars.Vertical : ScrollBars.None;
+        int foot = h - D(small ? 57 : 73);
+        _article.SetBounds(pad + D(2), y, width + D(8), Math.Max(D(25), foot - y - D(10)));
         _footLine.SetBounds(pad, foot, width, 1);
-        y = foot + (h - foot - D(33)) / 2;
+        y = foot + (h - foot - D(36)) / 2;
         _promote.Visible = Promote != null;
-        _promote.SetBounds(pad, y, D(116), D(33));
-        _copy.SetBounds(right - D(161), y, D(69), D(33));
-        _single.SetBounds(right - D(84), y, D(84), D(33));
+        _promote.SetBounds(pad - D(8), y, D(126), D(36));
+        _single.SetBounds(right - D(103), y, D(103), D(36));
     }
 }

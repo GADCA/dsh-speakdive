@@ -30,12 +30,20 @@ internal static class LibraryUiSelfTest
             string prompt = "";
             using var window = new LibraryForm(store, () => memory = true, (items, q) => { scope = items; prompt = q; })
             { Opacity = 0, ShowInTaskbar = false, Promote = clip => promote = clip };
+            int captures = 0;
+            window.CaptureRequested += () => captures++;
             window.Show();
             Application.DoEvents();
             var list = Children(window).OfType<LibraryList>().Single();
             Button Action(string text) => Children(window).OfType<Button>().Single(x => x.Text == text || x.AccessibleName == text);
             Check(list.Current == null && !Action("问收藏").Enabled && !window.Busy, "空收藏");
-            var trip = store.Save(ClipLibrary.Draft("我把车停在车位 B36。", "语音"));
+            Action("截图").PerformClick();
+            Check(captures == 1 && store.Read().Length == 0 && window.FormBorderStyle == FormBorderStyle.None, "截图入口只请求截取");
+            var key = typeof(LibraryForm).GetMethod("ProcessCmdKey",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var shortcut = Keys.Control | Keys.Shift | Keys.S;
+            Check(key?.Invoke(window, [new Message(), shortcut]) is true && captures == 2, "截图快捷键");
+            var trip = store.Save(ClipLibrary.Draft("我把车停在车位 B36。", "语音") with { Tags = ["车库"] });
             var task = store.Save(ClipLibrary.Draft("提醒我明天下午三点参加项目会议。", "速记"));
             window.RefreshLibrary();
             Check(list.Items.Count == 2, "从磁盘刷新");
@@ -59,6 +67,9 @@ internal static class LibraryUiSelfTest
             Check(list.Items.Count == 0 && !store.Read().Single(x => x.Id == task.Id).Done, "撤销完成");
             Action("全部收藏").PerformClick();
             var search = Children(window).OfType<TextBox>().Single(c => c.AccessibleName == "搜索收藏");
+            Action("查找标签 车库").PerformClick();
+            Check(list.Items.Count == 1 && list.Current?.Id == trip.Id && search.Text == "#车库", "标签精确筛选");
+            Action("清空搜索").PerformClick();
             search.Text = "项目会议";
             Action("问收藏").PerformClick();
             Check(prompt == search.Text && scope.Length == 1 && scope[0].Id == task.Id, "仅向搜索结果提问");
@@ -71,7 +82,24 @@ internal static class LibraryUiSelfTest
             {
                 editor.Show();
                 Application.DoEvents();
-                Check(!Children(editor).OfType<DateTimePicker>().Single().Checked, "无截止时间不主动添加到期提醒");
+                var due = Children(editor).OfType<LibraryAction>().Single(c => c.AccessibleName == "到期时间");
+                Check(editor.FormBorderStyle == FormBorderStyle.None && due.Text == "到期时间", "无截止时间不主动添加到期提醒");
+                var group = Children(editor).OfType<LibraryAction>().Single(c => c.AccessibleName == "合集");
+                group.PerformClick();
+                Children(editor).OfType<LibraryAction>().Single(c => c.Text == "出行").PerformClick();
+                Check(group.Text == "出行", "更改合集");
+                due.PerformClick();
+                var schedule = Children(editor).OfType<LibrarySchedule>().Single();
+                var date = Children(schedule).OfType<TextBox>().Single(c => c.AccessibleName == "日期");
+                var time = Children(schedule).OfType<TextBox>().Single(c => c.AccessibleName == "时间");
+                date.Text = "2032-02-30";
+                Check(schedule.Visible && !schedule.Apply(), "拒绝无效到期时间");
+                date.Text = "2032-02-29";
+                time.Text = "19:30";
+                Check(schedule.Apply() && !schedule.Visible && due.Text.EndsWith("19:30"), "应用手动日期与时间");
+                due.PerformClick();
+                Children(schedule).OfType<Button>().Single(c => c.Text == "移除").PerformClick();
+                Check(due.Text == "到期时间" && !schedule.Visible, "移除到期时间");
                 editor.Close();
             }
             Check(store.Read().Length == 2, "未经确认不写入");

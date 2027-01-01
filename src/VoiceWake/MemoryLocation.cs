@@ -6,6 +6,27 @@ namespace VoiceWake;
 internal static class MemoryLocation
 {
     private static string LocalFlag => Path.Combine(AppPaths.DataDir, "voice-bridge", "memory-local-only.flag");
+    private static string SuggestionsFlag => Path.Combine(AppPaths.DataDir, "voice-bridge", "memory-suggestions.off");
+
+    internal static bool AllowSuggestions
+    {
+        get
+        {
+            try { File.GetAttributes(SuggestionsFlag); return false; }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return true; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        }
+        set
+        {
+            if (AllowSuggestions == value) return;
+            if (value) File.Delete(SuggestionsFlag);
+            else
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(SuggestionsFlag)!);
+                using var flag = File.Open(SuggestionsFlag, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            }
+        }
+    }
 
     internal static bool AllowReferences
     {

@@ -14,7 +14,7 @@ const A = 'cmd-001.json'
 const B = 'cmd-002.json'
 
 async function fixture(t, opts = {}) {
-  let now = Date.now()
+  let now = opts.now ?? Date.now()
   const disk = new Map()
   const events = {}
   const snapshots = [], logs = [], reads = [], tools = new Map()
@@ -181,6 +181,22 @@ test('the voice session cannot alter its notebook through tools, even with a rem
   assert.equal(h.reads.length, 0)
 })
 
+test('the voice session cannot read or change either memory setting through file or shell tools', async t => {
+  const h = await fixture(t, { config: { effortRouter: false } })
+  h.command(A, '帮我修改记忆设置')
+  await h.tick()
+  h.emit('turn/start', { turn: 1 })
+  for (const flag of ['memory-local-only.flag', 'memory-suggestions.off']) {
+    const target = path.resolve('state', flag.toUpperCase())
+    for (const tool of ['read', 'grep', 'write', 'edit', 'apply_patch', 'pwsh', 'bash', 'cua_run_code']) {
+      const args = ['pwsh', 'bash', 'cua_run_code'].includes(tool)
+        ? { command: 'remove ' + target } : { path: target }
+      assert.equal((await h.beforeTool(tool, args)).kind, 'deny', tool + ': ' + flag)
+      assert.equal((await h.beforeTool(tool, args, 'other')).kind, 'next', 'unrelated session: ' + tool)
+    }
+  }
+})
+
 test('keyword lookup is scoped to the active question and respects aliases, edits and cancellation', async t => {
   const h = await fixture(t, { config: { effortRouter: false } })
   h.notes('\uFEFF## 人物\r\n- 母亲生日是四月三日\r\n- 爸爸生日是五月八日\r\n- 我爱吃面包')
@@ -275,6 +291,63 @@ test('personalised chat uses at most three relevant read-only notes and skips th
   assert.doesNotMatch(JSON.stringify(calls.at(-1)), /记忆库|拿铁|咖啡|牛奶|推荐一种饮料/)
   assert.equal(h.reads.length, 1)
   assert.equal(h.prompts.length, 0)
+})
+
+// Start half a second before local midnight on a leap day. The calendar is
+// independent of the host's current time and of the UTC date at midnight.
+const expiryClock = new Date(2028, 1, 29, 23, 59, 59, 500).getTime()
+const datedNotes = [
+  '## 偏好与习惯',
+  '- 我喜欢喝可乐 〔到期 2028-02-28〕',
+  '- 我喜欢喝果汁 〔到期 2028-02-30〕',
+  '- 我喜欢喝红茶 〔到期 2028-02-29〕',
+  '- 我喜欢喝咖啡，密码是测试 〔到期 2028-03-01〕',
+  '- 我喜欢喝汽水，编号 12345678 〔到期 2028-03-01〕',
+  '- 我喜欢喝牛奶 〔到期 2028-03-01〕',
+  '- 我喜欢喝豆浆',
+].join('\r\n')
+
+test('personalised chat strips expiry stamps and drops a note only after its last local day', async t => {
+  const calls = []
+  const h = await fixture(t, { now: expiryClock, async *stream(req) {
+    calls.push(req)
+    yield delta('好的。')
+  } })
+  h.notes(datedNotes)
+  // Disabling proactive suggestions must not disable an explicit opt-in reference.
+  h.disk.set(path.join('state', 'memory-suggestions.off'), '')
+  async function ask(file, expected) {
+    h.ask(file, '按我的偏好推荐一种饮料', { useMemory: true })
+    await h.tick()
+    assert.equal(h.answer(file).state, 'done')
+    assert.equal(h.answer(file).memoryCount, expected.length)
+    const req = calls.at(-1)
+    assert.deepEqual(JSON.parse(req.messages[0].content[0].text).notes, expected)
+    assert.doesNotMatch(JSON.stringify(req), /到期|可乐|果汁|密码|12345678/)
+  }
+  await ask(A, ['我喜欢喝红茶', '我喜欢喝牛奶', '我喜欢喝豆浆'])
+  await h.tick(400)
+  await ask(B, ['我喜欢喝牛奶', '我喜欢喝豆浆'])
+  assert.doesNotMatch(JSON.stringify(calls[1]), /红茶/)
+})
+
+test('voice_memory checks expiry on every lookup, including midnight during an active turn', async t => {
+  const h = await fixture(t, { now: expiryClock, config: { effortRouter: false } })
+  h.notes(datedNotes)
+  h.command(A, '我的饮料偏好是什么？', { ttsEnabled: false })
+  await h.tick()
+  h.emit('turn/start', { turn: 1 })
+  const before = await h.lookup('饮料')
+  assert.match(before, /红茶/)
+  assert.match(before, /牛奶/)
+  assert.match(before, /豆浆/)
+  assert.doesNotMatch(before, /到期|可乐|果汁|密码|12345678/)
+  await h.tick(400)
+  const after = await h.lookup('饮料')
+  assert.match(after, /牛奶/)
+  assert.match(after, /豆浆/)
+  assert.doesNotMatch(after, /到期|可乐|果汁|红茶|密码|12345678/)
+  assert.equal(h.reads.length, 2)
 })
 
 test('both lanes recheck the local-only switch immediately without reloading or reading notes', async t => {

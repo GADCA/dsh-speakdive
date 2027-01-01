@@ -7,7 +7,7 @@ internal sealed record MemoryAnswer(string Title, string Caption, string Speech,
 
 // Keep voice requests local. A confirmation is bound to the exact snapshot, target,
 // operation, and utterance. No generated text or tool call passes through this parser.
-internal sealed class MemoryConversation(Func<MemoryBook> open, Func<string, MemoryAnswer?>? lookupClips = null)
+internal sealed partial class MemoryConversation(Func<MemoryBook> open, Func<string, MemoryAnswer?>? lookupClips = null)
 {
     private sealed record Change(MemorySnapshot Snapshot, string? Id, string Section, string? Body,
         string Confirmation, long Deadline);
@@ -39,14 +39,15 @@ internal sealed class MemoryConversation(Func<MemoryBook> open, Func<string, Mem
     private static readonly Regex Direct = new(
         @"^(?:我(?:的)?(?:生日|昵称|名字|姓名|称呼|口味|(?:饮食|咖啡)?偏好|喜好|职业|家乡|母校|专业|常用的?(?:编辑器|软件|语言))(?:是|叫|有|在)?(?:什么(?:时候)?|哪些|哪里|哪天|几月几[日号]|几号|啥|哪一个|哪个)|" +
         @"我叫(?:什么|啥)(?:名字)?|我(?:最|平时|一般)?(?:爱|喜欢|不吃|不爱|不喜欢|习惯|常用)(?:吃|喝|用|看|听)?(?:什么|啥|哪些)(?:饮料|茶|咖啡|食物|编辑器|软件|音乐|颜色)?|你(?:应该|该|要)?怎么称呼我)[呢啊呀吗]?$");
-    internal static readonly Regex Sensitive = new(@"密码|验证码|口令|私钥|密钥|身份证号|银行卡号|信用卡号|api[\s_-]*key|access[\s_-]*token|password|sk-[a-z0-9]{12}", RegexOptions.IgnoreCase);
+    private static readonly Regex Sensitive = new(@"密码|验证码|口令|私钥|密钥|身份证|银行卡|信用卡|护照|api[\s_-]*key|access[\s_-]*token|password|sk-[a-z0-9]{12}", RegexOptions.IgnoreCase);
+    internal static bool IsSensitive(string text) => Sensitive.IsMatch(text) || Sensitive.IsMatch(FollowUp.NormalizeStopText(text));
     private static readonly Regex CustomRequest = new(
         @"^(?:请|麻烦)?(?:你)?(?:帮我|给我)?(?:根据|按照?|结合|参考|基于|用)(?:一下)?(?:我的?(?:个人|饮食|平时的?)?(?:偏好|口味|喜好|习惯|记忆库?|小本本|长期记忆|记住的内容)|你(?:对我|记住)的(?:了解|记忆|偏好)|记忆库|小本本)");
 
     internal static bool WantsContext(string text)
     {
         string key = FollowUp.NormalizeStopText(text);
-        return CustomRequest.IsMatch(key) && !Sensitive.IsMatch(text) &&
+        return CustomRequest.IsMatch(key) && !IsSensitive(text) &&
             Regex.IsMatch(key, "推荐|建议|怎么|如何|什么|哪|适合|选|安排|设计|规划|帮我想") &&
             !Regex.IsMatch(key, "不要|不用|别用|别参考|忽略|列出|全部|所有|发给|发送");
     }
@@ -57,7 +58,7 @@ internal sealed class MemoryConversation(Func<MemoryBook> open, Func<string, Mem
     private static MemoryAnswer Unsafe() => Notice("这类私密信息不适合语音记忆。", "请不要在记忆库保存密码或密钥");
 
     private static string Category(string fact) =>
-        Regex.IsMatch(fact, "喜欢|讨厌|偏好|口味|习惯|不吃|不喝|过敏|常用|爱喝|爱吃|爱看|爱听|偏爱") ? "偏好与习惯" :
+        Regex.IsMatch(fact, "喜欢|讨厌|偏好|口味|习惯|不吃|不喝|过敏|常用|不用|爱喝|爱吃|爱看|爱听|偏爱") ? "偏好与习惯" :
         Regex.IsMatch(fact, "生日|名字|昵称|称呼|叫我|我叫|妈妈|爸爸|朋友|同事|家人|老师|同学") ? "人物" : "其他";
 
     // Only replace known single-valued fields automatically, and always show both versions.
@@ -83,13 +84,22 @@ internal sealed class MemoryConversation(Func<MemoryBook> open, Func<string, Mem
     {
         if (body != null)
         {
-            if (Sensitive.IsMatch(body)) return Unsafe();
+            if (IsSensitive(body)) return Unsafe();
+            body = MemoryLifetime.FromSpeech(body);
+            if (MemoryLifetime.Until(body) == null)
+            {
+                if (Regex.IsMatch(body, "只记到|只记[一二三四五六七八九十两0-9]+天|有效期?到|保留到|〔到期"))
+                    return Notice("没听清有效期，请在记忆库里设置。");
+                if (prior != null) body = MemoryLifetime.StampBody(body, MemoryLifetime.Until(prior.Body));
+            }
+            else if (prior != null && MemoryLifetime.Until(prior.Body) == null)
+                return Notice("这会覆盖长期记忆。请在记忆库里核对有效期。");
             if (body.Length > 240 || !body.Any(char.IsLetterOrDigit) || body.Contains('\n') || body.Contains('\r') ||
                 Regex.IsMatch(FollowUp.NormalizeStopText(body), "确认(?:执行|记住|删除|修改|排队|提交)"))
                 return Notice("请在记忆库里手动填写这条内容。");
             if (snapshot.Entries.Any(e => Same(e.Body, body))) return Notice("这条已经记过了。", "没有重复保存");
         }
-        if (prior != null && Sensitive.IsMatch(prior.Body)) return Unsafe();
+        if (prior != null && IsSensitive(prior.Body)) return Unsafe();
         string action = body == null ? "删除" : prior != null ? "修改" : "记住";
         string section = prior?.Section ?? Category(body!);
         string title = body == null ? "删除「" + prior!.Body + "」" : prior == null ? body : "改为「" + body + "」";
@@ -124,15 +134,18 @@ internal sealed class MemoryConversation(Func<MemoryBook> open, Func<string, Mem
     private static MemoryEntry[] Find(MemorySnapshot snapshot, string query)
     {
         if (!query.Any(char.IsLetterOrDigit)) return [];
-        var exact = snapshot.Entries.Where(x => Same(x.Body, query)).ToArray();
-        return exact.Length > 0 ? exact : MemoryBook.Search(snapshot, query);
+        var current = snapshot with { Entries = snapshot.Entries.Where(x => !MemoryLifetime.Expired(x.Body)).ToArray() };
+        var exact = current.Entries.Where(x => Same(MemoryLifetime.Content(x.Body), query)).ToArray();
+        return exact.Length > 0 ? exact : MemoryBook.Search(current, query);
     }
 
     private MemoryAnswer List(MemorySnapshot snapshot, string query, long now = 0, bool includeClips = false)
     {
         bool all = query.Length == 0;
-        if (!all && Sensitive.IsMatch(query)) return Unsafe();
-        MemoryEntry[] hits = all ? snapshot.Entries : Find(snapshot, query);
+        if (!all && IsSensitive(query)) return Unsafe();
+        var visibleFacts = snapshot with { Entries = snapshot.Entries.Where(e => !MemoryLifetime.Expired(e.Body))
+            .Select(e => e with { Body = MemoryLifetime.Content(e.Body) }).ToArray() };
+        MemoryEntry[] hits = all ? visibleFacts.Entries : Find(visibleFacts, query);
         if (hits.Length == 0)
         {
             if (all) return Notice("记忆库还是空的。", "试试说「记住，我喜欢喝茶」");
@@ -144,10 +157,10 @@ internal sealed class MemoryConversation(Func<MemoryBook> open, Func<string, Mem
             return new($"记忆库里有 {hits.Length} 条记忆。", "说「打开记忆库」查看全部",
                 $"我记下了 {hits.Length} 条。你可以打开记忆库查看。", string.Join("\n", counts));
         }
-        var visible = hits.Where(x => !Sensitive.IsMatch(x.Body)).Take(6).ToArray();
+        var visible = hits.Where(x => !IsSensitive(x.Body)).Take(6).ToArray();
         if (visible.Length == 0) return Unsafe();
         var top = visible[0];
-        if (hits.Length == 1) _recent = new(snapshot, top, now + 30000);
+        if (hits.Length == 1) _recent = new(snapshot, snapshot.Entries.First(e => e.Id == top.Id), now + 30000);
         var detail = string.Join("\n\n", visible.Select(e => $"[{e.Section}]  {e.Body}"));
         string caption = hits.Length == 1 ? "来自记忆库 · 点此查看" : $"找到 {hits.Length} 条 · 点此查看";
         string speech = hits.Length > 1 || top.Body.Length > 96 ? $"找到了 {hits.Length} 条相关记忆，请看屏幕。" : top.Body;
@@ -215,9 +228,10 @@ internal sealed class MemoryConversation(Func<MemoryBook> open, Func<string, Mem
             string body = add.Groups[1].Value.Trim();
             if (body.Length == 0 || body is "这个" or "这件事" or "这句话" or "刚才那句" or "它" or "我的偏好")
                 return Notice("请在「记住」后说出具体内容。");
-            if (Sensitive.IsMatch(body)) return Unsafe();
+            if (IsSensitive(body)) return Unsafe();
             var snapshot = open().Read();
-            var same = Field(body) is { } field ? snapshot.Entries.Where(e => Field(e.Body) == field).ToArray() : [];
+            body = MemoryLifetime.FromSpeech(body);
+            var same = Related(snapshot, body);
             return same.Length > 1 ? Choose() : Propose(snapshot, same.FirstOrDefault(), body, now);
         }
         if (WantsContext(text)) return null;

@@ -3,17 +3,17 @@ using static VoiceWake.SettingsUi;
 namespace VoiceWake;
 
 /// <summary>Save failures leave the user's text available to copy or correct.</summary>
-internal sealed class MemoryEditor : Form
+internal sealed class MemoryEditor : ModernWindow
 {
     private readonly MemoryEntry? _entry;
     private readonly Func<string, string?, string?> _commit;
     private readonly TextBox _body = new()
     {
         AccessibleName = "记忆内容", BorderStyle = BorderStyle.None, Multiline = true,
-        ScrollBars = ScrollBars.Vertical, ForeColor = Ink, BackColor = Surface,
-        PlaceholderText = "例如，我喜欢喝淡茶。", Bounds = new(10, 10, 334, 74), TabIndex = 0
+        ForeColor = Ink, BackColor = Surface, Font = new("Microsoft YaHei UI", 10.5f),
+        PlaceholderText = "例如，我喜欢喝淡茶。", Bounds = new(14, 14, 374, 62), TabIndex = 0
     };
-    private readonly Button _save = new SettingsButton("保存记忆", true) { Bounds = new(282, 253, 92, 32), TabIndex = 3 };
+    private readonly Button _save = new LibraryAction("保存记忆", style: ActionStyle.Primary) { Bounds = new(322, 311, 104, 38), TabIndex = 4 };
     private readonly Label _message = Caption("", 8.7f);
     private readonly Label _count = Caption("", 8.7f);
 
@@ -29,60 +29,72 @@ internal sealed class MemoryEditor : Form
         AutoScroll = true;
         Font = new Font("Microsoft YaHei UI", 9f);
         StartPosition = FormStartPosition.CenterParent;
-        FormBorderStyle = FormBorderStyle.FixedDialog;
         ShowIcon = ShowInTaskbar = MinimizeBox = MaximizeBox = false;
         BackColor = Surface;
         ForeColor = Ink;
-        ClientSize = new(394, 304);
-        var title = Caption("记忆内容", 9.5f, true);
-        title.Location = new(18, 18);
+        ClientSize = new(450, 371);
+        var title = Caption(Text, 13, true);
+        title.Location = new(20, 17);
         _count.AutoSize = false;
         _count.TextAlign = ContentAlignment.MiddleRight;
-        _count.Bounds = new(240, 16, 134, 23);
-        var border = new SettingsGroup { Bounds = new(20, 48, 354, 94), TabIndex = 0 };
-        border.Controls.Add(_body);
-        var label = Caption("分类", 9, true);
-        label.Location = new(18, 164);
+        _count.Bounds = new(242, 79, 144, 20);
+        var border = new SettingsGroup { Bounds = new(24, 64, 402, 110), TabIndex = 0 };
+        border.Controls.AddRange([_body, _count]);
+        var label = Caption("分类", 10);
+        label.Location = new(21, 198);
         var category = new MemorySectionPicker(section)
         {
-            AccessibleName = "记忆分类", Bounds = new(83, 156, 291, 32), TabIndex = 1
+            AccessibleName = "记忆分类", Bounds = new(98, 190, 328, 36), TabIndex = 1
         };
         category.SetOptions(sections);
+        var expiryLabel = Caption("有效期", 10);
+        expiryLabel.Location = new(21, 245);
+        string original = entry?.Body ?? initial ?? "";
+        var expires = MemoryLifetime.Until(original);
+        var options = new Dictionary<string, DateOnly?> { ["长期"] = null };
+        if (expires != null) options[$"至 {expires:yyyy/M/d}"] = expires;
+        foreach (int days in new[] { 7, 30, 90 }) options[days + " 天"] = MemoryLifetime.Today.AddDays(days - 1);
+        var lifetime = new MemorySectionPicker(expires == null ? "长期" : $"至 {expires:yyyy/M/d}")
+            { AccessibleName = "记忆有效期", Bounds = new(98, 237, 328, 36), TabIndex = 2 };
+        lifetime.SetOptions(options.Keys.ToArray());
+        string Draft() => MemoryLifetime.StampBody(_body.Text.Trim(), options[lifetime.Text]);
         _message.AutoSize = false;
-        _message.Bounds = new(18, 201, 358, 47);
-        var cancel = new SettingsButton("取消", false)
-            { DialogResult = DialogResult.Cancel, Bounds = new(198, 253, 76, 32), TabIndex = 2 };
+        _message.Bounds = new(21, 281, 406, 24);
+        var cancel = new LibraryAction("取消")
+            { DialogResult = DialogResult.Cancel, Bounds = new(230, 311, 82, 38), TabIndex = 3 };
         CancelButton = cancel;
-        var delete = new LinkLabel
+        var delete = new LibraryAction("删除", "\uE74D", ActionStyle.Plain)
         {
-            LinkColor = ErrorColor, ActiveLinkColor = ErrorColor, LinkBehavior = LinkBehavior.HoverUnderline,
-            Text = "删除记忆", Visible = entry != null, AutoSize = true, Location = new(19, 260), TabIndex = 4
+            AccessibleName = "删除记忆", Visible = entry != null, Bounds = new(14, 311, 82, 38), TabIndex = 5
         };
-        delete.LinkClicked += (_, _) => ConfirmDelete(this);
-        _body.Text = entry?.Body ?? initial ?? "";
+        delete.Click += (_, _) => ConfirmDelete(this);
+        _body.Text = MemoryLifetime.Content(original);
         void ValidateDraft()
         {
-            string text = _body.Text.Trim();
+            string text = Draft();
             _count.Text = $"{text.Length} / 240";
             _count.ForeColor = text.Length > 240 ? ErrorColor : Muted;
             bool single = text.IndexOfAny(['\r', '\n']) < 0;
-            _save.Enabled = text.Length is > 0 and <= 240 && single && (text != entry?.Body || category.Text != entry.Section);
+            _save.Enabled = !string.IsNullOrWhiteSpace(_body.Text) && text.Length <= 240 && single &&
+                (text != entry?.Body || category.Text != entry.Section);
             _message.ForeColor = single ? Muted : ErrorColor;
-            _message.Text = single ? "请勿记录密码或密钥。保存后立即生效。" : "一条记忆只能写一行，请去掉换行后再保存。";
+            _message.Text = !single ? "一条记忆只能写一行。" : MemoryLifetime.Expired(text) ?
+                "已过期，续期后可以重新用于回答。" : options[lifetime.Text] is { } until ? $"有效至 {until:yyyy/M/d}，到期后保留原文。" : "";
         }
         _body.TextChanged += (_, _) => ValidateDraft();
         category.Changed += ValidateDraft;
+        lifetime.Changed += ValidateDraft;
         ValidateDraft();
         _save.Click += (_, _) =>
         {
-            if (_commit(category.Text, _body.Text.Trim()) is { } error)
+            if (_commit(category.Text, Draft()) is { } error)
             {
                 _message.ForeColor = ErrorColor;
                 _message.Text = error;
             }
             else DialogResult = DialogResult.OK;
         };
-        Controls.AddRange([title, _count, border, label, category, _message, delete, cancel, _save]);
+        Controls.AddRange([title, border, label, category, expiryLabel, lifetime, _message, delete, cancel, _save]);
         ResumeLayout(true);
         Shown += (_, _) => { _body.Focus(); _body.Select(_body.TextLength, 0); };
     }

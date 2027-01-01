@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace VoiceWake;
 
-internal enum LibraryCommand { None, Open, New, Paste, LastReply, Ask }
+internal enum LibraryCommand { None, Open, New, Paste, LastReply, Ask, Screen }
 internal sealed record ClipTurn(MemoryAnswer? Answer = null, LibraryCommand Command = LibraryCommand.None, string Query = "");
 
 // Only an explicit instruction from the user creates a draft. Quoted material,
@@ -55,6 +55,8 @@ internal sealed class ClipConversation(ClipLibrary library)
             if (Regex.IsMatch(key, Prefix + @"(?:打开|查看|进入)(?:我的?)?" + Name + "$") || key is "随手记" or "知识库")
                 return new(Command: LibraryCommand.Open);
             if (key is "新建速记" or "写速记" or "新建随手记") return new(Command: LibraryCommand.New);
+            if (Regex.IsMatch(key, Prefix + @"(?:(?:把|将)?(?:这个|这段|这页|这张图|屏幕上这段|屏幕上的内容|当前屏幕)(?:记住|记下来|收藏起来|收藏|存到随手记)|(?:记住|收藏|记下|记一下)(?:这个|这段|这页|这张图|屏幕|这段文字|屏幕上这段|屏幕上的内容|当前屏幕)|截图收藏|框选收藏|屏幕收藏)(?:吧|一下)?$"))
+                return new(Command: LibraryCommand.Screen);
             if (Regex.IsMatch(key, Prefix + @"(?:收藏|保存|收录)(?:一下)?剪[贴切]板(?:里?的内容|的图片|的截图)?$"))
                 return new(Command: LibraryCommand.Paste);
             if (Regex.IsMatch(key, Prefix + @"(?:收藏|保存|收录)(?:一下)?(?:刚才|上一条|刚刚|最近)(?:的)?(?:回答|回复|答案)$"))
@@ -85,7 +87,7 @@ internal sealed class ClipConversation(ClipLibrary library)
             string body = reminder.Success ? reminder.Groups[1].Value : add.Groups[2].Value.Trim();
             if (verb is "记一下" or "记下来" or "记下" && Personal.IsMatch(body)) return null;
             if (body.Length == 0) return Notice("请在随手记后说出要收藏的内容。");
-            if (MemoryConversation.Sensitive.IsMatch(body) || MemoryConversation.Sensitive.IsMatch(key) || Guard.IsMatch(FollowUp.NormalizeStopText(body)) ||
+            if (MemoryConversation.IsSensitive(body) || Guard.IsMatch(FollowUp.NormalizeStopText(body)) ||
                 body.Contains("[[") || body.Contains("【【") || body.Length > 500 || !body.Any(char.IsLetterOrDigit))
                 return Notice("这条内容不适合语音收藏。");
             var next = ClipLibrary.Draft(body, "语音");
@@ -115,12 +117,12 @@ internal sealed class ClipConversation(ClipLibrary library)
         if (results.Length == 0)
             return new(new("没有找到相关收藏", "点击打开随手记", "没有找到相关收藏。", LibraryQuery: query));
         var item = results[0];
-        if (MemoryConversation.Sensitive.IsMatch(item.Text) || MemoryConversation.Sensitive.IsMatch(item.Title))
+        if (MemoryConversation.IsSensitive(item.Text) || MemoryConversation.IsSensitive(item.Title))
             return new(new($"找到 {results.Length} 条收藏", "点击查看随手记", "请在随手记中查看原文。",
                 LibraryQuery: query, ClipId: item.Id));
         string preview = ClipLibrary.Excerpt(item, query, 95);
         if (item.Due is { } time) preview = $"{time.LocalDateTime:M 月 d 日 HH:mm} · {preview}";
-        bool safe = item.Source is "语音" or "速记" && !MemoryConversation.Sensitive.IsMatch(preview) &&
+        bool safe = item.Source is "语音" or "速记" && !MemoryConversation.IsSensitive(preview) &&
             !Guard.IsMatch(preview) && preview.Length <= 70;
         string spoken = safe ? preview : $"找到{results.Length}条收藏，点击可以查看原文。";
         string detail = string.Join("\n\n", results.Take(5).Select(c =>

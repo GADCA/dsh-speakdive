@@ -318,6 +318,8 @@ function readNotes(file) {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file))
     if (!text.trim() || text.includes('\0')) return null
     const entries = [], seen = new Set()
+    const now = new Date(Date.now())
+    const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-')
     let section = '', fence = '', comment = false, hasHeading = false
     for (const line of text.split(/\r\n?|\n/)) {
       if (fence) {
@@ -332,8 +334,18 @@ function readNotes(file) {
       fence = /^ {0,3}(\x60{3,}|~{3,})/.exec(line)?.[1] || ''
       const heading = /^ {0,3}#+(.*)$/.exec(line)
       if (heading) { section = heading[1].trim(); hasHeading = true }
-      const body = /^ {0,3}[-*+]\s+(.+)$/.exec(line)?.[1].trim()
-      if (!body || body.length > 240 || !safeForLookup(body)) continue
+      let body = /^ {0,3}[-*+]\s+(.+)$/.exec(line)?.[1].trim()
+      if (!body || body.length > 240) continue
+      const stamp = / 〔到期 (\d{4}-\d{2}-\d{2})〕$/.exec(body)
+      if (stamp) {
+        const date = new Date(stamp[1] + 'T00:00:00Z')
+        if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== stamp[1]) continue
+        if (stamp[1] < today) continue
+        body = body.slice(0, stamp.index).trim()
+        if (!body) continue
+      }
+      // Validate the actual note. Its date would otherwise look like an eight-digit identifier.
+      if (!safeForLookup(body)) continue
       const key = body.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
       if (!seen.has(key)) entries.push({ section, body })
       seen.add(key)
@@ -1848,7 +1860,8 @@ export async function apply(ctx, rawConfig) {
         let blob
         try { blob = JSON.stringify(exec.arguments ?? '').replace(/\\+/g, '/').toLowerCase() } catch { return deny }
         const dir = path.resolve(memoryDir).replace(/\\/g, '/').toLowerCase()
-        if (blob.includes(LOCAL_ONLY_FILE) || blob.includes('memory.md') || blob.includes(dir + '/') || blob.includes(dir + '"')) return deny
+        if (blob.includes(LOCAL_ONLY_FILE) || blob.includes('memory-suggestions.off') ||
+            blob.includes('memory.md') || blob.includes(dir + '/') || blob.includes(dir + '"')) return deny
         for (const base of new Set([stateDir, path.resolve(stateDir), path.basename(stateDir)])) {
           const prefix = base.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '') + '/'
           if (['library', 'knowledge', 'library-reminders.json'].some(item => blob.includes(prefix + item)))

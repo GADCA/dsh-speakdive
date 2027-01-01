@@ -293,7 +293,7 @@ internal sealed class ClipLibrary(string directory)
     private const string Day = @"今天|今日|今晚|明天|明日|明早|明晚|后天|大后天|(?:下|本|这)?(?:周|星期)[一二三四五六日天]|(?:[0-9]{4}年)?[0-9]{1,2}月[0-9]{1,2}[日号]|[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}";
     private const string Period = "凌晨|清晨|早上|上午|中午|下午|晚上|傍晚";
     private static readonly Regex Clock = new(
-        @"(?<![0-9])(?:(?<day>" + Day + @")\s*(?:提醒我|记得|安排在|定在|约在|要在|的)?\s*)?(?:(?<period>" + Period + @")\s*)?" +
+        @"(?<![0-9])(?:(?<day>" + Day + @")\s*(?:(?:提醒我|记得|安排在|定在|约在|要在|的)\s*)?)?(?:(?<period>" + Period + @")\s*)?" +
         @"(?<hour>[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})(?:" +
         @"[:：](?<minute>[0-9]{1,2})(?![0-9])|[点時时](?:钟|(?<minute>半|一刻|三刻|[0-9]{1,2}|[零〇一二三四五六七八九十]{1,3})分?)?)");
 
@@ -380,24 +380,40 @@ internal sealed class ClipLibrary(string directory)
         catch (ArgumentOutOfRangeException) { return null; }
     }
 
-    private static readonly Regex Range = new(Day + @"|昨天|昨日|前天|上(?:周|星期)[一二三四五六日天]?|[下本这](?:周|星期)|[上本这]个月|[上本这]月|最近[一二三四五六七八九十0-9]+天");
+    private static readonly Regex Range = new(@"(?:最近|过去|近)[一二两三四五六七八九十0-9]+[天周]|[上下本这]周末|" +
+        Day + @"|昨天|昨日|前天|上(?:周|星期)[一二三四五六日天]?|[下本这](?:周|星期)|[上下本这]个月|[上下本这]月|" +
+        @"(?:去年|今年|[0-9]{4}年)(?:[0-9]{1,2}月(?:[0-9]{1,2}[日号])?)?|[0-9]{1,2}月");
     private static (DateTime From, DateTime To)? Window(string date, DateTime today)
     {
         if (date == "") return null;
-        if (date.StartsWith("最近"))
+        if (date.StartsWith("最近") || date.StartsWith("过去") || date.StartsWith('近'))
         {
-            int count = Number(date[2..^1]);
+            int count = Number(date[(date.StartsWith('近') ? 1 : 2)..^1]);
+            if (date.EndsWith('周')) count = count is > 0 and <= 52 ? count * 7 : 0;
             return count is >= 1 and <= 365 ? (today.AddDays(1 - count), today.AddDays(1)) : null;
         }
-        if (date.EndsWith('周') || date.EndsWith("星期"))
+        if (date.EndsWith('周') || date.EndsWith("星期") || date.EndsWith("周末"))
         {
             var from = Monday(today).AddDays(date.StartsWith('上') ? -7 : date.StartsWith('下') ? 7 : 0);
+            if (date.EndsWith("周末")) return (from.AddDays(5), from.AddDays(7));
             return (from, from.AddDays(7));
         }
-        if (date.EndsWith('月'))
+        if (date.EndsWith('月') && !char.IsDigit(date[^2]))
         {
-            var from = new DateTime(today.Year, today.Month, 1).AddMonths(date.StartsWith('上') ? -1 : 0);
+            var from = new DateTime(today.Year, today.Month, 1).AddMonths(date.StartsWith('上') ? -1 : date.StartsWith('下') ? 1 : 0);
             return (from, from.AddMonths(1));
+        }
+        if (date.StartsWith("去年") || date.StartsWith("今年"))
+            date = (date.StartsWith("去年") ? today.Year - 1 : today.Year).ToString(CultureInfo.InvariantCulture) + date[1..];
+        if (date.EndsWith('年') || date.EndsWith('月'))
+        {
+            string[] parts = date.Split(['年', '月'], StringSplitOptions.RemoveEmptyEntries);
+            bool yearOnly = date.EndsWith('年');
+            int year = yearOnly || parts.Length == 2 ? int.Parse(parts[0]) : today.Year;
+            int month = yearOnly ? 1 : int.Parse(parts[^1]);
+            if (year is < 1 or > 9998 || month is < 1 or > 12) return null;
+            var from = new DateTime(year, month, 1);
+            return (from, from.AddMonths(yearOnly ? 12 : 1));
         }
         var start = DayStart(date, today);
         return start.HasValue && start.Value < DateTime.MaxValue.Date ? (start.Value, start.Value.AddDays(1)) : null;
@@ -409,71 +425,33 @@ internal sealed class ClipLibrary(string directory)
         "剪切板" => "剪贴板", "截图" or "照片" => "图片", "网址" => "链接", var source => source
     };
 
-    // Keep the original body and its offsets intact when matching related terms.
-    private static readonly string[][] Synonyms =
-    [
-        ["停车", "停车位", "泊车", "车位", "车库", "车停", "车子停", "停在"],
-        ["论文", "文献", "期刊", "paper", "arxiv"],
-        ["会议", "开会", "组会", "周会", "例会", "碰头会"],
-        ["组会", "课题组会议", "小组会议"],
-        ["灵感", "点子", "创意", "想法", "构思"],
-        ["住址", "地址", "收货地址"],
-        ["旅行", "旅游", "行程"],
-        ["航班", "机票", "飞机"],
-        ["美食", "饭店", "餐馆", "餐厅"]
-    ];
+    private static readonly Regex Quoted = new(
+        "\"(?<phrase>[^\"]+)\"|“(?<phrase>[^”]+)”|「(?<phrase>[^」]+)」|『(?<phrase>[^』]+)』|《(?<phrase>[^》]+)》");
 
-    private static readonly Regex Discussion = new(@"(?:讨论|讲|说|聊|提到|谈)(?:了|过)?(?:些?什么|哪些)");
-    private static readonly string[] Decisions = ["讨论", "决定", "议题", "议程", "结论", "提到", "纪要", "汇报", "交流", "聊了", "讲了"];
-
-    private static string[][] Terms(string query)
+    private static ClipSearch Plan(string query, out string plain)
     {
-        if (Range.IsMatch(query)) query = Regex.Replace(Clock.Replace(query, " "), Period, " ");
-        string q = Discussion.Replace(SourceName.Replace(Range.Replace(query, " "), " "), " ");
-        q = Regex.Replace(q, "(?<=会)的?(?:时间|地点|安排)(?=$|[是在哪？?])", " ");
-        q = Regex.Replace(q, "停车的位置|停车位置|停车位|车子?停|停的车|(?<!停)车子?(?=在哪)", "停车");
-        q = Regex.Replace(q,
-            "帮我|请问|给我|找一下|查一下|搜一下|看一下|告诉我|搜索|查找|看看|找找|找出|查询|我想看|我之前|我曾经|我的|我记|我存|" +
-            "是什么时候|什么时候|几点钟?|在?哪[儿里]|在哪|哪(?=了)|是什么|(?:还|都)?有(?:哪些|什么|几个)|些?什么|哪些|多少|怎么样|还记得|关于|相关|" +
-            "[上下]一?次|最近|刚刚|之前|收藏|记录|记下|保存|收集|添加|导入|粘贴|复制|记过|记(?=的|了)|存(?=的|了)|" +
-            "全部|所有|内容|条目|待办事项|待办|未完成|已完成|没完成|没做完|置顶|来自|从|我|了|的|吗|呢|啊", " ");
-        q = Regex.Replace(q, "(论文|文献|会议|开会|组会|停车|工作|学习|灵感|出行|生活|项目|阅读|课程)", " $1 ");
-        return Regex.Split(q, @"[\s\p{P}\p{S}]+").Where(s => s.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(16).Select(term => Synonyms.FirstOrDefault(set => set[0] == term) ?? [term]).ToArray();
-    }
-
-    private static int Score(Clip c, string[][] terms, bool discussion)
-    {
-        int total = discussion && Decisions.Any(c.Text.Contains) ? 8 : 0;
-        if (terms.Length == 0) return total;
-        string metadata = string.Join(' ', c.Tags) + " " + c.Group + " " + c.Origin;
-        foreach (string[] set in terms)
+        List<string> phrases = [];
+        string q = Quoted.Replace(query.Trim(), m =>
         {
-            int best = 0;
-            foreach (string word in set)
-            {
-                var comparison = ComparisonFor(word);
-                int weight = c.Title.Contains(word, comparison) ? 8 :
-                    metadata.Contains(word, comparison) ? 6 : c.Text.Contains(word, comparison) ? 4 : 0;
-                if (weight > 0) best = Math.Max(best, weight + (word == set[0] ? 2 : 0));
-                if (best == 10) break;
-            }
-            if (best == 0) return -1;
-            total += best;
+            phrases.Add(m.Groups["phrase"].Value);
+            return " ";
+        });
+        plain = q = q.Replace("上个星期", "上星期").Replace("上礼拜", "上周").Replace("这礼拜", "这周")
+            .Replace("下礼拜", "下周").Replace("昨晚", "昨天晚上").Replace("今早", "今天早上");
+        if (Range.IsMatch(q))
+        {
+            q = Regex.Replace(Clock.Replace(q, " "), Period, " ");
+            q = Range.Replace(q, " ");
+            q = Regex.Replace(q, "到期|截止|要做|安排", " ");
         }
-        return total;
-    }
-
-    private static StringComparison ComparisonFor(string word)
-    {
-        foreach (char ch in word)
-            if (char.IsLower(ch) || char.IsUpper(ch)) return StringComparison.OrdinalIgnoreCase;
-        return StringComparison.Ordinal;
+        return new ClipSearch(query, SourceName.Replace(q, " "), phrases.ToArray(),
+            Regex.IsMatch(plain, "几点|什么时候|何时|时间") ? Clock : null);
     }
 
     internal static Clip[] Search(IEnumerable<Clip> items, string query, DateTimeOffset? now = null)
     {
-        string q = First(query.Trim(), 512);
+        if (query.Length > 512) return [];
+        ClipSearch plan = Plan(query, out string q);
         var clock = now ?? DateTimeOffset.Now;
         string date = Range.Match(q).Value;
         var window = Window(date, clock.Date);
@@ -482,16 +460,18 @@ internal sealed class ClipLibrary(string directory)
         bool history = Regex.IsMatch(q, "收藏|保存|记录|记下|记的|记了|存的|存了|导入|添加");
         bool next = Regex.IsMatch(q, "下一?次") ||
             !history && !window.HasValue && Regex.IsMatch(q, "(?:组会|例会|周会|会议|开会)的?是?(?:时间|什么时候|几点)");
+        bool asksTime = !history && Regex.IsMatch(q, "几点|什么时候|何时");
         bool todo = q.Contains("待办");
         bool pinned = q.Contains("置顶");
         bool? done = Regex.IsMatch(q, "未完成|没完成|没做完") ? false : q.Contains("已完成") ? true : null;
+        if (plan.Empty && q.Length > 0 && !history && date == "" && source == "" && !todo && !pinned &&
+            done == null && !Regex.IsMatch(q, "最近|全部|所有|记过|存过")) return [];
         var specified = window.HasValue ? Clock.Match(q) : Match.Empty;
         var at = specified.Success ? ReadClock(specified) : null;
         if (specified.Success && at == null) return [];
         string period = Regex.Match(q, Period + "|明早|明晚|今晚").Value;
         bool byDue = !history && window.HasValue && (window.Value.From > clock.Date ||
             (todo || specified.Success || period != "") && window.Value.From == clock.Date || Regex.IsMatch(q, "到期|截止|要做|安排"));
-        string[][] terms = Terms(byDue ? Regex.Replace(q, "到期|截止|要做|安排", " ") : q);
         bool Matches(Clip c)
         {
             if (source != "" && c.Source != source || pinned && !c.Pinned) return false;
@@ -503,11 +483,17 @@ internal sealed class ClipLibrary(string directory)
             return at.HasValue ? dateTime.Hour == at.Value.Hour && dateTime.Minute == at.Value.Minute :
                 InPeriod(dateTime.Hour, period);
         }
-
-        bool discussion = Discussion.IsMatch(q);
-        var ranked = items.Where(Matches).Select(c => (Item: c, Score: Score(c, terms, discussion))).Where(p => p.Score >= 0);
-        bool browse = terms.Length == 0 && date == "" && !next && !q.Contains("最近");
+        bool HasTimeEvidence(Clip item)
+        {
+            if (!asksTime || item.Due != null) return true;
+            string excerpt = plan.Excerpt(item, 200);
+            return Clock.IsMatch(excerpt) || Range.IsMatch(excerpt) || Clock.IsMatch(item.Title) || Range.IsMatch(item.Title);
+        }
+        var ranked = plan.Rank(items.Where(Matches)).Where(p => HasTimeEvidence(p.Item));
+        bool recent = date == "" && Regex.IsMatch(q, "最近|上次|上一[条次]|最新");
+        bool browse = plan.Empty && date == "" && !next && !recent;
         return ranked.OrderBy(p => next || byDue ? p.Item.Due ?? DateTimeOffset.MaxValue : DateTimeOffset.MinValue)
+            .ThenByDescending(p => recent ? p.Item.Created : DateTimeOffset.MinValue)
             .ThenByDescending(p => p.Score).ThenByDescending(p => browse && p.Item.Pinned)
             .ThenByDescending(p => browse ? p.Item.Updated : p.Item.Created).ThenBy(p => p.Item.Id)
             .Select(p => p.Item).ToArray();
@@ -517,46 +503,7 @@ internal sealed class ClipLibrary(string directory)
 
     internal static Func<Clip, string> ExcerptFor(string query, int max = 200)
     {
-        string q = First(query, 512);
-        string[][] terms = string.IsNullOrWhiteSpace(q) ? [] : Terms(q);
-        if (Discussion.IsMatch(q)) terms = [.. terms, Decisions];
-        return item => ExcerptCore(item, terms, max);
-    }
-
-    private static string ExcerptCore(Clip item, string[][] terms, int max)
-    {
-        if (max <= 0) return "";
-        var body = item.Text.AsSpan().Trim();
-        var best = body;
-        int top = 0, focus = 0;
-        if (terms.Length > 0)
-        {
-            foreach (var sentence in Regex.EnumerateMatches(body, @"[^。！？\r\n；]+[。！？；]?"))
-            {
-                var line = body.Slice(sentence.Index, sentence.Length);
-                int score = 0, first = line.Length;
-                foreach (var set in terms)
-                {
-                    foreach (string word in set)
-                    {
-                        int at = line.IndexOf(word, ComparisonFor(word));
-                        if (at < 0) continue;
-                        score += word == set[0] ? 3 : 2;
-                        first = Math.Min(first, at);
-                        break;
-                    }
-                }
-                if (score <= top) continue;
-                best = line;
-                top = score;
-                focus = first;
-                if (score == terms.Length * 3) break;
-            }
-        }
-        int start = Math.Clamp(focus - max / 3, 0, Math.Max(0, best.Length - max));
-        if (start > 0 && char.IsLowSurrogate(best[start])) start++;
-        int count = Math.Min(max, best.Length - start);
-        if (count > 0 && char.IsHighSurrogate(best[start + count - 1])) count--;
-        return best.Slice(start, count).Trim().ToString();
+        var plan = Plan(First(query, 512), out _);
+        return item => plan.Excerpt(item, max);
     }
 }

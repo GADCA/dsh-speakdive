@@ -62,37 +62,41 @@ internal sealed class ClipReminders(string directory)
 
 // Keep update balloons independent, don't take keyboard focus or show private
 // content over a shared screen. The reminder is local, not a scheduled OS job.
-internal sealed class ReminderForm : Form
+internal sealed class ReminderForm : ModernWindow
 {
     private readonly System.Windows.Forms.Timer _hide = new() { Interval = 30000 };
     internal bool Postpone { get; private set; }
     internal bool View { get; private set; }
     protected override bool ShowWithoutActivation => true;
 
-    internal ReminderForm(int count)
+    internal ReminderForm(int count) : base(false, 66, radius: 19)
     {
         SuspendLayout();
         Text = "随手记 · SpeakDive";
         AutoScaleDimensions = new(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.Manual;
-        FormBorderStyle = FormBorderStyle.FixedToolWindow;
         ShowInTaskbar = false;
         TopMost = true;
-        ClientSize = new(288, 106);
+        ClientSize = new(336, 137);
         BackColor = Surface;
-        var label = Caption($"有 {count} 项待办已到时间", 11, true);
-        label.Location = new(16, 16);
-        var later = new LibraryButton("10 分钟后", "\uE823") { Bounds = new(18, 55, 115, 34) };
-        var open = new LibraryButton("查看待办", "\uE8FD", true) { Bounds = new(144, 55, 126, 34) };
+        var mark = new LibraryMark(true) { Bounds = new(19, 16, 45, 45), AccessibleName = "提醒" };
+        var label = Caption($"{count} 项待办已到期", 12.4f, true);
+        label.AutoSize = false;
+        label.TextAlign = ContentAlignment.MiddleLeft;
+        label.Bounds = new(76, 14, 211, 47);
+        var later = new LibraryAction("10 分钟后", "\uE823") { Bounds = new(19, 79, 144, 39) };
+        var open = new LibraryAction("查看待办", style: ActionStyle.Primary) { Bounds = new(173, 79, 144, 39) };
         later.Click += (_, _) => { Postpone = true; Close(); };
         open.Click += (_, _) => { View = true; Close(); };
-        Controls.AddRange([label, later, open]);
+        Controls.AddRange([mark, label, later, open]);
+        AcceptButton = open;
         ResumeLayout(true);
         Load += (_, _) =>
         {
-            var area = Screen.PrimaryScreen!.WorkingArea;
-            Location = new(area.Right - Width - 18, area.Bottom - Height - 18);
+            var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+            int inset = LogicalToDeviceUnits(20);
+            Location = new(area.Right - Width - inset, area.Bottom - Height - inset);
         };
         _hide.Tick += (_, _) => { Postpone = true; Close(); };
         Shown += (_, _) => _hide.Start();

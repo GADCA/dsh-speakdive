@@ -83,6 +83,54 @@ internal static class MemoryConversationSelfTest
             check(MemoryConversation.WantsContext("按我的偏好推荐两本书") &&
                 !MemoryConversation.WantsContext("根据我的要求做个表格") && !MemoryConversation.WantsContext("我喜欢吃什么") &&
                 !MemoryConversation.WantsContext("根据我的口味推荐但不要参考记忆库"), "narrow personalisation");
+
+            book = new MemoryBook(Path.Combine(fixture.FullName, "review"));
+            conversation = new MemoryConversation(() => book);
+            MemoryAnswer Offer(string fact) => conversation.Handle(fact, ++now) ?? conversation.Suggest(fact, now)
+                ?? throw new InvalidOperationException("Expected a suggestion for " + fact);
+            foreach (var phrase in new[] { "我不用了", "我喜欢喝茶吗", "我喜欢你帮我叫外卖", "以后叫我起床",
+                "以后叫我早上七点起床", "我喜欢吃面但是不吃辣", "我喜欢喝茶，帮我点杯茶", "我喜欢喝茶还是咖啡",
+                "我现在喜欢听什么", "我朋友喜欢徒步", "我习惯十一点睡，明天提醒我", "我喜欢最近的新电影" })
+                check(conversation.Suggest(phrase, ++now) == null && !conversation.Pending, "skip incidental words " + phrase);
+            foreach (var phrase in new[] { "记住我的密 码是测试", "记住我的身份证是测试", "记住我的银行卡是测试", "我常用密码是测试" })
+                check(!Offer(phrase).Speech.Contains("测试") && !conversation.Pending, "sensitive memory suppressed");
+            check(Offer("我喜欢喝咖啡").Caption.Contains("确认记住") && book.Read().Entries.Length == 0, "suggest without writing");
+            check(Ask("确认记住").Changed && !Offer("我平时喜欢喝咖啡").Changed && !conversation.Pending, "skip normalized duplicate");
+            var reversed = Offer("我现在不喝咖啡了");
+            check(reversed.Caption.Contains("确认修改") && reversed.Title.Contains("我喜欢喝咖啡") &&
+                reversed.Title.Contains("不喝咖啡") && Ask("确认修改").Changed && book.Read().Entries.Length == 1, "compare opposite preference");
+            check(Ask("我喜欢喝什么").Title.Contains("没有找到"), "negative preference is not a positive answer");
+            check(Offer("我喜欢喝咖啡").Caption.Contains("确认修改") && Ask("确认修改").Changed, "new revision bypasses cooldown");
+            Offer("我常用微信");
+            check(Ask("确认记住").Changed && Offer("我现在不用微信了").Caption.Contains("确认修改"), "app conflict");
+            Ask("取消");
+            check(!Offer("我现在不用微信了").Changed && !conversation.Pending && book.Read().Entries.Any(e => e.Body == "我常用微信"),
+                "a declined suggestion is not repeated");
+            Offer("我习惯早睡");
+            now += 20000;
+            check(conversation.Expire(now) && !Ask("确认记住").Changed, "expired suggestion cannot be accepted");
+            Offer("我的专业是数学");
+            book.Save(book.Read(), null, "其他", "文件已变化");
+            check(!Ask("确认记住").Changed, "parallel change invalidates suggestion");
+            var today = MemoryLifetime.Today;
+            bool HasUntil(string content, DateOnly end) => book.Read().Entries.Any(e =>
+                MemoryLifetime.Content(e.Body) == content && MemoryLifetime.Until(e.Body) == end);
+            Ask("记住我的昵称是小夏只记到今天");
+            check(Ask("确认记住").Changed && HasUntil("我的昵称是小夏", today), "unpunctuated expiry");
+            Ask("把刚才那条改成我的昵称是小秋");
+            check(Ask("确认修改").Changed && HasUntil("我的昵称是小秋", today), "revise preserves expiry");
+            Ask("把记忆里的昵称改成小寒");
+            check(Ask("确认修改").Changed && HasUntil("我的昵称是小寒", today) && Ask("我的昵称是什么").Title == "我的昵称是小寒",
+                "named edit preserves inclusive expiry");
+            Ask("把记忆里的昵称改成小雨，有效到明天");
+            check(Ask("确认修改").Changed && HasUntil("我的昵称是小雨", today.AddDays(1)), "extend a temporary fact");
+            book.Save(book.Read(), null, "人物", MemoryLifetime.StampBody("我的昵称是旧名", today.AddDays(-1)));
+            check(Ask("我的昵称是什么").Title == "我的昵称是小雨" && !Ask("你还记得旧名吗").Title.Contains("旧名") &&
+                book.Read().Entries.Any(e => MemoryLifetime.Expired(e.Body)), "expired entries retained without recall");
+            Ask("记住我的职业是音乐老师");
+            check(Ask("确认记住").Changed && Ask("记住我的职业是美术老师，只记到本月底").Title.Contains("长期") &&
+                !conversation.Pending, "temporary fact cannot replace permanent record");
+            check(Ask("记住我的座位在第二排有效到周五").Title.Contains("有效期") && !conversation.Pending, "unknown expiry cannot become permanent");
         }
         finally { fixture.Delete(true); }
     }
@@ -171,6 +219,15 @@ internal sealed partial class TrayContext
         Local("确认收藏");
         Check(Library.Read().Length == 1 && MemoryLocation.Open(_settings).Read().Entries.Length == 1,
             "a pending confirmation survived a different command");
-        Console.WriteLine("Memory tray: local CRUD, target, task separation, disclosure and opt-in passed.");
+        Local("我喜欢喝乌龙茶");
+        Check(PendingNote && MemoryLocation.Open(_settings).Read().Entries.Length == 1, "suggestion wrote without consent");
+        Local("确认记住");
+        Local("我不喜欢喝乌龙茶");
+        Check(PendingNote && _lastReply.Contains("我喜欢喝乌龙茶") && _lastReply.Contains("我不喜欢喝乌龙茶"), "missing conflict comparison");
+        Local("取消");
+        MemoryLocation.AllowSuggestions = false;
+        try { Check(!HandleMemory("我的专业是地理") && !PendingNote, "suggestions still active"); }
+        finally { MemoryLocation.AllowSuggestions = true; }
+        Console.WriteLine("Memory tray: local CRUD, suggestion review, task separation, disclosure and opt-in passed.");
     }
 }

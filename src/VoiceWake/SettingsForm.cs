@@ -141,6 +141,22 @@ internal sealed class SettingsForm : Form
 
         var memoryHost = Page("记忆库", "\uE82D", out _memoryTab);
         _memory = new MemoryPage(() => MemoryLocation.Open(_settings));
+        var suggestions = Toggle(false);
+        suggestions.Location = new Point(329, 20);
+        suggestions.AccessibleName = "主动记忆建议";
+        suggestions.AccessibleDescription = "识别长期偏好后询问，确认前不写入记忆。";
+        var suggestLabel = Caption("主动建议", 9.4f);
+        suggestLabel.Location = new Point(263, 23);
+        suggestLabel.Cursor = Cursors.Hand;
+        suggestLabel.Click += (_, _) => suggestions.PerformToggle();
+        suggestions.Click += (_, _) =>
+        {
+            try { MemoryLocation.AllowSuggestions = suggestions.Checked; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { MessageBox.Show(this, "无法保存主动建议选项。请检查本机数据目录权限。", "记忆库"); }
+            suggestions.Checked = MemoryLocation.AllowSuggestions;
+        };
+        _search.Add("主动记忆建议", "主动建议 自动记住 偏好 提示 冲突 有效期", _memoryTab, suggestions);
         var references = Toggle(false);
         references.Location = new Point(480, 20);
         references.AccessibleName = "允许模型参考";
@@ -149,14 +165,16 @@ internal sealed class SettingsForm : Form
         label.Location = new Point(389, 23);
         label.Cursor = Cursors.Hand;
         label.Click += (_, _) => references.PerformToggle();
-        var how = new LinkLabel
+        var how = new LibraryAction("", "\uE897", ActionStyle.Plain)
         {
-            Text = "语音用法", LinkColor = Blue, ActiveLinkColor = Ink, AutoSize = true,
-            LinkBehavior = LinkBehavior.HoverUnderline, Location = new Point(105, 24)
+            AccessibleName = "语音用法", Bounds = new(94, 16, 32, 32)
         };
-        how.LinkClicked += (_, _) =>
+        how.Click += (_, _) =>
         {
             using var guide = new ReplyForm(
+                "「帮我记住这个」\n框选屏幕上的文字，核对后手动保存。按 Esc 取消。\n\n" +
+                "「我平时喜欢喝红茶」\n开启「主动建议」后，会询问是否记住偏好。明确说「记住」始终可用。个人记忆以明文保存在本机。\n\n" +
+                "「记住，我住在东区，有效到本月底」\n过期后不再用于回答，原文保留在记忆库中。\n\n" +
                 "「随手记，车停在 B2 区 18 号」\n核对后说「确认收藏」。下次问「我的车停在哪里」。\n\n" +
                 "「随手记，明天下午三点开组会」\n识别到时间会标为待办，助手运行时到期提醒。\n\n" +
                 "「收藏剪贴板」或「收藏刚才的回答」\n先打开预览，手动保存。也可以说「打开知识库」「我昨天收藏了什么」「问收藏，组会有哪些安排」。\n\n" +
@@ -168,13 +186,12 @@ internal sealed class SettingsForm : Form
                 "记忆库 · 语音用法");
             guide.ShowDialog(this);
         };
-        var library = new LinkLabel
+        var library = new LibraryAction("随手记", "\uE70B", ActionStyle.Tint)
         {
-            Text = "打开随手记  ↗", LinkColor = Blue, ActiveLinkColor = Ink, AutoSize = true,
-            LinkBehavior = LinkBehavior.HoverUnderline, Location = new Point(185, 24)
+            AccessibleName = "打开随手记", Bounds = new(134, 15, 97, 34)
         };
-        library.LinkClicked += (_, _) => LibraryRequested?.Invoke();
-        memoryHost.Controls.AddRange([_memory, label, references, how, library]);
+        library.Click += (_, _) => LibraryRequested?.Invoke();
+        memoryHost.Controls.AddRange([_memory, label, references, how, library, suggestLabel, suggestions]);
         _search.Add("随手记", "知识库 收藏 资料 导入 文件 问答 截图 速记 提醒 待办", _memoryTab, library);
         references.Click += (_, _) =>
         {
@@ -192,6 +209,7 @@ internal sealed class SettingsForm : Form
         {
             if (_memoryTab.Checked)
             {
+                suggestions.Checked = MemoryLocation.AllowSuggestions;
                 references.Checked = MemoryLocation.AllowReferences;
                 _memory.DescribeSharing(references.Checked);
                 _memory.RefreshBook();
@@ -419,7 +437,7 @@ internal sealed class SettingsForm : Form
         else if (onlyUpdates)
             _status.Text = _updates.Checking ? "关闭窗口将取消本次操作" : "仅在确认后下载并安装";
         else if (_memoryTab.Checked)
-            _status.Text = "对记忆的更改会立即生效";
+            _status.Text = "记忆以明文保存在本机";
         else if (_settings.Kws.Threshold != _startupThreshold)
             _status.Text = "已保存，重启助手后应用唤醒阈值";
         else

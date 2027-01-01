@@ -22,7 +22,7 @@ internal static class MemoryUiSelfTest
                 return book;
             });
             var list = page.Controls.OfType<SettingsGroup>().Single().Controls.OfType<ListBox>().Single();
-            var add = page.Controls.OfType<SettingsButton>().Single(c => c.Text == "添加记忆");
+            var add = page.Controls.OfType<Button>().Single(c => c.Text == "添加记忆");
             Check(reads == 0 && !add.Enabled, "opening settings read a private notebook");
             page.RefreshBook();
             Check(reads == 1 && list.Items.Count == 0 && add.Enabled && !root.GetFiles().Any(),
@@ -52,7 +52,7 @@ internal static class MemoryUiSelfTest
             }) { ShowInTaskbar = false, Opacity = 0 };
             editor.Show();
             var input = editor.Controls.OfType<SettingsGroup>().Single().Controls.OfType<TextBox>().Single();
-            var save = editor.Controls.OfType<SettingsButton>().Single(c => c.Text == "保存记忆");
+            var save = editor.Controls.OfType<Button>().Single(c => c.Text == "保存记忆");
             Check(!save.Enabled, "blank accepted");
             input.Text = new string('字', 241);
             Check(!save.Enabled && input.TextLength == 241, "length limit or silent truncation");
