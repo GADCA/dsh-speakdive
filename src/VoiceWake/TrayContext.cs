@@ -7,6 +7,7 @@ namespace VoiceWake;
 internal sealed partial class TrayContext : ApplicationContext
 {
     private readonly AppSettings _settings = AppSettings.Load();
+    private readonly float _startupThreshold;
     private readonly VoiceEngine _engine;
     private readonly BridgeClient _bridge = new(AppPaths.DataDir);
     private readonly OverlayForm _overlay;
@@ -39,6 +40,7 @@ internal sealed partial class TrayContext : ApplicationContext
     public TrayContext(string[] args)
     {
         _settings.Validate();
+        _startupThreshold = _settings.Kws.Threshold;
         _ = _ui.Handle;
         _engine = new VoiceEngine(_settings);
         _overlay = new OverlayForm(_settings)
@@ -517,15 +519,13 @@ internal sealed partial class TrayContext : ApplicationContext
         {
             if (_preferences == null || _preferences.IsDisposed)
             {
-                var settings = new SettingsForm(_settings, CreateUpdatePage());
+                var settings = new SettingsForm(_settings, CreateUpdatePage(), _startupThreshold);
                 _preferences = settings;
                 settings.FormClosed += (_, _) => _preferences = null;
-                settings.Saved += restart =>
+                settings.Saved += () =>
                 {
                     if (!_settings.TtsEnabled && _replySpeaking) StopInteraction();
                     ApplyListeningMute(_state, false);
-                    if (!_overlay.HasAction)
-                        _overlay.ShowNotice("已保存设置", restart ? "重启助手后应用唤醒灵敏度" : "新的偏好已生效", 2100);
                 };
             }
             _preferences.Present(updates);
@@ -542,33 +542,11 @@ internal sealed partial class TrayContext : ApplicationContext
     {
         if (_lastReply.Length == 0) return;
         _reader?.Close();
-        var reader = new Form
-        {
-            Text = "最近回复 · dsh-speakdive", StartPosition = FormStartPosition.CenterScreen,
-            ClientSize = new Size(540, 320), MinimumSize = new Size(350, 210), BackColor = Color.White,
-            Padding = new Padding(24), ShowIcon = false, AutoScaleMode = AutoScaleMode.Dpi
-        };
-        var message = new TextBox
-        {
-            Text = _lastReply.ReplaceLineEndings(), ReadOnly = true, Multiline = true, Dock = DockStyle.Fill,
-            Font = new Font("Microsoft YaHei UI", 11f), BackColor = Color.White, ForeColor = Color.FromArgb(22, 45, 78),
-            ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.None, AccessibleName = "完整回复"
-        };
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 46, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, 8, 0, 0) };
-        var copy = new Button { Text = "复制全文", Width = 100, Height = 32, FlatStyle = FlatStyle.System };
-        copy.Click += (_, _) =>
-        {
-            try { Clipboard.SetText(message.Text); copy.Text = "已复制"; }
-            catch (Exception) { copy.Text = "请重试"; }
-        };
-        buttons.Controls.Add(copy);
-        reader.Controls.Add(message);
-        reader.Controls.Add(buttons);
+        var reader = new ReplyForm(_lastReply);
         reader.FormClosed += (_, _) => _reader = null;
         _reader = reader;
         reader.Show();
         Program.EnsureVisible(reader);
-        message.Select(0, 0);
     }
 
     private async void Preview()
@@ -605,11 +583,16 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private void ExitApp()
     {
+        // A cancelled draft-discard prompt must also cancel Quit, before any services stop.
+        if (_preferences is { } preferences)
+        {
+            preferences.Close();
+            if (!preferences.IsDisposed) return;
+        }
         _exiting = true;
         ShutdownUpdates();
         _poll.Dispose();
         Interrupt();
-        _preferences?.Close();
         _reader?.Close();
         _engine.Dispose();
         SpeakerMute.RestoreAfterListening();

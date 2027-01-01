@@ -115,21 +115,21 @@ internal sealed class TrayMenu : ContextMenuStrip
     private sealed class MenuRenderer(TrayMenu root) : ToolStripRenderer
     {
         private static readonly bool HC = SystemInformation.HighContrast;
-        private static readonly Color Ink = HC ? SystemColors.MenuText : Color.FromArgb(30, 47, 73);
-        private static readonly Color Muted = HC ? SystemColors.MenuText : Color.FromArgb(92, 112, 137);
-        private static readonly Color Blue = HC ? SystemColors.MenuText : Color.FromArgb(26, 100, 214);
-        private static readonly Color Line = HC ? SystemColors.WindowFrame : Color.FromArgb(226, 233, 242);
-        private static readonly Color Tint = HC ? SystemColors.Menu : Color.FromArgb(231, 242, 255);
+        private static readonly Color Ink = HC ? SystemColors.MenuText : SettingsUi.Ink;
+        private static readonly Color Muted = HC ? SystemColors.MenuText : SettingsUi.Muted;
+        private static readonly Color Blue = HC ? SystemColors.MenuText : SettingsUi.Blue;
+        private static readonly Color Line = HC ? SystemColors.WindowFrame : SettingsUi.Line;
+        private static readonly Color Tint = HC ? SystemColors.Menu : Color.FromArgb(241, 241, 242);
         private const TextFormatFlags Left = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
             TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine;
         private const TextFormatFlags Center = Left | TextFormatFlags.HorizontalCenter;
 
         protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) =>
-            e.Graphics.Clear(HC ? SystemColors.Menu : Color.White);
+            e.Graphics.Clear(HC ? SystemColors.Menu : SettingsUi.Surface);
 
         protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
         {
-            using var pen = new Pen(HC ? Line : Color.FromArgb(201, 213, 228));
+            using var pen = new Pen(HC ? Line : Color.FromArgb(221, 223, 227));
             e.Graphics.DrawRectangle(pen, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
         }
 
@@ -169,7 +169,7 @@ internal sealed class TrayMenu : ContextMenuStrip
 
             bool hover = item.Enabled && (item.Selected || item.Pressed);
             if (hover) Pill(g, new Rectangle(D(5), 0, w - D(10), h), D(5), HC ? SystemColors.Highlight : Tint);
-            var text = !item.Enabled ? SystemColors.GrayText : hover ? (HC ? SystemColors.HighlightText : Blue) : Ink;
+            var text = !item.Enabled ? SystemColors.GrayText : hover && HC ? SystemColors.HighlightText : Ink;
             var icon = !item.Enabled || hover ? text : item.Checked || item == root.Start ? Blue : Muted;
             string symbol = item == root.Pause && item.Text == "恢复监听" ? "\uE768" : root._glyphs[item];
             TextRenderer.DrawText(g, symbol, root._icons, new Rectangle(D(9), 0, D(20), h), icon, Center);
@@ -182,7 +182,8 @@ internal sealed class TrayMenu : ContextMenuStrip
                 int length = TextRenderer.MeasureText(g, version, root._small, Size.Empty, TextFormatFlags.NoPadding).Width + D(12);
                 if (length > w - D(100)) { version = "新版本"; length = D(48); }
                 var bounds = new Rectangle(right - length, (h - D(17)) / 2, length, D(17));
-                Pill(g, bounds, bounds.Height / 2, hover && HC ? SystemColors.Highlight : Tint);
+                Pill(g, bounds, bounds.Height / 2,
+                    HC ? (hover ? SystemColors.Highlight : Tint) : Color.FromArgb(233, 241, 255));
                 TextRenderer.DrawText(g, version, root._small, bounds, hover ? text : Blue, Center);
                 right = bounds.Left - D(4);
             }

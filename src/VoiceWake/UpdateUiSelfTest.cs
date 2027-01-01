@@ -4,11 +4,20 @@ using System.Text.Json;
 
 namespace VoiceWake;
 
-/// <summary>Regression test for tray apps launched with STARTF_USESHOWWINDOW / SW_HIDE.</summary>
+/// <summary>Offline settings navigation and update tests, including tray startup with SW_HIDE.</summary>
 internal static class UpdateUiSelfTest
 {
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr handle);
+
+    private static IEnumerable<Control> Descendants(Control parent)
+    {
+        foreach (Control child in parent.Controls)
+        {
+            yield return child;
+            foreach (var nested in Descendants(child)) yield return nested;
+        }
+    }
 
     private sealed class Releases : HttpMessageHandler
     {
@@ -61,14 +70,114 @@ internal static class UpdateUiSelfTest
             }
             form.Present(false);
             VerifyVisible();
-            if (release.Requests != 0) throw new InvalidOperationException("Settings triggered a download");
+            RadioButton Tab(string title) => Descendants(form).OfType<RadioButton>().Single(t => t.Text == title);
+            Control Editor(string name) => Descendants(form).FirstOrDefault(c => c.AccessibleName == name)
+                ?? throw new InvalidOperationException($"Missing editor: {name}");
+            void Visit(string title, string editor)
+            {
+                Tab(title).Checked = true;
+                Application.DoEvents();
+                if (!Tab(title).Checked || !Editor(editor).Visible || page.Visible)
+                    throw new InvalidOperationException($"Settings page unavailable: {title}");
+            }
+            var save = Descendants(form).OfType<Button>().Single(b => b.Text == "保存");
+            var follow = (CheckBox)Editor("自动续听");
+            bool original = follow.Checked;
+            void VerifyDraft(bool dirty)
+            {
+                if ((follow.Checked != original) != dirty || page.HasUnsavedSettings() != dirty
+                    || (save.Visible && save.Enabled) != dirty)
+                {
+                    var active = Descendants(form).OfType<RadioButton>().FirstOrDefault(t => t.Checked);
+                    throw new InvalidOperationException($"Incorrect draft or Save state on {active?.Text}, expected dirty={dirty}");
+                }
+            }
+
+            if (!Tab("对话与输入").Checked || !follow.Visible || release.Requests != 0)
+                throw new InvalidOperationException("Opening preferences must show conversation settings without checking updates");
+            VerifyDraft(false);
+            var search = Descendants(form).OfType<SettingsSearch>().Single();
+            var query = (TextBox)Editor("搜索设置");
+            var results = (ListBox)Editor("匹配的设置");
+            query.Text = "检查更新";
+            if (release.Requests != 0 || !results.Visible || results.Items.Count == 0)
+                throw new InvalidOperationException("Search must not initiate an update check");
+            query.Text = "停顿";
+            if (results.Items.Count != 2) throw new InvalidOperationException("Missing pause settings");
+            search.Choose();
+            if (search.HasQuery || !Tab("唤醒与识别").Checked || !Editor("唤醒阈值").Visible)
+                throw new InvalidOperationException("Search result did not navigate");
+            var threshold = (SettingNumber)Editor("唤醒阈值");
+            var digits = Descendants(threshold).OfType<TextBox>().Single();
+            decimal baseline = threshold.Value;
+            digits.Text = (baseline + .01m).ToString();
+            if (!save.Enabled || threshold.Value != baseline + .01m)
+                throw new InvalidOperationException("Typed value didn't update the draft");
+            threshold.Value = baseline;
+            VerifyDraft(false);
+            digits.Text = "25";
+            save.PerformClick();
+            if (!threshold.InvalidInput || !save.Enabled || AppSettings.Load().Kws.Threshold != (float)baseline)
+                throw new InvalidOperationException("An out-of-range threshold must not be silently clamped and saved");
+            threshold.CancelInvalidInput();
+            VerifyDraft(false);
+            var early = (SettingNumber)Editor("句末停顿（毫秒）");
+            decimal originalEarly = early.Value;
+            early.Value = 1500;
+            Visit("悬浮窗", "减少动效");
+            save.PerformClick();
+            if (!early.Conflict || !early.Visible || !save.Enabled) throw new InvalidOperationException("Missing pause conflict");
+            early.Value = originalEarly;
+            VerifyDraft(false);
+            var bounds = form.Bounds;
+            form.FitToScreen(new Rectangle(bounds.Location, new Size(bounds.Width, bounds.Height - form.LogicalToDeviceUnits(64))));
+            if (form.Height >= bounds.Height || !form.ClientRectangle.Contains(form.PointToClient(save.PointToScreen(new Point(0, save.Height)))))
+                throw new InvalidOperationException("Save is not reachable on a short screen");
+            form.FitToScreen(Screen.FromControl(form).WorkingArea);
+            Visit("对话与输入", "自动续听");
+            follow.Checked = !original;
+            VerifyDraft(true);
+            Visit("悬浮窗", "减少动效");
+            Visit("声音与播报", "朗读回复");
+            var speech = (CheckBox)Editor("朗读回复");
+            var voice = Editor("Edge 备用音色");
+            bool initialSpeech = speech.Checked;
+            foreach (bool enabled in new[] { !initialSpeech, initialSpeech })
+            {
+                speech.Checked = enabled;
+                if (!voice.Visible || voice.Enabled != enabled)
+                    throw new InvalidOperationException("Voice selection must follow speech playback");
+            }
+            Visit("唤醒与识别", "唤醒阈值");
+            VerifyDraft(true);
+            if (release.Requests != 0) throw new InvalidOperationException("Switching settings pages triggered an update check");
             form.WindowState = FormWindowState.Minimized;
             item.PerformClick();
             VerifyVisible();
-            if (!page.Visible || available != release.Version || !item.AccessibleName!.Contains(release.Version))
+            if (!Tab("软件更新").Checked || !page.Visible || available != release.Version || !item.AccessibleName!.Contains(release.Version))
                 throw new InvalidOperationException("Failed to reach the update page");
             item.PerformClick();
             if (release.Requests != 1) throw new InvalidOperationException("Second click must not install");
+            query.Text = "检查更新";
+            search.Choose();
+            if (release.Requests != 1 || !page.Visible || Descendants(page).OfType<Button>().Any(b => b.Focused))
+                throw new InvalidOperationException("Searching for updates must not activate the installer");
+            VerifyDraft(true);
+            Visit("对话与输入", "自动续听");
+            VerifyDraft(true);
+            follow.Checked = original;
+            VerifyDraft(false);
+            var wait = (SettingNumber)Editor("续听等待时间（秒）");
+            decimal initialWait = wait.Value;
+            wait.Value += .5m;
+            save.PerformClick();
+            if (!form.Visible || page.HasUnsavedSettings() || save.Enabled ||
+                AppSettings.Load().FollowUpWaitMs != (int)(wait.Value * 1000))
+                throw new InvalidOperationException("Saving must update the local draft baseline and keep the form open");
+            wait.Value = initialWait;
+            if (!save.Enabled) throw new InvalidOperationException("Restoring a default must count as a new edit");
+            save.PerformClick();
+            VerifyDraft(false);
             form.Close();
 
             release.Offline = true;
@@ -83,6 +192,7 @@ internal static class UpdateUiSelfTest
             Application.DoEvents();
             if (available != null || release.Requests != 3) throw new InvalidOperationException("Stale version");
             next.Close();
+            Console.WriteLine("Settings UI: navigation, draft preservation, revert and voice dependency passed.");
             Console.WriteLine("Update UI: visible, restored, single check, retry and no implicit install passed.");
             return 0;
         }

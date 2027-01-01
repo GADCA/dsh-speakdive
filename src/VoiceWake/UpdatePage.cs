@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Http;
+using static VoiceWake.SettingsUi;
 
 namespace VoiceWake;
 
@@ -10,13 +11,13 @@ internal sealed class UpdatePage : Panel
     private readonly Func<string?> _blocked;
     private readonly Action<string, string> _handoff;
     private readonly Action<string?> _onCheck;
-    private readonly Label _title = SettingsForm.Caption("准备检查更新", 12, true);
-    private readonly Label _detail = SettingsForm.Caption("连接 GitHub 正式版…", 9);
-    private readonly Label _last = SettingsForm.Caption("", 9);
+    private readonly Label _title = Caption("准备检查更新", 12, true);
+    private readonly Label _detail = Caption("连接 GitHub 正式版…", 9);
+    private readonly Label _last = Caption("", 9);
     private readonly Label _icon = new() { TextAlign = ContentAlignment.MiddleCenter, Font = new("Segoe Fluent Icons", 19) };
-    private readonly Button _action = SettingsForm.MakeButton("检查更新", 0, true);
+    private readonly Button _action = new SettingsButton("检查更新", true);
     private readonly LinkLabel _refresh = new() { Text = "重新检查", AutoSize = true, Visible = false,
-        Location = new Point(399, 20), LinkBehavior = LinkBehavior.HoverUnderline, LinkColor = Color.FromArgb(21, 97, 204) };
+        Location = new Point(398, 20), LinkBehavior = LinkBehavior.HoverUnderline, LinkColor = Blue };
     private readonly ProgressBar _progress = new() { Maximum = 1000, AccessibleName = "下载进度" };
     private readonly CancellationTokenSource _lifetime = new();
     private UpdatePlan? _plan;
@@ -24,7 +25,7 @@ internal sealed class UpdatePage : Panel
     private bool _busy, _sent;
     private int _attempt;
 
-    private static readonly Color Blue = Color.FromArgb(21, 97, 204);
+    internal SettingSwitch AutoCheck { get; }
     internal string CurrentVersion => _service.CurrentVersion;
     internal Func<bool> HasUnsavedSettings { get; set; } = () => false;
     internal bool Checking => _busy;
@@ -39,19 +40,19 @@ internal sealed class UpdatePage : Panel
         _blocked = blocked;
         _handoff = handoff;
         _updateSucceeded = updateSucceeded;
-        Bounds = new Rectangle(24, 65, 480, 318);
-        var card = new Panel { Bounds = new Rectangle(0, 0, 480, 164), BackColor = Color.FromArgb(241, 247, 255) };
-        SettingsForm.RoundCorners(card, 11);
-        _icon.Bounds = new Rectangle(10, 11, 48, 42);
-        _title.Location = new Point(59, 17);
+        Bounds = new Rectangle(26, 65, ContentWidth, 320);
+        var card = new SettingsGroup { Bounds = new Rectangle(0, 0, ContentWidth, 172) };
+        _icon.Bounds = new Rectangle(12, 9, 38, 40);
+        _title.Location = new Point(51, 16);
         _detail.AutoSize = false;
-        _detail.SetBounds(60, 50, 407, 52);
-        _progress.SetBounds(63, 99, 394, 5);
-        _action.SetBounds(319, 114, 140, 35);
-        _action.Cursor = Cursors.Hand;
+        _detail.AutoEllipsis = true;
+        _detail.SetBounds(16, 54, ContentWidth - 32, 52);
+        _progress.SetBounds(18, 108, ContentWidth - 36, 5);
+        _action.SetBounds(ContentWidth - 141, 124, 124, 32);
         _action.Click += async (_, _) => await RunAsync();
-        var local = SettingsForm.Caption("当前版本  " + CurrentVersion, 9.5f, true);
-        local.Location = new Point(60, 122);
+        var local = Caption("当前版本  " + CurrentVersion, 9.5f);
+        local.ForeColor = Ink;
+        local.Location = new Point(16, 130);
         _refresh.LinkClicked += (_, _) =>
         {
             if (_busy || _stage != null) return;
@@ -60,26 +61,20 @@ internal sealed class UpdatePage : Panel
         };
         card.Controls.AddRange([_icon, _title, _detail, _progress, local, _action, _refresh]);
 
-        var heading = SettingsForm.Caption("自动检查更新", 10, true);
-        heading.Location = new Point(0, 182);
-        var help = SettingsForm.Caption("启动后及每 12 小时检查一次。开关立即生效。", 9);
-        help.Location = new Point(0, 209);
-        var check = new SettingsForm.Switch
+        var options = new SettingsGroup { Bounds = new Rectangle(0, 192, ContentWidth, RowHeight * 2) };
+        AutoCheck = Toggle(automatic);
+        Row(options, 0, "自动检查更新", "启动后及每 12 小时检查一次。此开关立即生效。", AutoCheck);
+        AutoCheck.Click += (_, _) =>
         {
-            Bounds = new Rectangle(432, 191, 48, 28), Checked = automatic,
-            AccessibleName = "自动检查更新", Cursor = Cursors.Hand
-        };
-        check.Click += (_, _) =>
-        {
-            try { toggle(check.Checked); }
+            try { toggle(AutoCheck.Checked); }
             catch
             {
-                check.Checked = !check.Checked;
+                AutoCheck.Checked = !AutoCheck.Checked;
                 MessageBox.Show(this, "无法保存设置，请检查数据目录权限。", "软件更新");
             }
         };
-        var line = new Panel { Bounds = new Rectangle(0, 247, 480, 1), BackColor = Color.FromArgb(231, 236, 243) };
-        _last.Location = new Point(0, 266);
+        var separator = new Panel { Bounds = new(16, RowHeight, ContentWidth - 32, 1), BackColor = Line };
+        _last.Location = new Point(14, 87);
         _last.Text = updateSucceeded switch
         {
             true => "已更新至 " + CurrentVersion,
@@ -88,7 +83,7 @@ internal sealed class UpdatePage : Panel
         };
         var notes = new LinkLabel
         {
-            Text = "版本记录  ↗", AutoSize = true, Location = new Point(398, 266),
+            Text = "版本记录  ↗", AutoSize = true, Location = new Point(398, 87),
             LinkColor = Blue, LinkBehavior = LinkBehavior.HoverUnderline
         };
         notes.LinkClicked += (_, _) =>
@@ -96,7 +91,8 @@ internal sealed class UpdatePage : Panel
             try { Process.Start(new ProcessStartInfo("https://github.com/GADCA/dsh-speakdive/releases") { UseShellExecute = true }); }
             catch { MessageBox.Show(this, "无法打开系统浏览器，请检查默认浏览器设置。", "版本记录"); }
         };
-        Controls.AddRange([card, heading, help, check, line, _last, notes]);
+        options.Controls.AddRange([separator, _last, notes]);
+        Controls.AddRange([card, options]);
     }
 
     // Repeated clicks from outside the page must never act as consent to install.
@@ -133,7 +129,7 @@ internal sealed class UpdatePage : Panel
             if (checking)
             {
                 _action.Text = "检查中…";
-                Status("\uE895", "正在检查更新", "正在连接 GitHub，核对正式版本。");
+                Status("\uE895", "正在检查更新", "正在连接 GitHub，核对最新正式版。");
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(50));
                 _plan = await _service.CheckAsync(timeout.Token);
@@ -142,7 +138,7 @@ internal sealed class UpdatePage : Panel
                 _last.Text = $"上次检查   {DateTime.Now:MM-dd HH:mm}" +
                     (_updateSucceeded == false ? "    ·    上次安装未完成" : "");
                 if (_plan == null && _updateSucceeded == true)
-                    Status("\uE73E", "更新成功", $"已安装 {CurrentVersion}，当前为最新正式版。", Color.FromArgb(11, 130, 101));
+                    Status("\uE73E", "更新成功", $"已安装 {CurrentVersion}，当前为最新正式版。", Color.FromArgb(24, 130, 97));
                 else if (_plan == null)
                     Status("\uE73E", "已是最新版本", "已与 GitHub 最新正式版核对。", Color.FromArgb(11, 130, 101));
                 else

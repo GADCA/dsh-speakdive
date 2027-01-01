@@ -69,11 +69,17 @@ powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 
 > 请在 Windows 上安装并验证 https://github.com/GADCA/dsh-speakdive 。先完整阅读仓库里的 `docs/INSTALL_FOR_AGENTS.md`，按步骤执行，并逐项报告验收结果和未完成项。
 
+## 自定义语音助手
+
+从托盘打开「设置」，按 **Ctrl+F** 搜索「唤醒」「停顿」「语速」等选项。数值可以直接输入，也可以用加减按钮微调。在「悬浮窗」里可以预览三档胶囊大小。按 **Ctrl+S** 一次保存多个页面的修改。详见[本机偏好与默认值](docs/SETUP.md#本机偏好与默认值)。
+
+![唤醒与识别设置](docs/images/settings-recognition.png)
+
 ## 检查更新
 
 从 1.3.3 起，托盘顶部显示**当前版本**。点击「检查更新」或「设置 → 软件更新」，即可查看可用版本、下载量、检查时间和安装结果。程序默认在启动约 20 秒后检查一次，此后每 12 小时检查。支持在这个页面关闭自动检查。只有点击「更新并重启」才会安装。
 
-![软件更新页面](docs/images/settings-update.png)
+![软件更新页面，使用示例数据](docs/images/settings-update.png)
 
 1.3.0 至 1.3.2 若点击更新无响应，请在托盘退出后直接双击安装目录内的 `dist\VoiceWake\VoiceWake.exe`，再点「检查更新」。旧版请先关闭设置窗口。
 
