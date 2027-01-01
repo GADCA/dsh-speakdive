@@ -384,10 +384,15 @@ internal sealed class SettingsForm : Form
     // Keep native CheckBox keyboard handling, focus and accessibility semantics.
     internal sealed class Switch : CheckBox
     {
+        internal Switch() => DoubleBuffered = true;
+
         protected override void OnPaint(PaintEventArgs e)
         {
             if (SystemInformation.HighContrast) { base.OnPaint(e); return; }
             var g = e.Graphics;
+            // The native checkbox can be opaque. Clear pixels outside the track
+            // when the same surface is reused after a tab or DPI change.
+            g.Clear(BackColor);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float inset = Height * 0.12f, d = Height - inset * 2, right = Width - inset - d;
             using var track = new GraphicsPath();

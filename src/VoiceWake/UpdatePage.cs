@@ -29,16 +29,16 @@ internal sealed class UpdatePage : Panel
     internal Func<bool> HasUnsavedSettings { get; set; } = () => false;
     internal bool Checking => _busy;
     internal event Action? ActivityChanged;
-    private readonly string? _result;
+    private readonly bool? _updateSucceeded;
 
     internal UpdatePage(UpdateService service, bool automatic, Action<bool> toggle, Action<string?> onCheck,
-        Func<string?> blocked, Action<string, string> handoff, string? result = null)
+        Func<string?> blocked, Action<string, string> handoff, bool? updateSucceeded = null)
     {
         _service = service;
         _onCheck = onCheck;
         _blocked = blocked;
         _handoff = handoff;
-        _result = result;
+        _updateSucceeded = updateSucceeded;
         Bounds = new Rectangle(24, 65, 480, 318);
         var card = new Panel { Bounds = new Rectangle(0, 0, 480, 164), BackColor = Color.FromArgb(241, 247, 255) };
         SettingsForm.RoundCorners(card, 11);
@@ -80,7 +80,12 @@ internal sealed class UpdatePage : Panel
         };
         var line = new Panel { Bounds = new Rectangle(0, 247, 480, 1), BackColor = Color.FromArgb(231, 236, 243) };
         _last.Location = new Point(0, 266);
-        _last.Text = result ?? "尚未检查";
+        _last.Text = updateSucceeded switch
+        {
+            true => "已更新至 " + CurrentVersion,
+            false => "上次安装未完成，仍在使用 " + CurrentVersion,
+            null => "尚未检查"
+        };
         var notes = new LinkLabel
         {
             Text = "版本记录  ↗", AutoSize = true, Location = new Point(398, 266),
@@ -134,8 +139,11 @@ internal sealed class UpdatePage : Panel
                 _plan = await _service.CheckAsync(timeout.Token);
                 token.ThrowIfCancellationRequested();
                 _onCheck(_plan?.Version);
-                _last.Text = $"上次检查   {DateTime.Now:MM-dd HH:mm}" + (_result == null ? "" : "    ·    " + _result);
-                if (_plan == null)
+                _last.Text = $"上次检查   {DateTime.Now:MM-dd HH:mm}" +
+                    (_updateSucceeded == false ? "    ·    上次安装未完成" : "");
+                if (_plan == null && _updateSucceeded == true)
+                    Status("\uE73E", "更新成功", $"已安装 {CurrentVersion}，当前为最新正式版。", Color.FromArgb(11, 130, 101));
+                else if (_plan == null)
                     Status("\uE73E", "已是最新版本", "已与 GitHub 最新正式版核对。", Color.FromArgb(11, 130, 101));
                 else
                     Status("\uE896", $"可用更新  {_plan.Version}",

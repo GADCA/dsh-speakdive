@@ -6,7 +6,7 @@ internal sealed partial class TrayContext
     private readonly ToolStripMenuItem _updatesItem = new("检查更新");
     private readonly System.Windows.Forms.Timer _autoCheck = new() { Interval = 20000 };
     private readonly CancellationTokenSource _shutdown = new();
-    private string? _updateResult;
+    private bool? _updateSucceeded;
     private readonly EventWaitHandle _showUpdates = new(false, EventResetMode.AutoReset, Program.UpdateEvent);
     private RegisteredWaitHandle? _updateListener;
     private bool _checking;
@@ -43,15 +43,20 @@ internal sealed partial class TrayContext
         if (!File.Exists(NoUpdateFlag)) _autoCheck.Start();
         if (args.Contains("--update-failed"))
         {
-            _updateResult = "上次安装未完成，请重新检查";
+            _updateSucceeded = false;
             _tray.ShowBalloonTip(7000, "更新未完成", "已尝试恢复旧版本。请重新检查更新或查看更新日志。", ToolTipIcon.Warning);
+            Ui(OpenUpdates);
         }
         else if (args.Contains("--updated") || args.Contains("--show-ready"))
         {
             if (args.Length == 4 && args[0] == "--updated")
             {
-                _updateResult = "已更新至 " + _updates.CurrentVersion;
-                Ui(() => UpdateInstaller.ConfirmStartup(args[3]));
+                _updateSucceeded = true;
+                Ui(() =>
+                {
+                    UpdateInstaller.ConfirmStartup(args[3]);
+                    OpenUpdates();
+                });
                 _ = Task.Delay(10000).ContinueWith(_ =>
                     UpdateInstaller.Discard(AppPaths.Root, Path.Combine(AppPaths.Root, "dist", args[3])));
             }
@@ -103,7 +108,7 @@ internal sealed partial class TrayContext
                 if (RestartBlocker() is string reason) throw new InvalidOperationException(reason);
                 UpdateInstaller.Handoff(stage, digest, _engine.UserPaused);
                 ExitApp();
-            }, _updateResult);
+            }, _updateSucceeded);
 
     private void ShutdownUpdates()
     {
