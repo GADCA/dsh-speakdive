@@ -243,6 +243,7 @@ internal sealed partial class TrayContext
                         preferLocalVoice: _settings.PreferLocalVoice);
                     _silentTurn = null;
                     _desk.Question = request.Text;
+                    _questionSentAt = Environment.TickCount64;
                     _poll.Interval = 80;
                     TaskChanged();
                     _overlay.ShowConversation(request.Text, "正在回答 · 可随时插话", true);

@@ -28,6 +28,8 @@ public sealed partial class VoiceEngine : IDisposable
 {
     public event Action<EngineState, string>? StateChanged;
     public event Action<string>? PartialText;
+    internal event Action<string>? ListeningHint;
+    internal event Action<string, string>? DraftReady;
     public event Action<string>? FinalText;
     public event Action<string>? Notice;
     /// <summary>Continuous conversation ended by a stop phrase. Retain the original event name for compatibility.</summary>
@@ -49,6 +51,11 @@ public sealed partial class VoiceEngine : IDisposable
     private readonly object _gate = new();
     private readonly List<float> _ring = new();
     private readonly List<float> _utt = new();
+    private UtteranceSegments _segments;
+    private int _lastVoiceSample, _finalAttempt;
+    private int _draftQuietRemaining;
+    private bool _canResume;
+    private string _hint = "";
     private int _sampleRate = 48000;
     private int _ringMax;
     private volatile float _inputLevel;
@@ -342,10 +349,19 @@ public sealed partial class VoiceEngine : IDisposable
             }
             if (_meetingWindow || boundary.HasValue && sr != _sampleRate) return;
             _sampleRate = sr;
+            // The rest of an over-limit sentence is NOT a new command. Discard
+            // it before KWS, pre-roll and hands-free onset until a real break.
+            // Manual input or a new conversation resets this guard via ClearInput.
+            if (_draftQuietRemaining > 0 && _state is EngineState.Listening or EngineState.Showing)
+            {
+                _draftQuietRemaining = rms > Math.Max(.008, _noiseFloor * 3) ? sr * 3 / 2 :
+                    Math.Max(0, _draftQuietRemaining - mono.Length);
+                return;
+            }
 
-            // adaptive noise floor: drops fast, rises slowly
-            // The assistant's own output is not evidence of a noisier environment.
-            if (!_duplexMode || !_ttsSpeaking)
+            // A whole paragraph of sustained speech must not train the ambient
+            // noise estimate upwards and turn a softer ending into "silence".
+            if (!_ttsSpeaking && _state is EngineState.Listening or EngineState.Showing)
             {
                 if (rms < _noiseFloor) _noiseFloor = rms;
                 else _noiseFloor += (rms - _noiseFloor) * 0.002;
@@ -375,21 +391,34 @@ public sealed partial class VoiceEngine : IDisposable
                 }
                 FeedKws(mono, sr);
             }
-            else if (_state == EngineState.Woken)
+            else if (_state == EngineState.Woken || _state == EngineState.Recognizing && _canResume)
             {
                 _inputLevel = UtterancePolicy.InputLevel(rms);
+                if (_state == EngineState.Recognizing &&
+                    (_utt.Count - _lastVoiceSample > sr * 12 || ElapsedMs(DateTime.UtcNow) >= _s.Vad.LimitMs(_fastEyeMode)))
+                {
+                    _canResume = false;
+                    return;
+                }
                 _utt.AddRange(mono);
                 // Check every capture block, not just the block that happens to coincide
                 // with a timer tick. Short answers such as “好” can otherwise disappear.
                 if (rms > Math.Max(0.008, _noiseFloor * 3))
                 {
                     _lastSpeechAt = DateTime.UtcNow;
+                    _lastVoiceSample = _utt.Count;
                     if (_speechStartedAt == default) _speechStartedAt = _lastSpeechAt;
+                    if (_state == EngineState.Recognizing) ResumeInput();
+                    if (_hint == "可以接着说") SetListeningHint("");
                 }
-                else if (!_includesWake && _speechStartedAt == default && _utt.Count > sr / 2)
+                else if (_speechStartedAt == default)
                 {
-                    // Indefinite follow-up must use bounded memory while waiting.
-                    _utt.RemoveRange(0, _utt.Count - sr / 4);
+                    // A long first-speech timeout must not turn the wake word
+                    // and tens of seconds of silence into an ASR segment.
+                    // Preserve KWS pre-roll plus the newest 250 ms for onset.
+                    int prefix = _includesWake ? sr * 3 : 0;
+                    if (_utt.Count > prefix + sr / 2)
+                        _utt.RemoveRange(prefix, _utt.Count - prefix - sr / 4);
                 }
             }
         }
@@ -420,6 +449,7 @@ public sealed partial class VoiceEngine : IDisposable
         _duplexInput = true;
         _interruptedText = playbackOrTail ? _reference!.PlayedText : "";
         _utt.AddRange(onset);
+        _lastVoiceSample = _utt.Count;
         _speechStartedAt = _wakeAt;
         _inputLevel = UtterancePolicy.InputLevel(rms);
         PrewarmAsr();
@@ -461,6 +491,11 @@ public sealed partial class VoiceEngine : IDisposable
     private void ClearInput()
     {
         _listeningGeneration++;
+        _segments = default;
+        _lastVoiceSample = 0;
+        _draftQuietRemaining = 0;
+        _canResume = false;
+        _hint = "";
         _duplex.Reset();
         _deferPlaybackUntil = null;
         _duplexInput = false;
@@ -490,7 +525,7 @@ public sealed partial class VoiceEngine : IDisposable
         _followUpWaitMs = waitMs;
         _wakeAt = _lastSpeechAt = now;
         if (audio != null) _utt.AddRange(audio);
-        if (immediateAnswer) _speechStartedAt = now;
+        if (immediateAnswer) { _speechStartedAt = now; _lastVoiceSample = _utt.Count; }
         ResetKws();
     }
 
@@ -620,23 +655,63 @@ public sealed partial class VoiceEngine : IDisposable
             return;
         }
 
-        double duration = (now - _speechStartedAt).TotalMilliseconds;
+        double duration = ElapsedMs(now);
         double silence = (now - _lastSpeechAt).TotalMilliseconds;
-        int endpoint = UtterancePolicy.EndpointMs(vad, _fastEyeMode, _duplexMode,
-            _lastPartialTextAt >= _lastSpeechAt ? _lastPartialText : "");
+        int limit = vad.LimitMs(_fastEyeMode);
+        bool fresh = _lastPartialTextAt >= _lastSpeechAt;
+        int endpoint = Endpoint(fresh ? _lastPartialText : "");
+        // Give a late punctuation probe a short chance to spot an unfinished
+        // clause. Never extend the configured cap waiting for the model.
+        if (!fresh && _partialBusy != 0) endpoint += 350;
 
-        if (silence >= endpoint || duration >= (_fastEyeMode ? vad.FastEyeMaxUtteranceMs : vad.MaxUtteranceMs))
+        if (silence >= endpoint || duration >= limit)
         {
-            Log.Info($"end of utterance: silence={silence:0}ms dur={duration:0}ms endpoint={endpoint}ms");
-            FinishUtterance();
+            bool capped = duration >= limit && silence < endpoint;
+            Log.Info($"end of utterance: silence={silence:0}ms dur={duration:0}ms endpoint={endpoint}ms reason={(capped ? "limit" : "pause")}");
+            FinishUtterance(capped);
             return;
         }
+        SetListeningHint(limit - duration <= 10000 ? $"还可说 {Math.Ceiling((limit - duration) / 1000)} 秒" :
+            silence >= 850 && endpoint >= 2000 ? "可以接着说" : "");
 
-        // Probe once just after speech stops so a complete sentence can use EarlySilenceMs.
-        bool partialDue = (now - _lastPartial).TotalMilliseconds >= (duration < 3000 ? 700 : 1000);
+        // A long thinking pause has no new words to decode.
+        bool partialDue = !fresh && (now - _lastPartial).TotalMilliseconds >= (duration < 3000 ? 700 : 1050);
         bool silenceProbe = silence >= 130 && _lastPartialRequestedAt < _lastSpeechAt;
         if (_asrReady && (partialDue || silenceProbe) && _utt.Count >= _sampleRate / 3)
             TryPartial(now);
+    }
+
+    private double ElapsedMs(DateTime now) => (now - _speechStartedAt).TotalMilliseconds;
+
+    private int Endpoint(string text) => UtterancePolicy.EndpointMs(_s.Vad, _fastEyeMode, _duplexMode, text,
+        (_lastSpeechAt - _speechStartedAt).TotalMilliseconds);
+
+    private void SetListeningHint(string text)
+    {
+        if (text == _hint) return;
+        _hint = text;
+        ListeningHint?.Invoke(text);
+    }
+
+    private void ResumeInput()
+    {
+        // Keep the same turn, onset, pre-roll and limit. Supersede just the
+        // in-flight final decode so it cannot publish after the next pause.
+        _finalAttempt++;
+        _canResume = false;
+        _state = EngineState.Woken;
+        _hint = "";
+        RaiseState(EngineState.Woken, "继续收音");
+        if (_lastPartialText.Length != 0) PartialText?.Invoke(_lastPartialText);
+    }
+
+    private float[] SnapshotAudio()
+    {
+        // Do not waste ASR work on e.g. ten seconds of "let me think" silence.
+        int length = _lastVoiceSample > 0 ? Math.Min(_utt.Count, _lastVoiceSample + _sampleRate / 3) : _utt.Count;
+        float[] snapshot = new float[length];
+        _utt.CopyTo(0, snapshot, 0, length);
+        return snapshot;
     }
 
     private bool IsCurrent(long generation, EngineState expected)
@@ -649,7 +724,8 @@ public sealed partial class VoiceEngine : IDisposable
     {
         if (Interlocked.CompareExchange(ref _partialBusy, 1, 0) != 0) return;
         _lastPartialRequestedAt = _lastPartial = capturedAt;
-        var snapshot = _utt.ToArray();
+        var snapshot = SnapshotAudio();
+        var segments = _segments;
         int sr = _sampleRate;
         long generation = _listeningGeneration;
         bool includesWake = _includesWake;
@@ -659,19 +735,27 @@ public sealed partial class VoiceEngine : IDisposable
             try
             {
                 await _asrLock.WaitAsync();
-                string text;
+                UtteranceSegments.Snapshot decoded;
                 try
                 {
                     if (!_asrReady || !IsCurrent(generation, EngineState.Woken)) return;
-                    text = TranscribeUnlocked(snapshot, sr);
+                    decoded = segments.Decode(snapshot, sr, (samples, rate) =>
+                        IsCurrent(generation, EngineState.Woken) ? TranscribeUnlocked(samples, rate) : "");
                 }
                 finally { _asrLock.Release(); }
 
-                string clean = UtterancePolicy.Command(text, includesWake, _s.WakeWord);
+                if (decoded.Missing) return;
+                string clean = UtterancePolicy.Command(decoded.Text, includesWake, _s.WakeWord);
                 if (clean.Length == 0) return;
                 lock (_gate)
                 {
                     if (!IsCurrent(generation, EngineState.Woken)) return;
+                    if (decoded.Consumed > 0)
+                    {
+                        _segments = decoded.Stable;
+                        _utt.RemoveRange(0, decoded.Consumed);
+                        _lastVoiceSample -= decoded.Consumed;
+                    }
                     // A partial may be displayed while the speaker continues, but only
                     // a snapshot covering the newest speech can shorten the silence.
                     _lastPartialText = clean;
@@ -684,30 +768,37 @@ public sealed partial class VoiceEngine : IDisposable
         });
     }
 
-    private void FinishUtterance()
+    private void FinishUtterance(bool capped)
     {
         long generation = _listeningGeneration;
+        int attempt = ++_finalAttempt;
+        var segments = _segments;
+        _canResume = !capped;
         _state = EngineState.Recognizing;
         _inputLevel = 0;
-        float[] snapshot = _utt.ToArray();
+        float[] snapshot = SnapshotAudio();
         int sr = _sampleRate;
+        bool Current()
+        {
+            lock (_gate) return attempt == _finalAttempt && IsCurrent(generation, EngineState.Recognizing);
+        }
         LastSpeechEndUtcMs = new DateTimeOffset(_lastSpeechAt).ToUnixTimeMilliseconds();
         LastUtteranceFinishedUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         RaiseState(EngineState.Recognizing, "正在识别…");
         Log.Info($"recognizing {snapshot.Length / (double)sr:0.0}s of audio");
         _ = Task.Run(async () =>
         {
-            string text;
+            UtteranceSegments.Snapshot decoded;
             try
             {
                 await _asrLock.WaitAsync();
                 try
                 {
-                    if (!IsCurrent(generation, EngineState.Recognizing)) return;
+                    if (!Current()) return;
                     EnsureAsr();
                     if (!_asrReady) throw new InvalidOperationException("ASR model unavailable");
-                    if (!IsCurrent(generation, EngineState.Recognizing)) return;
-                    text = TranscribeUnlocked(snapshot, sr);
+                    decoded = segments.Decode(snapshot, sr, (samples, rate) =>
+                        Current() ? TranscribeUnlocked(samples, rate) : "");
                 }
                 finally { _asrLock.Release(); }
             }
@@ -716,14 +807,56 @@ public sealed partial class VoiceEngine : IDisposable
                 Log.Error("final asr failed: " + ex);
                 lock (_gate)
                 {
-                    if (IsCurrent(generation, EngineState.Recognizing))
+                    if (Current())
                         CancelUtterance("语音识别失败，请检查本地模型");
                 }
                 return;
             }
 
-            lock (_gate) AcceptTranscript(generation, text);
+            lock (_gate)
+            {
+                if (!Current()) return;
+                _canResume = false;
+                CompleteDecode(generation, decoded, capped, DateTime.UtcNow);
+            }
         });
+    }
+
+    private void CompleteDecode(long generation, UtteranceSegments.Snapshot decoded, bool capped, DateTime now)
+    {
+        if (!IsCurrent(generation, EngineState.Recognizing)) return;
+        string clean = UtterancePolicy.Command(decoded.Text, _includesWake, _s.WakeWord);
+        if (decoded.Missing || capped || clean.Length > 4096)
+        {
+            // A hard cut may have lost a trailing negation or correction. Keep
+            // a readable local draft, never route the fragment as an action.
+            var reason = decoded.Missing ? "有一段没听清" : capped ? "本次收音已达上限" : "这段话太长";
+            if (clean.Length == 0)
+            {
+                CancelUtterance(reason + "，请再说一次");
+                _draftQuietRemaining = _sampleRate * 3 / 2;
+                return;
+            }
+            ClearInput();
+            _draftQuietRemaining = _sampleRate * 3 / 2;
+            ResetKws();
+            _state = EngineState.Showing;
+            _showAt = now;
+            DraftReady?.Invoke(clean, reason);
+            RaiseState(EngineState.Showing, reason);
+            return;
+        }
+        // A cold recognizer can miss the partial probe. Re-evaluate the final
+        // sentence once before treating a hesitation as a completed command.
+        if (clean.Length != 0 && (now - _lastSpeechAt).TotalMilliseconds < Endpoint(clean) &&
+            ElapsedMs(now) < _s.Vad.LimitMs(_fastEyeMode))
+        {
+            _lastPartialText = clean;
+            _lastPartialTextAt = now;
+            ResumeInput();
+            return;
+        }
+        AcceptTranscript(generation, decoded.Text);
     }
 
     private void AcceptTranscript(long generation, string text)
@@ -779,6 +912,8 @@ public sealed partial class VoiceEngine : IDisposable
         _interruptedText = "";
         _followUpWaitMs = 0;
         _utt.Clear();
+        _segments = default;
+        _lastVoiceSample = 0;
         _state = EngineState.Showing;
         _showAt = DateTime.UtcNow;
         FinalText?.Invoke(clean);

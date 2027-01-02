@@ -55,17 +55,22 @@ public sealed class AsrSettings
 
 public sealed class VadSettings
 {
-    public int SilenceMs { get; set; } = 1100;
-    /// <summary>When a streaming partial already ends in sentence punctuation, end sooner after this silence.</summary>
+    internal const int MinLimitSeconds = 15, MaxLimitSeconds = 300;
+    private const int DefaultLimitMs = 120_000;
+    public int SilenceMs { get; set; } = 1300;
+    /// <summary>Allow earlier submission of a complete short utterance. Zero disables this shortcut.</summary>
     public int EarlySilenceMs { get; set; } = 700;
-    public int MaxUtteranceMs { get; set; } = 20000;
+    public int MaxUtteranceMs { get; set; } = DefaultLimitMs;
     public int NoSpeechTimeoutMs { get; set; } = 5000;
     public int MinSpeechMs { get; set; } = 150;
     // Fast eye mode: allow natural pauses during a continuous command session.
     public int FastEyeSilenceMs { get; set; } = 1800;
     public int FastEyeEarlySilenceMs { get; set; } = 1300;
-    public int FastEyeMaxUtteranceMs { get; set; } = 45000;
+    public int FastEyeMaxUtteranceMs { get; set; } = DefaultLimitMs;
     public int FastEyeNoSpeechTimeoutMs { get; set; } = 15000;
+
+    internal int LimitMs(bool continuous) => Math.Clamp(continuous ? FastEyeMaxUtteranceMs : MaxUtteranceMs,
+        MinLimitSeconds * 1000, MaxLimitSeconds * 1000);
 }
 
 public sealed class AppSettings
@@ -161,6 +166,19 @@ public sealed class AppSettings
     private static AppSettings ReadSettings(bool includeLocal)
     {
         var source = ReadObject(Path.Combine(AppPaths.Root, "config", "settings.json"));
+        // Incremental updates keep config/settings.json. Omit old shipped values
+        // before merging, so even a matching override in settings.local.json wins.
+        if (source["vad"] is JsonObject vad)
+        {
+            void OmitLegacyDefault(string key, int previous)
+            {
+                if (vad[key] is JsonValue node && node.TryGetValue<int>(out var ms) && ms == previous)
+                    vad.Remove(key);
+            }
+            OmitLegacyDefault("maxUtteranceMs", 20_000);
+            OmitLegacyDefault("fastEyeMaxUtteranceMs", 45_000);
+            OmitLegacyDefault("silenceMs", 1100);
+        }
         if (includeLocal) Merge(source, ReadObject(LocalFile));
         var result = source.Deserialize<AppSettings>(JsonOpts);
         if (result?.Kws == null || result.Vad == null || result.Asr == null)
@@ -222,6 +240,8 @@ public sealed class AppSettings
         Set("ttsRate", s => s.TtsRate, v => TtsRate = v);
         Set("silenceMs", s => s.Vad.SilenceMs, v => Vad.SilenceMs = v, "vad");
         Set("earlySilenceMs", s => s.Vad.EarlySilenceMs, v => Vad.EarlySilenceMs = v, "vad");
+        Set("maxUtteranceMs", s => s.Vad.MaxUtteranceMs, v => Vad.MaxUtteranceMs = v, "vad");
+        Set("fastEyeMaxUtteranceMs", s => s.Vad.FastEyeMaxUtteranceMs, v => Vad.FastEyeMaxUtteranceMs = v, "vad");
         Set("noSpeechTimeoutMs", s => s.Vad.NoSpeechTimeoutMs, v => Vad.NoSpeechTimeoutMs = v, "vad");
         Set("threshold", s => s.Kws.Threshold, v => Kws.Threshold = v, "kws");
         if (apply.Count == 0) return;

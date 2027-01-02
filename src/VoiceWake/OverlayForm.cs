@@ -145,10 +145,19 @@ internal sealed class OverlayForm : Form
         PresentCaption();
     }
 
-    private string ListeningLabel => Continuous && !Duplex ? "连续聆听" : "正在听";
+    private string _listeningHint = "";
+    private string ListeningLabel => _listeningHint.Length > 0 ? _listeningHint : Continuous && !Duplex ? "连续聆听" : "正在听";
+
+    internal void ShowListeningHint(string hint)
+    {
+        if (_content.State != CapsuleState.Listen || _hiding || _content.PinnedReply) return;
+        _listeningHint = hint;
+        UpdateContent(_content with { Caption = ListeningLabel });
+    }
 
     private void StartListening(bool followUp)
     {
+        _listeningHint = "";
         _transcript = "";
         Array.Clear(_levels);
         _level = 0;

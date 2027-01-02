@@ -19,6 +19,36 @@ internal static class UpdateUiSelfTest
         }
     }
 
+    private static void CheckRecordingLimits(DirectoryInfo folder)
+    {
+        Environment.SetEnvironmentVariable("VOICEWAKE_ROOT", folder.FullName);
+        AppPaths.FindRoot();
+        string config = Path.Combine(folder.CreateSubdirectory("config").FullName, "settings.json");
+        string local = Path.Combine(folder.CreateSubdirectory("data").FullName, "settings.local.json");
+        const string shipped = """{"vad":{"maxUtteranceMs":20000,"fastEyeMaxUtteranceMs":45000,"silenceMs":1100}}""";
+        File.WriteAllText(config, shipped);
+        void Verify(int ordinary, int continuous, int pause = 1300)
+        {
+            var vad = AppSettings.Load().Vad;
+            if (vad.LimitMs(false) != ordinary || vad.LimitMs(true) != continuous || vad.SilenceMs != pause)
+                throw new InvalidOperationException("Unexpected recording limits after loading preferences");
+        }
+        Verify(120000, 120000);
+        if (File.Exists(local) || File.ReadAllText(config) != shipped)
+            throw new InvalidOperationException("Loading the legacy defaults modified the installation");
+        File.WriteAllText(local, shipped);
+        Verify(20000, 45000, 1100);
+        File.WriteAllText(local, """{"vad":{"maxUtteranceMs":75000}}""");
+        Verify(75000, 120000);
+        File.WriteAllText(config, """{"vad":{"maxUtteranceMs":90000,"fastEyeMaxUtteranceMs":65000,"silenceMs":950}}""");
+        Verify(75000, 65000, 950);
+        File.WriteAllText(local, "{}");
+        Verify(90000, 65000, 950);
+        File.WriteAllText(local, """{"vad":{"maxUtteranceMs":-1,"fastEyeMaxUtteranceMs":2147483647}}""");
+        Verify(15000, 300000, 950);
+        Console.WriteLine("Recording settings: legacy defaults, local overrides, mode-specific values and bounds passed.");
+    }
+
     private sealed class Releases : HttpMessageHandler
     {
         internal int Requests;
@@ -50,6 +80,7 @@ internal static class UpdateUiSelfTest
         var previousRoot = Environment.GetEnvironmentVariable("VOICEWAKE_ROOT");
         try
         {
+            CheckRecordingLimits(root.CreateSubdirectory("limits"));
             Environment.SetEnvironmentVariable("VOICEWAKE_ROOT", root.FullName);
             AppPaths.FindRoot();
             TrayContext.RunConversationUiSelfTest(root);
@@ -142,7 +173,43 @@ internal static class UpdateUiSelfTest
                 throw new InvalidOperationException("An out-of-range threshold must not be silently clamped and saved");
             threshold.CancelInvalidInput();
             VerifyDraft(false);
+            query.Text = "截断";
+            if (results.Items.Count != 1) throw new InvalidOperationException("Missing recording limit search result");
+            search.Choose();
+            var limit = (SettingNumber)Editor("单次收音上限（秒）");
+            if (!limit.Visible || !limit.ContainsFocus || limit.Value != 120)
+                throw new InvalidOperationException("Recording limit search did not reach the 120 s setting");
+            var seconds = Descendants(limit).OfType<TextBox>().Single();
+            foreach (string invalid in new[] { "14", "301" })
+            {
+                seconds.Text = invalid;
+                save.PerformClick();
+                if (!limit.InvalidInput || !limit.Visible || AppSettings.Load().Vad.LimitMs(false) != 120000)
+                    throw new InvalidOperationException("An invalid recording limit was accepted");
+                limit.CancelInvalidInput();
+            }
+            foreach (int duration in new[] { 15, 300, 120 })
+            {
+                seconds.Text = duration.ToString();
+                save.PerformClick();
+                foreach (var vad in new[] { preferences.Vad, AppSettings.Load().Vad })
+                    if (vad.LimitMs(false) != duration * 1000 || vad.LimitMs(true) != duration * 1000)
+                        throw new InvalidOperationException("Failed to update recording limits in both modes");
+            }
+            VerifyDraft(false);
+            var pause = (SettingNumber)Editor("说话停顿（毫秒）");
             var early = (SettingNumber)Editor("句末停顿（毫秒）");
+            if (pause.Value != 1300 || early.Value != 700)
+                throw new InvalidOperationException("Expected separate normal and quick pause defaults");
+            pause.Value = 900;
+            early.Value = 0;
+            save.PerformClick();
+            if (AppSettings.Load().Vad is not { SilenceMs: 900, EarlySilenceMs: 0 })
+                throw new InvalidOperationException("A short custom pause or disabled quick pause was lost");
+            pause.Value = 1300;
+            early.Value = 700;
+            save.PerformClick();
+            VerifyDraft(false);
             decimal originalEarly = early.Value;
             early.Value = 1500;
             Visit("悬浮窗", "减少动效");

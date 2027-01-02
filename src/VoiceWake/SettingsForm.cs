@@ -14,7 +14,7 @@ internal sealed class SettingsForm : Form
     private readonly LinkLabel _version = new();
     private readonly Label _status = Caption("", 8.7f);
     private readonly SettingSwitch _followUp, _copy, _reduce, _followScreen, _cue, _mute, _speech, _localVoice;
-    private readonly SettingNumber _wait, _initialWait, _silence, _early, _threshold, _rate;
+    private readonly SettingNumber _wait, _initialWait, _limit, _silence, _early, _threshold, _rate;
     private readonly VoicePicker _voice;
     private readonly SettingSwitch _duplex, _streamSpeech, _noiseGuard;
     private readonly SettingSwitch _windowActions;
@@ -137,12 +137,15 @@ internal sealed class SettingsForm : Form
         _voice.Enabled = _rate.Enabled = _streamSpeech.Enabled = _localVoice.Enabled = _speech.Checked;
 
         var recognition = Page("唤醒与识别", "\uE720", out _);
-        var wake = Group(recognition, "唤醒", 0);
+        var wake = new SettingsGroup { Bounds = new(26, 61, ContentWidth, RowHeight * 2) };
+        var pauses = new SettingsGroup { Bounds = new(26, 205, ContentWidth, RowHeight * 3) };
+        recognition.Controls.AddRange([wake, pauses]);
         _initialWait = Number(wake, 0, "首次等待时间", "唤醒后，留给你开始说话的时间。", settings.Vad.NoSpeechTimeoutMs / 1000m, .5m, 60, .5m, 1, "秒");
         _threshold = Number(wake, 1, "唤醒阈值", "越低越灵敏，也越容易误唤醒。重启助手后生效。", (decimal)settings.Kws.Threshold, .01m, 1, .01m, 2, "");
-        var pauses = Group(recognition, "结束收音", 1);
-        _silence = Number(pauses, 0, "说话停顿", "普通模式下，停顿达到这个时长就结束收音。", settings.Vad.SilenceMs, 200, 5000, 50, 0, "毫秒");
-        _early = Number(pauses, 1, "句末停顿", "识别到完整句子后提前结束收音。设为 0 关闭。", settings.Vad.EarlySilenceMs, 0, 5000, 50, 0, "毫秒");
+        _limit = Number(pauses, 0, "单次收音上限", "从开口计时，调整后对所有对话模式生效。", settings.Vad.LimitMs(false) / 1000m,
+            VadSettings.MinLimitSeconds, VadSettings.MaxLimitSeconds, 15, 0, "秒", "说话时间 时长 长句 长语音 截断 录音 限制 最长");
+        _silence = Number(pauses, 1, "说话停顿", "说长句或列举多项内容时，会自动多等一会儿。", settings.Vad.SilenceMs, 200, 5000, 50, 0, "毫秒");
+        _early = Number(pauses, 2, "句末停顿", "简短问题说完后可以更快回答。设为 0 关闭。", settings.Vad.EarlySilenceMs, 0, 5000, 50, 0, "毫秒");
 
         var desktop = Page("电脑操作", "\uE8A7", out _);
         var windows = new SettingsGroup { Bounds = new(26, 61, ContentWidth, RowHeight) };
@@ -339,10 +342,10 @@ internal sealed class SettingsForm : Form
     }
 
     private SettingNumber Number(Panel group, int index, string title, string hint, decimal value,
-        decimal min, decimal max, decimal step, int digits, string unit)
+        decimal min, decimal max, decimal step, int digits, string unit, string aliases = "")
     {
         var field = new SettingNumber(value, min, max, step, digits, unit);
-        AddRow(group, index, title, hint, field, unit);
+        AddRow(group, index, title, hint, field, unit, aliases);
         return field;
     }
 
@@ -511,6 +514,10 @@ internal sealed class SettingsForm : Form
             _shortcuts.FocusError();
             return;
         }
+        // Old configurations may deliberately use different continuous and normal limits.
+        // Keep both raw values until this particular control changes.
+        int limitMs = (int)(_limit.Value * 1000);
+        bool changeLimit = limitMs != _settings.Vad.LimitMs(false);
         var edited = new AppSettings
         {
             FollowUpAlways = _followUp.Checked, FollowUpWaitMs = (int)(_wait.Value * 1000),
@@ -524,7 +531,9 @@ internal sealed class SettingsForm : Form
             Vad = new VadSettings
             {
                 NoSpeechTimeoutMs = (int)(_initialWait.Value * 1000), SilenceMs = (int)_silence.Value,
-                EarlySilenceMs = (int)_early.Value
+                EarlySilenceMs = (int)_early.Value,
+                MaxUtteranceMs = changeLimit ? limitMs : _settings.Vad.MaxUtteranceMs,
+                FastEyeMaxUtteranceMs = changeLimit ? limitMs : _settings.Vad.FastEyeMaxUtteranceMs
             },
             Kws = new KwsSettings { Threshold = (float)_threshold.Value }
         };

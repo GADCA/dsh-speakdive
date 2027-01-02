@@ -161,6 +161,7 @@ internal sealed partial class TrayContext
         CheckPlaybackUi();
         CheckWindowUi(instanceId);
         CheckLookupUi(instanceId);
+        CheckLongSpeechUi(dialogue);
         CheckNotebook(dialogue, instanceId);
     }
 }

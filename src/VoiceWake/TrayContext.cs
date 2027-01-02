@@ -119,6 +119,8 @@ internal sealed partial class TrayContext : ApplicationContext
 
         _engine.StateChanged += (st, detail) => InputUi(() => OnStateChanged(st, detail));
         _engine.PartialText += text => InputUi(() => _overlay.ShowPartial(text));
+        _engine.ListeningHint += text => InputUi(() => _overlay.ShowListeningHint(text));
+        _engine.DraftReady += (text, reason) => InputUi(() => ShowInputDraft(text, reason));
         _engine.FinalText += text =>
         {
             bool handsFree = _engine.LastInputHandsFree;
@@ -174,6 +176,12 @@ internal sealed partial class TrayContext : ApplicationContext
         switch (st)
         {
             case EngineState.Woken:
+                if (waitingForRequest && detail == "继续收音")
+                {
+                    _overlay.ShowListening(_settings.WakeWord);
+                    break;
+                }
+                CaptureContinuation();
                 _spokenFocus = _settings.WindowActionsEnabled && !_overlay.Offscreen ? DesktopWindows.Foreground : null;
                 _previewing = false;
                 ++_previewId;
@@ -276,6 +284,7 @@ internal sealed partial class TrayContext : ApplicationContext
     // The user's voice owns the foreground. Never send a desktop cancellation on a wake.
     private void InterruptVoice()
     {
+        _continuation = null;
         _taskCountReply = null;
         _memoryAnswer = null;
         _awaitResume = null;
@@ -338,6 +347,7 @@ internal sealed partial class TrayContext : ApplicationContext
         if (HandleMemory(text)) { _weather.Reset(); return; }
         var route = ConversationDesk.Route(text, _desk.Proposal != null, DateTime.Now, _desk.Busy || _desk.Waiting > 0);
         if (_desk.Active && HandleStreamControl(route, text)) return;
+        string? joined = JoinPendingQuestion(route, handsFree);
         InterruptVoice();
         if (!route.ReplyToTask && (route.Intent is VoiceIntent.Ask or VoiceIntent.Suggest) &&
             WindowCommands.Parse(route.Text, _settings.WindowShortcuts) is { } window &&
@@ -349,7 +359,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _lastWindow = null;
         if (_settings.CopyTranscript)
         {
-            try { Clipboard.SetText(text); } catch (Exception) { Log.Warn("clipboard unavailable"); }
+            try { Clipboard.SetText(joined ?? text); } catch (Exception) { Log.Warn("clipboard unavailable"); }
         }
         if (route.Intent == VoiceIntent.Begin) { StartChat(); return; }
         if (!route.ReplyToTask && (route.Intent is VoiceIntent.Ask or VoiceIntent.Suggest or VoiceIntent.End or VoiceIntent.Decline ||
@@ -374,7 +384,7 @@ internal sealed partial class TrayContext : ApplicationContext
             route.Intent is VoiceIntent.Quiet or VoiceIntent.Resume or VoiceIntent.Confirm or VoiceIntent.Status or VoiceIntent.Count or VoiceIntent.Revise or VoiceIntent.Result or VoiceIntent.StopWork or VoiceIntent.ClearQueue)
         {
             _sideTurn = true;
-            RouteSpeech(route);
+            RouteSpeech(joined == null ? route : route with { Text = joined });
             return;
         }
         SubmitBackground(text);

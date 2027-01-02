@@ -19,14 +19,14 @@
     "numThreads": 2
   },
   "vad": {
-    "silenceMs": 1100,
+    "silenceMs": 1300,
     "earlySilenceMs": 700,
-    "maxUtteranceMs": 20000,
+    "maxUtteranceMs": 120000,
     "noSpeechTimeoutMs": 5000,
     "minSpeechMs": 150,
     "fastEyeSilenceMs": 1800,
     "fastEyeEarlySilenceMs": 1300,
-    "fastEyeMaxUtteranceMs": 45000,
+    "fastEyeMaxUtteranceMs": 120000,
     "fastEyeNoSpeechTimeoutMs": 15000
   },
   "yieldToOtherMicApps": false,

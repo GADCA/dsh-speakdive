@@ -153,45 +153,14 @@ public sealed partial class VoiceEngine
         engine._state = EngineState.Recognizing;
         engine.AcceptTranscript(engine.ListeningGeneration, "好的，停止吧");
         check("continuous stop stays local", notice == "已结束连续对话" && !engine.FastEyeMode && delivered.Count == 2);
+        CheckLongSpeech(check);
         CheckDuplexLogic(check);
     }
 
     // Synthetic microphone and render buffers only. No driver, microphone, TTS or model.
     private static void CheckDuplexLogic(Action<string, bool> check)
     {
-        var vad = new VadSettings { SilenceMs = 1100, EarlySilenceMs = 480 };
-        foreach (var fragment in new[]
-        {
-            "然后", "可以查一下那个……", "让我想想。", "还有，", "第一、", "如果", "呃", "就是", "等我想想",
-            "我想让你", "那个，我想问一下。", "请先把这份报告", "能不能帮我把这个", "我有三个要求",
-            "第一点是", "第二个问题", "还有，第三项。", "要带苹果、香蕉、", "需要以下几点：", "等我想一下",
-            "如果明天下雨的话", "嗯，因为我昨天忘了", "虽然这个文件能打开。", "一方面工作比较忙", "我先说下，所以"
-        })
-            check("duplex holds a hesitation: " + fragment, UtterancePolicy.EndpointMs(vad, false, true, fragment) == 3000);
-        foreach (var complete in new[]
-        {
-            "现在几点", "现在几点了", "请问今天星期几", "这件事怎么办", "还需要多久", "你知道为什么吗",
-            "如果明天下雨怎么办", "如果明天下雨，我们打车。", "如果下雨就打车。", "因为下雨所以取消。", "第三个问题解决了吗",
-            "请把这份报告发给我。", "帮我选这个。", "然后呢", "等一下！", "取消。"
-        })
-            check("duplex accepts a completed phrase: " + complete, UtterancePolicy.EndpointMs(vad, false, true, complete) == 480);
-        foreach (var neutral in new[] { "好", "停", "继续", "结束聊天", "我还在说", "你知道吗，", "我选第一个", "这个问题怎么样解决" })
-            check("duplex keeps ordinary waiting time: " + neutral, UtterancePolicy.EndpointMs(vad, false, true, neutral) == 1100);
-        check("ordinary and continuous retain their own pause rules",
-            UtterancePolicy.EndpointMs(vad, false, false, "然后") == vad.SilenceMs &&
-            UtterancePolicy.EndpointMs(vad, true, false, "然后") == vad.FastEyeSilenceMs &&
-            UtterancePolicy.EndpointMs(vad, false, false, "现在几点") == vad.SilenceMs &&
-            UtterancePolicy.EndpointMs(vad, true, false, "我想让你。") == vad.FastEyeEarlySilenceMs);
-        check("a complete question respects user early silence",
-            UtterancePolicy.EndpointMs(vad, false, true, "如果下雨，怎么办？") == 480 &&
-            UtterancePolicy.EndpointMs(vad, false, true, "然后？") == 480);
-        check("no fresh ASR does not extend the turn", UtterancePolicy.EndpointMs(vad, false, true, "") == 1100);
-        vad.EarlySilenceMs = 0;
-        vad.SilenceMs = 4000;
-        check("duplex preserves long custom pauses and disabled early silence",
-            UtterancePolicy.EndpointMs(vad, false, true, "等我想想") == 4000 &&
-            UtterancePolicy.EndpointMs(vad, false, true, "在吗？") == 4000 &&
-            UtterancePolicy.EndpointMs(vad, false, true, "现在几点") == 4000);
+        UtterancePolicySelfTest.Run((ok, label) => check(label, ok));
         static float[] Tone(int rate, int ms, double hz, double gain = .08, int startMs = 0) =>
             Enumerable.Range(0, rate * ms / 1000).Select(i =>
             {
