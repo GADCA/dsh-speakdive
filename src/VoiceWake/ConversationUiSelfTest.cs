@@ -160,6 +160,7 @@ internal sealed partial class TrayContext
         CheckStreaming(dialogue, instanceId);
         CheckPlaybackUi();
         CheckWindowUi(instanceId);
+        CheckLookupUi(instanceId);
         CheckNotebook(dialogue, instanceId);
     }
 }

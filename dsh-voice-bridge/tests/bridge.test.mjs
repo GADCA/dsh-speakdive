@@ -137,17 +137,17 @@ async function fixture(t, opts = {}) {
     beforeTool: (name, args, id = 'test') => events['tools/pre-execute']({ agent: { id }, name, arguments: args }, () => ({ kind: 'next' })),
     tick: async (ms = 100) => { now += ms; poll(); await flush() },
     command: (file, text, extra) => put('inbox/' + file, { tFinal: now, text, ...extra }),
-    ask: (file, text, extra) => put('state/dialogue/inbox/' + file, {
+    ask: (file, text, extra, lane = 'dialogue') => put(path.join('state', lane, 'inbox', file), {
       tFinal: now, text, instanceId: get('state/heartbeat.json').instanceId,
       conversationId: 'chat', ttsEnabled: false, ...extra,
     }),
-    answer: file => get('state/dialogue/out/' + file),
+    answer: (file, lane = 'dialogue') => get(path.join('state', lane, 'out', file)),
     read: (file, extra) => put('state/knowledge/inbox/' + file, {
       tFinal: now, text: '在哪里开会？', instanceId: get('state/heartbeat.json').instanceId,
       conversationId: 'chat', ttsEnabled: false, excerpts: ['周五在二楼开会。'], ...extra,
     }),
     result: file => get('state/knowledge/out/' + file),
-    interrupt: file => put('state/dialogue/cancel/' + file, {}),
+    interrupt: (file, lane = 'dialogue') => put(path.join('state', lane, 'cancel', file), {}),
     mark: (file) => disk.set(path.join('state', 'cancel', file), ''),
     reply: () => get('state/reply.json'),
     ack: () => get('state/last-delivery.json'),
@@ -161,7 +161,7 @@ async function fixture(t, opts = {}) {
 
 test('renames wake only affected inboxes, ignore temporary files and coalesce notification bursts', async t => {
   const h = await fixture(t, { async *stream() { yield delta('{"answer":"二楼","evidence":[{"source":1,"quote":"二楼"}]}') } })
-  assert.equal(h.watchers.size, 6)
+  assert.equal(h.watchers.size, 12)
   h.command(A, '现在几点了', { ttsEnabled: false })
   h.ask(A, '现在几点了')
   h.read(A)
@@ -211,7 +211,7 @@ test('watch errors and interrupted writers preserve poll retries; unload cancels
   for (let i = 0; i < 4; i++) { h.signal('inbox', A); await flush() }
   assert.equal(h.ack(), null)
   h.watchers.get('inbox').emit('error', Error('watch failed'))
-  assert.equal(h.watchers.size, 5)
+  assert.equal(h.watchers.size, 11)
   h.command(A, '现在几点了', { ttsEnabled: false })
   await h.tick()
   assert.equal(h.reply().file, A)
@@ -245,7 +245,8 @@ test('heartbeat is written at startup, refreshed after five seconds and stops wi
   const { instanceId } = h.get('state/heartbeat.json')
   assert.ok(instanceId)
   assert.deepEqual(h.get('state/heartbeat.json'), {
-    at: start, version: 2, bridgeVersion: '1.9.0', instanceId, duplex: 1, knowledge: 1, memory: 1, windowActions: 1, memoryDir: path.resolve('state/memory'),
+    at: start, version: 2, bridgeVersion: '1.10.0', instanceId, duplex: 1, knowledge: 1,
+    speech: 1, lookups: 2, memory: 1, windowActions: 1, memoryDir: path.resolve('state/memory'),
   })
   await h.tick(4900)
   assert.equal(h.get('state/heartbeat.json').at, start)
@@ -851,6 +852,14 @@ test('a reply to the background task remains in its DSH session', async t => {
   assert.equal(h.prompts[0].content[0].text, '回复后台，打开记事本')
 })
 
+test('a spoken task clarification uses the original tool session without a fast launch', async t => {
+  const h = await fixture(t)
+  h.command(A, '补充任务，打开记事本')
+  await h.tick()
+  assert.equal(h.launches.length, 0)
+  assert.equal(h.prompts[0].content[0].text, '补充任务，打开记事本')
+})
+
 test('a client-side switch retires the previous launch hint without sharing window details', async t => {
   const h = await fixture(t)
   h.command(A, '打开记事本', { windowEpoch: 'before' })
@@ -949,6 +958,194 @@ test('duplex answers and streams while a task is still running, without touching
   assert.deepEqual(h.answer(A), reply)
   assert.equal(h.prompts.length, 1)
   assert.equal(h.cancels.length, 0)
+})
+
+test('speech renders the exact request in its own mailbox and never interprets a command', async t => {
+  const calls = []
+  const h = await fixture(t, { cold: true, async *stream(req) { calls.push(req); yield delta('不应调用') } })
+  const text = '请帮我打开记事本。'
+  h.ask(A, text, { ttsEnabled: true }, 'speech')
+  h.ask(A, '现在几点了？')
+  h.signal('state/speech/inbox', A)
+  await flush()
+  const result = h.answer(A, 'speech')
+  assert.equal(result.state, 'done')
+  assert.equal(result.text, text)
+  assert.equal(result.instanceId, h.get('state/heartbeat.json').instanceId)
+  assert.equal(result.file, A)
+  assert.match(result.id, /^dialogue-[\da-f-]{36}$/)
+  const wav = path.join('state/speech/tts', result.id + '.wav')
+  assert.equal(result.audioPath, path.resolve(wav))
+  assert.equal(h.disk.get(wav).toString('ascii', 0, 4), 'RIFF')
+  assert.deepEqual(h.synths.map(s => s.text), [text])
+  assert.equal(h.answer(A), null)
+  assert.equal(h.ack(), null)
+  assert.equal(h.reply(), null)
+  assert.deepEqual([...calls, ...h.created, ...h.prompts, ...h.launches, ...h.reads], [])
+})
+
+test('disabling DSH synthesis leaves both lookup workers available but never consumes speech', async t => {
+  const h = await fixture(t, { config: { deepseekTts: false } })
+  assert.equal(h.get('state/heartbeat.json').speech, 0)
+  assert.equal(h.get('state/heartbeat.json').lookups, 2)
+  assert.equal(h.watchers.has(path.join('state', 'speech', 'inbox')), false)
+  assert.equal(h.watchers.has(path.join('state', 'speech', 'cancel')), false)
+  h.ask(A, '播报内容', { ttsEnabled: true }, 'speech')
+  for (const lane of ['lookup1', 'lookup2']) h.ask(A, '三加四等于几', { ttsEnabled: true }, lane)
+  await h.tick()
+  assert.equal(h.answer(A, 'speech'), null)
+  assert.ok(h.has('state/speech/inbox/' + A))
+  for (const lane of ['lookup1', 'lookup2']) assert.equal(h.answer(A, lane).state, 'done')
+  assert.deepEqual(h.synths, [])
+})
+
+test('read-only workers reject stale, private and malformed requests before invoking services', async t => {
+  const calls = []
+  const h = await fixture(t, { async *stream(req) { calls.push(req); yield delta('不应调用') } })
+  h.notes('只在本机保存的笔记')
+  for (const lane of ['speech', 'lookup1', 'lookup2']) {
+    const invalid = [{ instanceId: 'old' }, { useMemory: true }, { streamSpeech: 1 },
+      { excerpts: ['私密资料'] }, { text: '过'.repeat(601) }]
+    if (lane === 'speech') invalid.push({ localVoice: 1 }, { ttsEnabled: false }, { tFinal: Date.now() - 1501 })
+    for (const [i, extra] of invalid.entries()) {
+      const file = 'cmd-' + i + '.json'
+      h.ask(file, '我的记忆里有哪些偏好？', { ttsEnabled: true, ...extra }, lane)
+      await h.tick()
+      assert.equal(h.answer(file, lane).state, 'error', lane + ' ' + i)
+      assert.ok(!h.has(path.join('state', lane, 'inbox', file)))
+    }
+  }
+  assert.deepEqual([...calls, ...h.reads, ...h.synths, ...h.prompts, ...h.launches], [])
+})
+
+test('missing TTS fails immediately without rerouting a speech request to the model', async t => {
+  const h = await fixture(t, { noTts: true })
+  h.ask(A, '回答内容', { ttsEnabled: true }, 'speech')
+  await h.tick()
+  assert.equal(h.answer(A, 'speech').state, 'error')
+  assert.equal(h.answer(A, 'speech').audioPath, undefined)
+  assert.equal(h.reply(), null)
+  assert.equal(h.prompts.length, 0)
+})
+
+test('speech abandons an unresponsive provider after 1300ms and drops late PCM', async t => {
+  const wait = Promise.withResolvers()
+  const h = await fixture(t, { tts: wait.promise })
+  h.ask(A, '这是原句。', { ttsEnabled: true }, 'speech')
+  await h.tick()
+  await h.tick(1299)
+  assert.equal(h.answer(A, 'speech').state, 'working')
+  await h.tick(1)
+  const result = h.answer(A, 'speech')
+  assert.equal(result.state, 'done')
+  assert.equal(result.text, '这是原句。')
+  assert.equal(result.audioPath, undefined)
+  assert.ok(h.synths[0].signal.aborted)
+  wait.resolve()
+  await flush()
+  assert.deepEqual(h.answer(A, 'speech'), result)
+  assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
+})
+
+test('two lookups finish out of order while chat, speech and a desktop task remain independent', async t => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  const calls = []
+  const h = await fixture(t, { config: { effortRouter: false }, async *stream(req) {
+    calls.push(req)
+    const question = req.messages[0].content[0].text
+    if (question === '日食是什么？') await first.promise
+    if (question === '月食是什么？') await second.promise
+    yield delta('答复：' + question)
+  } })
+  h.command(A, '整理目录', { ttsEnabled: false })
+  await h.tick()
+  h.emit('turn/start', { turn: 1 })
+  const ack = h.ack(), progress = h.get('state/progress.json')
+  h.ask(A, '日食是什么？', { ttsEnabled: true, localVoice: 1 }, 'lookup1')
+  h.ask(A, '月食是什么？', { ttsEnabled: true }, 'lookup2')
+  for (const lane of ['lookup1', 'lookup2']) h.signal('state/' + lane + '/inbox', A)
+  await flush()
+  assert.equal(calls.length, 2)
+  h.ask(A, '讲个笑话。')
+  h.ask(A, '上海今天有雨。', { ttsEnabled: true }, 'speech')
+  await h.tick()
+  assert.equal(h.answer(A).text, '答复：讲个笑话。')
+  assert.ok(h.answer(A, 'speech').audioPath)
+  for (const lane of ['lookup1', 'lookup2']) assert.equal(h.answer(A, lane).state, 'working')
+  second.resolve()
+  await flush()
+  assert.equal(h.answer(A, 'lookup2').text, '答复：月食是什么？')
+  const rendered = h.answer(A, 'lookup2')
+  assert.equal(rendered.audioPath, path.resolve('state/lookup2/tts', rendered.id + '.wav'))
+  assert.equal(h.answer(A, 'lookup1').state, 'working')
+  first.resolve()
+  await flush()
+  assert.equal(h.answer(A, 'lookup1').text, '答复：日食是什么？')
+  assert.equal(h.answer(A, 'lookup1').audioPath, undefined)
+  assert.deepEqual(h.synths.map(s => s.text), ['上海今天有雨。', '答复：月食是什么？'])
+  h.ask(B, '另一个问题。', {}, 'lookup1')
+  await h.tick()
+  assert.equal(h.answer(B, 'lookup1').text, '答复：另一个问题。')
+  assert.equal(calls.length, 4)
+  for (const req of calls) {
+    assert.equal(req.tools, undefined)
+    assert.doesNotMatch(JSON.stringify(req.messages), /整理目录|上海今天有雨|对话历史/)
+  }
+  assert.deepEqual(h.ack(), ack)
+  assert.deepEqual(h.get('state/progress.json'), progress)
+  assert.equal(h.reply(), null)
+  assert.equal(h.prompts.length, 1)
+  assert.equal(h.cancels.length, 0)
+  h.complete('目录已整理。')
+  await flush()
+  assert.equal(h.reply().text, '目录已整理。')
+})
+
+test('lookup workers cannot execute commands, even on a model-generated task marker', async t => {
+  const h = await fixture(t, { async *stream() { yield delta('[[TASK]] 打开记事本') } })
+  h.ask(A, '打开记事本。', { ttsEnabled: true }, 'lookup1')
+  h.ask(A, '说说你的建议。', { ttsEnabled: true }, 'lookup2')
+  await h.tick()
+  for (const lane of ['lookup1', 'lookup2']) {
+    const result = h.answer(A, lane)
+    assert.equal(result.taskSuggested, true)
+    assert.doesNotMatch(result.text, /后台|前台|TASK|打开记事本/)
+  }
+  assert.deepEqual([...h.launches, ...h.synths, ...h.prompts], [])
+  assert.equal(h.ack(), null)
+})
+
+test('cancellation and unload abort only their own workers and discard late output', async t => {
+  const wait = Promise.withResolvers()
+  const signals = new Map()
+  const h = await fixture(t, { tts: wait.promise, async *stream(req) {
+    signals.set(req.messages[0].content[0].text, req.signal)
+    await wait.promise
+    yield delta('迟到的回复。')
+  } })
+  const lanes = ['speech', 'lookup1', 'lookup2']
+  for (const lane of lanes) h.ask(A, lane, { ttsEnabled: true }, lane)
+  await h.tick()
+  for (const lane of lanes) assert.equal(h.answer(A, lane).state, 'working')
+  for (const lane of ['speech', 'lookup1']) {
+    h.interrupt(A, lane)
+    h.signal('state/' + lane + '/cancel', A)
+  }
+  await flush()
+  assert.ok(h.synths[0].signal.aborted)
+  assert.ok(signals.get('lookup1').aborted)
+  assert.equal(signals.get('lookup2').aborted, false)
+  assert.equal(h.answer(A, 'lookup2').state, 'working')
+  assert.equal(h.answer(A, 'speech'), null)
+  assert.equal(h.answer(A, 'lookup1'), null)
+  h.stop()
+  assert.ok(signals.get('lookup2').aborted)
+  wait.resolve()
+  await flush()
+  for (const lane of lanes) assert.equal(h.answer(A, lane), null)
+  assert.equal(h.watchers.size, 0)
+  assert.equal(h.synths.length, 1)
+  assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
 })
 
 test('approved excerpts alone reach a separate, tool-free model while chat and task continue', async t => {
@@ -1556,7 +1753,7 @@ test('classification and optional end judgement respect bounded waits even when 
 })
 
 for (const [kind, pcm] of [['empty', Buffer.alloc(0)], ['silent', Buffer.alloc(4800)], ['partial', Buffer.alloc(4801, 10)]]) {
-  test(kind + ' PCM never publishes a misleading WAV on task or duplex lanes', async t => {
+  test(kind + ' PCM never publishes a misleading WAV on task, duplex or speech lanes', async t => {
     const h = await fixture(t, { pcm, async *stream() { yield delta('这是真实的回复。') } })
     h.command(A, '深入分析这项任务')
     await h.tick()
@@ -1572,6 +1769,10 @@ for (const [kind, pcm] of [['empty', Buffer.alloc(0)], ['silent', Buffer.alloc(4
     const [part] = assertParts(h, B)
     assert.equal(part.audioPath, undefined)
     assert.equal(part.text, '这是真实的回复。')
+    h.ask(B, part.text, { ttsEnabled: true }, 'speech')
+    await h.tick()
+    assert.equal(h.answer(B, 'speech').state, 'error')
+    assert.equal(h.answer(B, 'speech').audioPath, undefined)
     assert.ok(![...h.disk.keys()].some(k => k.endsWith('.wav')))
   })
 }

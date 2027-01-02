@@ -6,11 +6,11 @@ namespace VoiceWake;
 internal sealed class TrayMenu : ContextMenuStrip
 {
     internal readonly ToolStripMenuItem Start = new("开始说话");
-    internal readonly ToolStripMenuItem Stop = new("停止当前任务") { Available = false };
+    internal readonly ToolStripMenuItem Stop = new("停止当前操作") { Available = false };
     internal readonly ToolStripMenuItem Pause = new("暂停监听");
     internal readonly ToolStripMenuItem Continuous = new("连续对话") { CheckOnClick = true };
     internal readonly ToolStripMenuItem Duplex = new("边聊边办");
-    internal readonly ToolStripMenuItem Tasks = new("后台任务");
+    internal readonly ToolStripMenuItem Tasks = new("最近活动");
     internal readonly ToolStripMenuItem Library = new("随手记");
     internal readonly ToolStripMenuItem Today = new("今日安排");
     internal readonly ToolStripMenuItem Meeting = new("会议笔记");

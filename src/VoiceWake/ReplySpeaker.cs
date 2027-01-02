@@ -8,9 +8,8 @@ using NAudio.Wave;
 namespace VoiceWake;
 
 /// <summary>
-/// Use a verified bridge recording or render the missing sentence locally.
-/// Only ordinary, non-private replies may fall back to Edge. Never restart
-/// a reply to recover a missing sentence after earlier audio was delivered.
+/// Prefer verified bridge audio, then the configured neural voice. Only render
+/// missing sentences. Device-only speech never uses a network helper or cache.
 /// </summary>
 internal sealed class ReplySpeaker
 {
@@ -20,20 +19,30 @@ internal sealed class ReplySpeaker
     private readonly string _cacheDir;
     private readonly DuplexReference? _reference;
     private readonly VoiceEngine? _engine;
+    private readonly bool _preferLocalVoice, _allowOnlineFallback;
+    private sealed record PythonRuntime(string Requested, string Verified);
+    private static volatile PythonRuntime? _lastRuntime;
     private string _python;
     private bool _probed;
     internal Action<string?>? AudioStarted { get; set; }
     internal Action<string, double>? AudioProgress { get; set; }
     internal Func<string, byte[]> LocalVoice { get; init; } = MemorySpeech.Render;
+    internal Func<string, CancellationToken, Task<ReplyAudio?>>? NaturalVoice { get; set; }
+    internal Func<string, CancellationToken, Task<ReplyAudio>>? EdgeVoice { get; init; }
+    internal TimeSpan NaturalTimeout { get; init; } = TimeSpan.FromMilliseconds(1550);
+    internal TimeSpan EdgeTimeout { get; init; } = TimeSpan.FromMilliseconds(2500);
     internal Func<bool, IWavePlayer>? OutputFactory { get; init; }
 
-    public ReplySpeaker(string voice, string rate, string helper, string cacheDir, string python, VoiceEngine? duplex = null)
+    public ReplySpeaker(string voice, string rate, string helper, string cacheDir, string python, VoiceEngine? duplex = null,
+        bool preferLocalVoice = false, bool allowOnlineFallback = true)
     {
         _voice = string.IsNullOrWhiteSpace(voice) ? "zh-CN-XiaoxiaoNeural" : voice;
         _rate = string.IsNullOrWhiteSpace(rate) ? "+0%" : rate;
         _helper = helper;
         _cacheDir = cacheDir;
         _python = python;
+        _preferLocalVoice = preferLocalVoice;
+        _allowOnlineFallback = allowOnlineFallback;
         // Bind this player to its own reply. A cancelled player's final buffer must
         // never become the playback reference for a subsequent reply.
         _engine = duplex;
@@ -102,10 +111,13 @@ internal sealed class ReplySpeaker
         return SpeakStreamAsync(stream, ct, localOnly);
     }
 
-    internal Task SpeakStreamAsync(SpeechStream stream, CancellationToken ct, bool localOnly = false) =>
-        Task.Run(() => stream.PlayAsync<ReplyAudio>(
-            (part, token) => PrepareAsync(part.text!, part.audioPath, localOnly, token),
+    internal Task SpeakStreamAsync(SpeechStream stream, CancellationToken ct, bool localOnly = false)
+    {
+        var render = new SentenceRenderer(this, localOnly);
+        return Task.Run(() => stream.PlayAsync<ReplyAudio>(
+            (part, token) => render.PrepareAsync(part.text!, part.audioPath, token),
             (part, audio, token) => PlayAsync(audio, part.text!, token), ct), ct);
+    }
 
     // A full WAV contains the whole spoken reply. If the bridge returned an
     // empty, truncated or silent recording, split the backup voice by sentence.
@@ -118,36 +130,81 @@ internal sealed class ReplySpeaker
             else await PlayAsync(audio, text, ct).ConfigureAwait(false);
         }, ct);
 
-    private async Task<ReplyAudio> PrepareAsync(string text, string? path, bool localOnly, CancellationToken ct)
+    // The stream prepares one sentence at a time. Keep failures scoped to a
+    // single reply, so a slow provider cannot stall every subsequent sentence
+    // or repeatedly switch the voice partway through. Retry on the next reply.
+    private sealed class SentenceRenderer(ReplySpeaker speaker, bool localOnly)
     {
-        ct.ThrowIfCancellationRequested();
-        if (!localOnly && path is { Length: > 0 } && ReplyAudio.TryReadWave(path) is { } wav) return wav;
-        try
-        {
-            var pcm = await Task.Run(() => LocalVoice(text), ct)
-                .WaitAsync(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
-            return ReplyAudio.Validate(pcm, new WaveFormat(22050, 16, 1));
-        }
-        catch (Exception ex)
+        private bool _skipBridge = localOnly || !speaker._allowOnlineFallback || speaker._preferLocalVoice;
+        private bool _skipEdge = localOnly || !speaker._allowOnlineFallback;
+        private bool _skipLocal;
+
+        internal async Task<ReplyAudio> PrepareAsync(string text, string? path, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            Log.Warn("tts: Windows voice unavailable (" + ex.GetType().Name + ")");
-            if (localOnly) throw new SpeechOutputException("本机中文语音不可用");
+            if (!localOnly && path is { Length: > 0 } && ReplyAudio.TryReadWave(path) is { } wav) return wav;
+            if (speaker._preferLocalVoice || _skipEdge)
+            {
+                if (await LocalAsync(text, ct).ConfigureAwait(false) is { } local) return local;
+            }
+            if (!_skipBridge && speaker.NaturalVoice is { } synthesize)
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(speaker.NaturalTimeout);
+                try
+                {
+                    var audio = await synthesize(text, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
+                    deadline.Token.ThrowIfCancellationRequested();
+                    if (audio != null) return audio;
+                }
+                catch (Exception ex)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Log.Warn("tts: bridge voice unavailable (" + ex.GetType().Name + ")");
+                }
+                _skipBridge = true;
+            }
+            if (!_skipEdge)
+            {
+                ct.ThrowIfCancellationRequested();
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(speaker.EdgeTimeout);
+                try
+                {
+                    var synth = speaker.EdgeVoice ?? speaker.SynthAsync;
+                    var audio = await synth(text, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
+                    deadline.Token.ThrowIfCancellationRequested();
+                    return audio;
+                }
+                catch (Exception ex)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    _skipEdge = true;
+                    Log.Warn("tts: Edge voice unavailable (" + ex.GetType().Name + ")");
+                }
+            }
+            if (!_skipLocal && await LocalAsync(text, ct).ConfigureAwait(false) is { } backup) return backup;
+            throw new SpeechOutputException(localOnly || !speaker._allowOnlineFallback
+                ? "本机中文语音不可用" : "语音合成失败，请检查语音设置");
         }
-        try
+
+        private async Task<ReplyAudio?> LocalAsync(string text, CancellationToken ct)
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(TimeSpan.FromSeconds(5));
-            var edge = await SynthAsync(text, deadline.Token).ConfigureAwait(false);
-            deadline.Token.ThrowIfCancellationRequested();
-            return edge;
-        }
-        catch (Exception ex)
-        {
-            ct.ThrowIfCancellationRequested();
-            Log.Warn("tts: Edge fallback failed (" + ex.GetType().Name + ")");
-            throw new SpeechOutputException("语音合成失败，请检查语音设置");
+            if (_skipLocal) return null;
+            try
+            {
+                var pcm = await Task.Run(() => speaker.LocalVoice(text), ct)
+                    .WaitAsync(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                return ReplyAudio.Validate(pcm, new WaveFormat(22050, 16, 1));
+            }
+            catch (Exception ex)
+            {
+                ct.ThrowIfCancellationRequested();
+                _skipLocal = true;
+                Log.Warn("tts: Windows voice unavailable (" + ex.GetType().Name + ")");
+                return null;
+            }
         }
     }
 
@@ -179,9 +236,15 @@ internal sealed class ReplySpeaker
         if (!File.Exists(_helper)) throw new FileNotFoundException();
         if (!_probed)
         {
-            _python = await Task.Run(() => FindPython(_python, ct), ct).ConfigureAwait(false);
+            // The tray creates one speaker per answer. Do not spawn an extra
+            // "import edge_tts" process for every short response.
+            var requested = _python;
+            _python = _lastRuntime is { } saved && requested == saved.Requested
+                ? saved.Verified
+                : await Task.Run(() => FindPython(requested, ct), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             if (_python.Length == 0) throw new InvalidOperationException("Edge 备用语音不可用");
+            _lastRuntime = new(requested, _python);
             _probed = true;
         }
         Directory.CreateDirectory(_cacheDir);
@@ -191,7 +254,12 @@ internal sealed class ReplySpeaker
         try
         {
             await File.WriteAllTextAsync(txt, sentence, new UTF8Encoding(false), ct).ConfigureAwait(false);
-            await RunHelperAsync(txt, output, ct).ConfigureAwait(false);
+            try { await RunHelperAsync(txt, output, ct).ConfigureAwait(false); }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                _lastRuntime = null;
+                throw;
+            }
             ct.ThrowIfCancellationRequested();
             var audio = ReplyAudio.ReadMp3(output);
             try { File.Move(output, mp3, overwrite: true); }

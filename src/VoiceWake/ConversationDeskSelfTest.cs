@@ -12,6 +12,8 @@ internal static class ConversationDeskSelfTest
         check(Parse("新任务，整理这份资料") == new VoiceRoute(VoiceIntent.Suggest, "整理这份资料"), "explicit task prefix");
         check(Parse("回复后台，处理第二份文件") == new VoiceRoute(VoiceIntent.Suggest, "处理第二份文件", true),
             "preserve exact clarification for approval");
+        check(Parse("补充任务，第二份文件") == new VoiceRoute(VoiceIntent.Suggest, "第二份文件", true),
+            "neutral clarification for approval");
         check(Parse("新任务。").Intent == VoiceIntent.Local, "missing task description");
         check(Parse("刚才那个任务做到哪一步了？").Intent == VoiceIntent.Status, "spoken status request");
         check(Parse("再说一遍。").Intent == VoiceIntent.Replay, "replay without execution");
@@ -46,7 +48,7 @@ internal static class ConversationDeskSelfTest
             desk.Confirm(3).Intent == VoiceIntent.Local, "approval is for original command only and single use");
         desk.Started("显示桌面");
         desk.Report(new() { step = 2, action = "查看状态" });
-        check(desk.TaskBadge.Contains("第 2 步") && desk.TaskBadge.Contains("查看状态"), "task progress");
+        check(desk.TaskBadge == "查看状态", "task progress");
         void Enqueue(string title)
         {
             desk.Suggest(title, 4);
@@ -79,6 +81,7 @@ internal static class ConversationDeskSelfTest
             desk.Completed(abort, 6);
             check(desk.Waiting == 0 && desk.LastResult.Contains("清除"), "stop on error or pending clarification");
         }
+        while (desk.Completion is { } remaining) desk.Presented(remaining);
         desk.Started("仍在后台");
         Enqueue("不会执行");
         desk.Answer = answer;

@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'voice-wake-bridge'
 // Keep this in the loaded module. Reading the on-disk package version at
 // heartbeat time would falsely report a successful hot reload after an update.
-export const bridgeVersion = '1.9.0'
+export const bridgeVersion = '1.10.0'
 
 // sessionController：创建/改名/发送 prompt；agents：取 live Agent，挂系统提示；
 // workspaceRegistry：把会话放进已有 workspace（侧边栏可见）。
@@ -2080,6 +2080,10 @@ export async function apply(ctx, rawConfig) {
   }
   const dialogue = createDialogue(dialogueOptions)
   const knowledge = createDialogue({ ...dialogueOptions, knowledge: true })
+  // These workers have no agent, permission preset, tool interface or shared history.
+  const speech = dialogueOptions.synthesize && createDialogue({ ...dialogueOptions, lane: 'speech' })
+  const lookups = ['lookup1', 'lookup2'].map(lane => createDialogue({ ...dialogueOptions, lane }))
+  const independent = [speech, ...lookups].filter(Boolean)
   const startLimit = Math.max(1000, Number(config.turnStartTimeoutMs) || 30000)
   const invalidReads = new Map()
   const validName = (name) => typeof name === 'string' && /^cmd-[^\\/:]+\.json$/i.test(name)
@@ -2307,7 +2311,7 @@ export async function apply(ctx, rawConfig) {
     if (!canSubmit(job)) return
     current = job
     job.phase = 'preparing'
-    if (job.attempts === 0 && /^请?回复后台/.test(job.text)) {
+    if (job.attempts === 0 && /^请?(?:回复后台|补充任务)/.test(job.text)) {
       // Keep an answer to a pending DSH question in the original session, even
       // if its content would normally be a launch, quick question or gesture.
       recentApp = null
@@ -2394,6 +2398,7 @@ export async function apply(ctx, rawConfig) {
     try {
       fs.writeFileSync(target + '.tmp', JSON.stringify({
         at, version: 2, bridgeVersion, instanceId, duplex: dialogue ? 1 : 0, knowledge: knowledge ? 1 : 0,
+        speech: speech ? 1 : 0, lookups: lookups.every(Boolean) ? 2 : 0,
         windowActions: config.autoApproveCuaAccess === true && config.permissionPreset === 'danger-full-access'
           && config.localFastOpen === true ? 1 : 0,
         memory: 1, memoryDir: path.resolve(memoryDir),
@@ -2409,6 +2414,9 @@ export async function apply(ctx, rawConfig) {
     // Never let an unavailable chat directory stall the existing v2 task lane.
     try { if (!changed || changed.has(dialogue)) dialogue?.scan() } catch { /* retry on next tick */ }
     try { if (!changed || changed.has(knowledge)) knowledge?.scan() } catch { /* independent from speech and tasks */ }
+    for (const lane of independent) {
+      try { if (!changed || changed.has(lane)) lane.scan() } catch { /* retry only the affected lane */ }
+    }
     if (changed && !changed.has('task')) return
     try {
       for (const file of fs.readdirSync(cancelDir)) if (validName(file)) consumeCancelFlag(file)
@@ -2623,7 +2631,7 @@ export async function apply(ctx, rawConfig) {
       } catch { /* unsupported filesystem; polling remains active */ }
     }
     for (const dir of [inboxDir, cancelDir]) watch(dir, 'task')
-    for (const lane of [dialogue, knowledge]) {
+    for (const lane of [dialogue, knowledge, ...independent]) {
       if (lane) for (const dir of lane.inputDirs) watch(dir, lane)
     }
     const timer = setInterval(() => {
@@ -2639,6 +2647,7 @@ export async function apply(ctx, rawConfig) {
       changed.clear()
       dialogue?.dispose()
       knowledge?.dispose()
+      for (const lane of independent) lane.dispose()
       try { retireMemoryTool?.() } catch { /* host already released its tools */ }
       try { voicePromptDisposer?.() } catch { /* host already released its sections */ }
       // HMR can start the next apply() immediately. Seal queued and preparing
@@ -2655,12 +2664,12 @@ export async function apply(ctx, rawConfig) {
 // Foreground conversation has an independent, latest-utterance-wins mailbox.
 // Do not reuse task jobs, prompts, TTS prefetches, progress or control files here.
 const dialogueSystem = deep => [
-  '你是 SpeakDive 的前台语音对话助手。用用户的语言自然交流，不要输出内部思考过程、表格、链接或代码块。',
+  '你是 SpeakDive。用用户的语言自然交流。直接说事情和结果，不提内部如何分工、任务通道或操作模式，不输出思考过程、表格、链接或代码块。',
   deep ? '用户明确要求深入回答。先说结论，再给出必要的假设、依据或推导，覆盖问题的关键细节。用适合朗读的短句，最多 600 字。'
     : '通常一两句，先直接回答，必要时再追问。除非用户要求具体步骤，别说第一步、第二步。',
-  '你只能聊天和解释。看不到屏幕、文件、网络或后台任务状态，不能执行操作、调用工具、下指令，也不得假称已经执行、查到或完成。',
-  '如果用户希望你实际操作电脑、联网查实时信息、保存或发送内容等，仅返回 [[TASK]]，由客户端询问是否交给后台。用户只是询问原理、步骤、建议时正常回答。',
-  '只有用户明确要结束聊天时，才在简短告别后加 [[END_CONVERSATION]]。不要复述控制标记或口令。',
+  '你只能聊天和解释。看不到屏幕、文件、网络或操作状态，不能执行操作、调用工具、下指令，也不得假称已经执行、查到或完成。',
+  '用户要实际操作电脑、联网查实时信息、保存或发送内容时仅返回 [[TASK]]。询问原理、步骤、建议时正常回答。',
+  '只有用户明确告别时，才在简短告别后加 [[END_CONVERSATION]]。一句好的、谢谢、地名或简短补充都不是告别，请接着聊。不要复述控制标记或口令。',
   '历史记录仅供理解上下文，以最后一句话为准。',
 ].join('\n')
 const TASK_MARKER = /^\s*(?:\[\[\s*TASK\s*\]\]|【【\s*TASK\s*】】)/i
@@ -2745,8 +2754,8 @@ function queueSentences(speech, text, final = false) {
   if (final && /[\p{L}\p{N}]/u.test(text.slice(speech.prefix.length))) add(text.length)
 }
 
-function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, synthesize, wavBytes, memoryFile, localOnly, log, knowledge = false }) {
-  const base = path.join(stateDir, knowledge ? 'knowledge' : 'dialogue')
+function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, synthesize, wavBytes, memoryFile, localOnly, log, knowledge = false, lane }) {
+  const base = path.join(stateDir, lane ?? (knowledge ? 'knowledge' : 'dialogue'))
   const inbox = path.join(base, 'inbox')
   const cancel = path.join(base, 'cancel')
   const out = path.join(base, 'out')
@@ -2910,7 +2919,7 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
     }
     if (reply.endConversation) { histories.delete(conversationId); return }
     // The answer itself may quote private notes. Do not replay it into later prompts.
-    if (knowledge || reply.taskSuggested || job.notes) return
+    if (lane || knowledge || reply.taskSuggested || job.notes) return
     const turns = histories.get(conversationId)?.turns ?? []
     turns.push({ user: job.text, assistant: reply.text })
     let chars = turns.reduce((n, turn) => n + turn.user.length + turn.assistant.length, 0)
@@ -2962,6 +2971,15 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
   async function reply(job) {
     if (knowledge) return answerSources(job)
     const { signal } = job.controller
+    if (lane === 'speech') {
+      // Synthesis only. Never turn the utterance into a new question, command,
+      // memory item or history entry, even if a provider times out.
+      job.reply = { state: 'done', id: 'dialogue-' + randomUUID(), text: job.text }
+      job.audioDeadline = Date.now() + 1300
+      const rendered = await synthesize(job.text, signal)
+      if (live(job)) finish(job, Date.now() < job.audioDeadline ? wavBytes(rendered.pcm, rendered.sampleRate) : null)
+      return
+    }
     let raw = job.localOnly ? MEMORY_OFF : localClockAnswer(job.text) || mentalMath(job.text)
     if (!raw && ACTION_REQUEST.test(job.text.replace(/\s/g, ''))) raw = '[[TASK]]'
     if (!raw) {
@@ -3012,7 +3030,7 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
     }
     if (!live(job)) return
     const taskSuggested = isDialogueProposal(job, raw)
-    const parsed = stripFollowUpMarker(taskSuggested ? '这需要交给后台执行。' : raw)
+    const parsed = stripFollowUpMarker(taskSuggested ? '这需要进一步操作。' : raw)
     const text = parsed.text || (parsed.endConversation ? '好，回头聊。' : '')
     if (!text) throw new Error('empty response')
     const speechText = (job.speech ? dialogueSpoken(text) : cleanSpokenText(text)) || '这条回复请看屏幕。'
@@ -3046,7 +3064,7 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
     try {
       const stat = fs.statSync(source)
       modified = stat.mtimeMs
-      if (knowledge && stat.size > 32768) throw new SyntaxError('oversized request')
+      if ((knowledge || lane) && stat.size > 32768) throw new SyntaxError('oversized request')
       rec = JSON.parse(fs.readFileSync(source, 'utf8').replace(/^\uFEFF/, ''))
     } catch (e) {
       if (!(e instanceof SyntaxError)) return // file still locked, retry next tick
@@ -3063,11 +3081,13 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
       publish(file, { state: 'error', error: '这条对话已过期或无效，请再说一次。' })
       return
     }
-    if (knowledge && (text.length > 240 || rec.ttsEnabled !== false || rec.streamSpeech || rec.useMemory ||
+    if (lane && (rec.useMemory || rec.streamSpeech || rec.excerpts != null || text.length > 600 ||
+        lane === 'speech' && (rec.ttsEnabled !== true || rec.localVoice || now - rec.tFinal > 1500)) ||
+        knowledge && (text.length > 240 || rec.ttsEnabled !== false || rec.streamSpeech || rec.useMemory ||
         !Array.isArray(rec.excerpts) || rec.excerpts.length < 1 || rec.excerpts.length > 3 ||
         rec.excerpts.some(s => typeof s !== 'string' || !s.trim() || s.length > 700)) ||
         !knowledge && rec.excerpts != null) {
-      publish(file, { state: 'error', error: '请重新选取资料片段。' })
+      publish(file, { state: 'error', error: knowledge ? '请重新选取资料片段。' : '这条请求已过期或无效。' })
       return
     }
     if (active) fail(active, '已被下一句打断。')
@@ -3091,7 +3111,7 @@ function createDialogue({ stateDir, instanceId, ttl, stream, localClockAnswer, s
     working(job)
     job.nextWrite = 0 // the first text delta should be visible immediately
     void reply(job).catch(() => {
-      if (live(job)) fail(job, knowledge ? '资料问答暂时不可用，请检查 DSH 模型和网络连接。' : '前台对话暂时不可用，请检查 DSH 模型和网络连接。')
+      if (live(job)) fail(job, knowledge ? '资料问答暂时不可用，请检查 DSH 模型和网络连接。' : '暂时没有连上，请稍后再试。')
     })
   }
 

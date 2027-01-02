@@ -54,6 +54,7 @@ internal static class UpdateUiSelfTest
             AppPaths.FindRoot();
             TrayContext.RunConversationUiSelfTest(root);
             MemoryUiSelfTest.Run();
+            TasksUiSelfTest.Run();
             LibraryUiSelfTest.Run();
             LibraryRepeatUiSelfTest.Run();
             MeetingReviewUiSelfTest.Run();
@@ -211,8 +212,8 @@ internal static class UpdateUiSelfTest
                     throw new InvalidOperationException("Bridge runtime state missing");
             }
             CheckBridge(null, "待重载");
-            CheckBridge("1.9.0", "已连接   1.9.0");
-            CheckBridge("1.9.0", "未连接", 22000);
+            CheckBridge("1.10.0", "已连接   1.10.0");
+            CheckBridge("1.10.0", "未连接", 22000);
             item.PerformClick();
             if (release.Requests != 1) throw new InvalidOperationException("Second click must not install");
             query.Text = "检查更新";

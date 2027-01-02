@@ -122,7 +122,7 @@ internal sealed class UpdatePage : Panel
         _bridgeState.Text = !status.Online ? "未连接" : status.NeedsReload ? "待重载" : $"已连接   {status.Release}";
         _bridgeInfo.Text = !status.Online ? "启动 DSH，并确认已启用「语音唤醒桥」。" :
             status.NeedsReload ? $"请在 DSH 重新启用「语音唤醒桥」，加载 {BridgeClient.RequiredVersion} 或更新版。" :
-            status.Duplex ? "快速问答、电脑操作和边聊边办均已连接。" : "普通任务已连接，边聊边办暂不可用。";
+            status.Duplex ? "可以继续聊天，也可以用语音操作电脑。" : "可以使用普通唤醒，边聊边办暂不可用。";
     }
 
     // Repeated clicks from outside the page must never act as consent to install.

@@ -7,7 +7,7 @@ namespace VoiceWake;
 /// v18 — soft two-note "aurora" wake chime, replacing the harsh Windows Asterisk beep.
 /// A small 44.1kHz/16-bit PCM WAV is synthesized once into data\wake-chime.wav (three decaying
 /// bell partials: A5 → E6 plus an airy A6 shimmer) and played asynchronously via winmm PlaySound.
-/// No extra package needed; any failure falls back to the old system sound.
+/// Keep listening silently if the custom chime is unavailable.
 /// </summary>
 internal static class WakeChime
 {
@@ -29,7 +29,6 @@ internal static class WakeChime
             }
             catch { }
         }
-        try { System.Media.SystemSounds.Asterisk.Play(); } catch { }
     }
 
     public static void EnsureWav(string path)

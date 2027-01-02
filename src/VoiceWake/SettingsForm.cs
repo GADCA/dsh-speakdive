@@ -77,7 +77,7 @@ internal sealed class SettingsForm : Form
         var duplex = Page("边聊边办", "\uE9D5", out _);
         var mode = Group(duplex, "实时对话", 0);
         _duplex = SwitchRow(mode, 0, "唤醒后自动进入", "免唤醒接着说，播报时可插话。也可从托盘单次开启。", settings.DuplexOnWake);
-        _idle = Number(mode, 1, "空闲后退出", "停止免唤醒收音，已开始的后台任务继续。", settings.DuplexIdleSeconds, 10, 300, 5, 0, "秒");
+        _idle = Number(mode, 1, "空闲后退出", "超时后需再次唤醒，已开始的操作会继续。", settings.DuplexIdleSeconds, 10, 300, 5, 0, "秒");
         var flow = Group(duplex, "说话与聆听", 1);
         _streamSpeech = SwitchRow(flow, 0, "分句播报", "第一句准备好就开始说。关闭后，等完整回答生成再播报。", settings.DuplexStreamSpeech);
         _noiseGuard = SwitchRow(flow, 1, "减少误打断", "过滤较弱的声音和单独的语气词。轻声说话时可能漏听。", settings.DuplexNoiseGuard);
@@ -89,16 +89,16 @@ internal sealed class SettingsForm : Form
         examples.LinkClicked += (_, _) =>
         {
             using var help = new ReplyForm(
-                "从托盘开启「边聊边办」，或唤醒后说「开启边聊边办」。\n\n" +
-                "「新任务，帮我查一下杭州周末的天气」\n核对原话后，在 20 秒内说「确认执行」。后台能操作电脑，旁人说话也可能被听到。\n\n" +
-                "「为什么会下雨」\n后台查资料时可以继续问。直接开口或点小球插话。\n\n" +
-                "分句播报时说「暂停播报」，再说「继续播报」从中断的那句接着听。说「再说一遍」从头重听。\n\n" +
-                "「做到哪了」查看任务进度。\n「停止播报」只停当前回答。\n「结束聊天」退出免唤醒，后台继续。\n「取消后台任务」请求停止执行并清除排队。",
+                "唤醒后说「开启边聊边办」，就能接着说话。周围人的声音也可能被听到。\n\n" +
+                "「杭州明天天气怎么样？」\n「再查一下北京的天气。」\n可以同时查两个地方。等结果时接着聊，查好后会告诉你。\n\n" +
+                "「切到微信。」\n操作电脑前先核对内容，在 20 秒内说「确认执行」或「取消」。说错了可以接着说「不对，改成切到记事本」。\n\n" +
+                "直接开口或点小球插话。说「暂停播报」后可说「继续播报」，也可以说「再说一遍」。\n\n" +
+                "问「做到哪了」或从托盘打开「最近活动」查看进度和结果。说「结束聊天」退出免唤醒，已开始的操作会继续。",
                 "边聊边办 · 使用示例");
             help.ShowDialog(this);
         };
         duplex.Controls.Add(examples);
-        _search.Add("边聊边办", "全双工 插话 打断 并行 后台任务 任务进度 确认执行", _tab, _duplex);
+        _search.Add("边聊边办", "全双工 插话 打断 并行 后台任务 任务进度 最近活动 天气 确认执行", _tab, _duplex);
         _search.Add("分句朗读", "边说边想 流式 首句 延迟", _tab, _streamSpeech);
         _search.Add("抗干扰", "旁人 噪音 杂音 自言自语", _tab, _noiseGuard);
 
@@ -122,10 +122,10 @@ internal sealed class SettingsForm : Form
         sound.Controls.AddRange([playback, backup]);
         _mute = SwitchRow(playback, 0, "聆听时静音", "收音和识别时静音系统声音，结束后自动恢复。", settings.MuteOtherSpeakersWhileListening);
         _speech = SwitchRow(playback, 1, "朗读回复", "关闭后只在悬浮窗中显示文字。", settings.TtsEnabled);
-        _localVoice = SwitchRow(playback, 2, "优先本机播报", "使用 Windows 语音，省去等待云端合成的时间。", settings.PreferLocalVoice);
+        _localVoice = SwitchRow(playback, 2, "优先本机播报", "默认使用自然音色。开启后优先使用 Windows 声音。", settings.PreferLocalVoice);
         _search.Add("快速播报", "本地 语音 立即 延迟 速度", _tab, _localVoice);
         _voice = new VoicePicker(settings.TtsVoice);
-        AddRow(backup, 0, "Edge 备用音色", "仅在使用 Edge 语音时生效。", _voice, aliases: "男声 女声 晓晓 云希 晓伊 云健");
+        AddRow(backup, 0, "Edge 备用音色", "首选语音不可用时尝试联网合成。", _voice, aliases: "男声 女声 晓晓 云希 晓伊 云健 自然");
         int.TryParse(settings.TtsRate?.TrimEnd('%'), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rate);
         _rate = Number(backup, 1, "Edge 备用语速", "0% 为原速，负值放慢，正值加快。", rate, -50, 100, 5, 0, "%");
         _originalRate = _rate.Value;

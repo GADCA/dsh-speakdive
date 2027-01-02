@@ -18,7 +18,7 @@ internal sealed partial class TrayContext
     {
         if (_meetingPad != null) { _meetingPad.Activate(); return; }
         if (_exiting || ScreenClipBusy || window.Busy || !window.Enabled) return;
-        if (_assistantWorking || _desk.Waiting > 0 || _desk.Proposal != null || _dialogue.Active != null ||
+        if (_assistantWorking || _desk.Searching || _desk.Waiting > 0 || _desk.Proposal != null || _dialogue.Active != null ||
             _inputBusy || _previewing || _replySpeaking || PendingNote)
         {
             _overlay.ShowNotice("请先结束当前对话或任务", "会议笔记");

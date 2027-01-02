@@ -100,7 +100,7 @@ internal sealed partial class TrayContext
         if (_continuous) return "请先从托盘停止连续对话，再点击重启并安装。";
         if (_desk.Active || _desk.Proposal != null || _dialogue.Active != null || PendingNote)
             return "请先结束边聊边办或完成当前对话，再点击重启并安装。";
-        if (_assistantWorking || _replySpeaking || _followUpPending ||
+        if (_assistantWorking || _desk.Searching || _replySpeaking || _followUpPending ||
             _engine.State is EngineState.Woken or EngineState.Recognizing or EngineState.Starting)
             return "请等语音任务结束或从托盘停止当前任务，再点击重启并安装。";
         return null;

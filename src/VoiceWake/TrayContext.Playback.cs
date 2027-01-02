@@ -84,7 +84,8 @@ internal sealed partial class TrayContext
     {
         if (_lastAudio is not { } previous) return false;
         return OnAssistantReply(previous.text!, false, false, previous.audioPath ?? "", previous.speechText,
-            false, previous.speechParts, memoryCount: previous.memoryCount);
+            false, previous.speechParts, memoryCount: previous.memoryCount, sourceNote: previous.SourceNote,
+            localText: previous.speechParts == null && string.IsNullOrEmpty(previous.audioPath));
     }
 
     private void QueueReplay()

@@ -23,15 +23,20 @@ internal sealed class DialogueClient
     public string? Active { get; private set; }
 
     private readonly bool _knowledge;
-    internal DialogueClient(string data, bool knowledge = false)
+    private readonly string? _lane;
+    internal DialogueClient(string data, bool knowledge = false, string? lane = null)
     {
+        if (lane != null && (knowledge || lane is not ("speech" or "lookup1" or "lookup2")))
+            throw new ArgumentException("Unknown dialogue channel", nameof(lane));
+        _lane = lane;
         var bridge = Path.GetFullPath(Path.Combine(data, "voice-bridge"));
         _heartbeat = Path.Combine(bridge, "heartbeat.json");
         _knowledge = knowledge;
-        _folder = Path.Combine(bridge, knowledge ? "knowledge" : "dialogue");
+        _folder = Path.Combine(bridge, lane ?? (knowledge ? "knowledge" : "dialogue"));
     }
 
-    private sealed record Beat(int version, int duplex, long at, string? instanceId, int memory = 0, string? memoryDir = null, int knowledge = 0);
+    private sealed record Beat(int version, int duplex, long at, string? instanceId, int memory = 0, string? memoryDir = null,
+        int knowledge = 0, int speech = 0, int lookups = 0);
 
     private static FileStream Open(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -45,7 +50,12 @@ internal sealed class DialogueClient
             if (file.Length > 16384) return null;
             var beat = JsonSerializer.Deserialize<Beat>(file);
             return beat is { version: >= 2, duplex: 1, at: > 0 } && now - beat.at is >= -5000 and < 18000
-                && !string.IsNullOrWhiteSpace(beat.instanceId) ? beat : null;
+                && !string.IsNullOrWhiteSpace(beat.instanceId) && (_lane switch
+                {
+                    "speech" => beat.speech == 1,
+                    "lookup1" or "lookup2" => beat.lookups == 2,
+                    _ => true
+                }) ? beat : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
@@ -68,7 +78,7 @@ internal sealed class DialogueClient
         if (conversationId.Length > 128) throw new ArgumentOutOfRangeException(nameof(conversationId));
         var now = DateTimeOffset.Now;
         long tFinal = now.ToUnixTimeMilliseconds();
-        var beat = Heartbeat(tFinal) ?? throw new InvalidOperationException("前台对话不可用，请检查或重载新版语音桥");
+        var beat = Heartbeat(tFinal) ?? throw new InvalidOperationException("对话不可用，请检查或重载新版语音桥");
         if (_knowledge && beat.knowledge != 1) throw new InvalidOperationException("请重载新版语音桥以使用资料问答。");
         if (_knowledge != (excerpts != null) || _knowledge && (ttsEnabled || streamSpeech || memoryDirectory != null ||
             text.Length > 240 || excerpts!.Length is < 1 or > 3 || excerpts.Any(s => string.IsNullOrWhiteSpace(s) || s.Length > 700)))
@@ -126,7 +136,7 @@ internal sealed class DialogueClient
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
         finally
         {
-            if (_knowledge) TryDelete(Path.Combine(_folder, "inbox", file));
+            if (_knowledge || _lane != null) TryDelete(Path.Combine(_folder, "inbox", file));
             var path = Path.Combine(_folder, "out", file);
             if (Read(path, file, out bool invalid) != null || invalid) TryDelete(path);
         }
@@ -175,14 +185,14 @@ internal sealed class DialogueClient
 
         // A live bridge can still have a wedged model stream. Never revive a
         // stale answer after a machine has slept through its deadline.
-        if (now - _started >= 45000) return Abort("前台回答超时，请重新提问");
+        if (now - _started >= 45000) return Abort("回答超时，请重新提问");
         var beat = Heartbeat(now);
         if (beat != null)
         {
             if (beat.instanceId != _instance) return Abort("语音桥已重启，请重新提问");
             _lastBeat = beat.at;
         }
-        else if (now - _lastBeat is >= 18000 or < -5000) return Abort("前台对话连接已断开");
+        else if (now - _lastBeat is >= 18000 or < -5000) return Abort("对话连接已断开");
 
         var path = Path.Combine(_folder, "out", name);
         var ev = Read(path, name, out bool invalid);
@@ -212,7 +222,7 @@ internal sealed class DialogueClient
             return new BridgeClient.Event { file = name, state = "working", stage = ev.stage,
                 action = ev.action, speechParts = ev.speechParts, memoryCount = ev.memoryCount };
         }
-        if (_progress == null && now - _started >= 5000) return Abort("前台对话未响应，请检查语音桥");
+        if (_progress == null && now - _started >= 5000) return Abort("对话未响应，请检查语音桥");
         return null;
     }
 

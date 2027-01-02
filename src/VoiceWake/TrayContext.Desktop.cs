@@ -9,7 +9,7 @@ internal sealed partial class TrayContext
     private (WindowTarget Target, long Until)? _lastWindow;
     private nint? _spokenFocus;
     private CancellationTokenSource? _windowRun;
-    private BridgeClient.Event? _windowCompletion;
+
 
     private bool HandleWindow(WindowCommand command, bool ask)
     {
@@ -39,7 +39,7 @@ internal sealed partial class TrayContext
             _memoryAnswer = new(answer, "本机窗口 · 点击查看", answer);
         }
         else if (_assistantWorking || _desk.Busy || _desk.Waiting > 0)
-            WindowNotice("后台还有任务。等它完成后，再说一次窗口指令。");
+            WindowNotice("我还在操作电脑，等这一步完成再切换窗口吧。");
         else
         {
             var status = _bridge.Status(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -90,7 +90,7 @@ internal sealed partial class TrayContext
         {
             _desk.Decline();
             TaskChanged();
-            Say("后台还有任务，窗口操作没有排队。");
+            Say("我还在操作电脑，这次没切换窗口。");
             return true;
         }
         var decision = _desk.Confirm(now);
@@ -153,10 +153,10 @@ internal sealed partial class TrayContext
         if ((outcome is WindowOutcome.Changed or WindowOutcome.Already) && command.Verb != WindowVerb.Minimize)
             _lastWindow = (target, tick + 30000);
         Log.Info($"window: result={outcome}, elapsedMs={tick - start}");
-        _managedCompletion = _desk.Active || _sideTurn || _inputBusy;
+        bool session = _desk.Active || _sideTurn || _inputBusy;
         EndWorkingState();
-        _windowCompletion = new() { text = WindowCommands.Report(command, outcome) };
-        _desk.Completed(_windowCompletion, tick);
+
+        _desk.Completed(new() { text = WindowCommands.Report(command, outcome), SessionResult = session }, tick);
         _announceAfter = tick;
         TaskChanged();
         PollBridge();

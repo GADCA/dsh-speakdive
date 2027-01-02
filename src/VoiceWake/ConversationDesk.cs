@@ -18,21 +18,29 @@ internal sealed class ConversationDesk
     internal string Progress { get; private set; } = "";
     internal int Waiting => _waiting.Count;
     internal string LastResult { get; private set; } = "";
+    internal BridgeClient.Event? LastAnswer { get; private set; }
     internal bool HasResults => _summaries.Count > 0;
     internal string Question { get; set; } = "";
     internal bool Busy => TaskTitle != null;
+    internal IEnumerable<(string Title, string Result)> Recent => _summaries.Reverse();
+    internal IEnumerable<string> WaitingTitles => _waiting.Select(t => t.Text);
+    internal IEnumerable<string> Lookups => LookupTitles;
+    internal readonly List<string> LookupTitles = new();
+    internal bool Searching => LookupTitles.Count != 0;
     internal string TaskBadge => Proposal != null ? (Busy || Waiting > 0
-            ? "待确认" + (Busy ? " · 后台处理中" : "") + (Waiting > 0 ? $" · {Waiting} 项排队" : "")
-            : "待确认 · 查看任务")
-        : Busy ? $"后台 · {Progress}" + (Waiting > 0 ? $"  +{Waiting}" : "")
-        : Waiting > 0 ? $"等待执行 · {Waiting} 项" : "后台已有结果 · 点此查看";
+            ? "待确认" + (Busy ? " · 处理中" : "") + (Waiting > 0 ? $" · {Waiting} 项排队" : "")
+            : "待确认 · 点击核对")
+        : Searching ? (LookupTitles.Count == 1 ? "正在查" + LookupTitles[0] : "正在查 " + LookupTitles.Count + " 项") + (Busy ? " · 另有操作进行中" : "")
+        : Busy ? Progress + (Waiting > 0 ? $"  +{Waiting}" : "")
+        : Waiting > 0 ? $"等待执行 · {Waiting} 项" : "回答已就绪";
     private readonly Queue<(string Text, long Until)> _waiting = new();
-    private readonly Queue<string> _summaries = new();
+    private readonly Queue<(string Title, string Result)> _summaries = new();
+    private readonly Queue<BridgeClient.Event> _results = new();
     private long _confirmBy;
     internal const int MaxQueue = 3;
     internal const long ConfirmMs = 20000, QueueMs = 120000;
     internal BridgeClient.Event? Answer { get; set; }
-    internal BridgeClient.Event? Completion { get; private set; }
+    internal BridgeClient.Event? Completion => _results.TryPeek(out var result) ? result : null;
 
     internal void Open()
     {
@@ -72,7 +80,7 @@ internal sealed class ConversationDesk
         Proposal = original.Trim();
         _confirmBy = now + ConfirmMs;
         string label = Proposal.Length > 32 ? Proposal[..(char.IsHighSurrogate(Proposal[31]) ? 31 : 32)] + "…" : Proposal;
-        return $"要{(Busy || Waiting > 0 ? "排队" : "交给后台")}处理「{label}」吗？请说确认执行或取消。";
+        return $"要{(Busy || Waiting > 0 ? "接着" : "")}执行「{label}」吗？";
     }
 
     internal string CountTasks(long now)
@@ -80,9 +88,10 @@ internal sealed class ConversationDesk
         Expire(now);
         var counts = new List<string>();
         if (Busy) counts.Add("1 项正在执行");
+        if (Searching) counts.Add($"{LookupTitles.Count} 项正在查询");
         if (Waiting > 0) counts.Add($"{Waiting} 项排队");
         if (Proposal != null) counts.Add("1 项等你确认");
-        return counts.Count == 0 ? "目前没有未完成的后台任务。" : string.Join("，", counts) + "。";
+        return counts.Count == 0 ? "现在没有进行中的事。" : string.Join("，", counts) + "。";
     }
 
     // Retire the old proposal even on a malformed correction. Only OfferTask
@@ -91,7 +100,7 @@ internal sealed class ConversationDesk
     {
         Expire(now);
         if (Proposal == null)
-            return new(VoiceIntent.Local, Busy ? "后台任务仍在执行。请先取消或等它完成，再说新任务。" :
+            return new(VoiceIntent.Local, Busy ? "这件事仍在执行。请先取消或等它完成，再说新任务。" :
                 Waiting > 0 ? "排队的任务没有改变。请先清空队列或等任务完成，再说新任务。" :
                 "没有待确认的任务，请重新说完整的任务。");
         Decline();
@@ -110,25 +119,26 @@ internal sealed class ConversationDesk
         if (Proposal is not { } command) return new(VoiceIntent.Local, "没有待确认的任务，请重新说一遍。");
         Proposal = null;
         if (!Busy && Waiting == 0) return new(VoiceIntent.Confirm, command);
-        if (!Active) return new(VoiceIntent.Local, "后台正忙。开启边聊边办后可以排队。");
+        if (!Active) return new(VoiceIntent.Local, "我还在处理上一件事。");
         if (Waiting >= MaxQueue) return new(VoiceIntent.Local, "已有三项任务排队，请等一下再添加。");
         _waiting.Enqueue((command, now + QueueMs));
         return new(VoiceIntent.Local, $"已排在第 {Waiting} 位，两分钟内未开始会自动取消。");
     }
 
-    internal void Started(string title) { TaskTitle = title; Progress = "正在接收任务"; }
+    internal void Started(string title) { TaskTitle = title; Progress = "正在处理"; }
 
     internal void Report(BridgeClient.Event ev)
     {
         string detail = string.IsNullOrWhiteSpace(ev.action) ? ev.stage ?? "正在执行" : ev.action;
-        Progress = (ev.step > 0 ? $"第 {ev.step} 步 · " : "") + detail.Trim();
+        Progress = detail.Trim();
     }
 
-    internal void Remember(string title, string result)
+    internal void Remember(string title, string result, BridgeClient.Event? answer = null)
     {
         LastResult = result;
+        LastAnswer = answer;
         if (_summaries.Count >= 6) _summaries.Dequeue();
-        _summaries.Enqueue(title + Environment.NewLine + result);
+        _summaries.Enqueue((title, result + (answer?.SourceNote is { } note ? "\n\n" + note : "")));
     }
 
     internal void Cancelled(string message)
@@ -150,10 +160,32 @@ internal sealed class ConversationDesk
             if (Waiting > 0) result += "\n未启动的排队任务已清除。";
             _waiting.Clear();
         }
-        Remember(title, result);
-        // Only announce the newest completion after a long conversation. Every full result
-        // remains readable in the task window, including replies that arrive while recording.
-        Completion = ev;
+        Remember(title, result, ev);
+        _results.Enqueue(ev);
+    }
+
+    // Independent, read-only queries must never finish a desktop operation, reset
+    // its queue or overwrite a reply that is waiting for the user to finish talking.
+    internal void AnswerLookup(string title, BridgeClient.Event answer)
+    {
+        Remember(title, answer.text!, answer);
+        _results.Enqueue(answer);
+    }
+
+    internal bool PendingLookup => _results.Any(x => x.IsLookup);
+    internal int DismissLookups(bool weatherOnly = false, string? city = null) =>
+        RemoveResults(ev => ev.IsLookup && (!weatherOnly || ev.ForecastCity != null) &&
+            (city == null || ev.ForecastCity?.TrimEnd('市') == city));
+
+    private int RemoveResults(Func<BridgeClient.Event, bool> match)
+    {
+        int length = _results.Count;
+        for (int i = 0; i < length; i++)
+        {
+            var ev = _results.Dequeue();
+            if (!match(ev)) _results.Enqueue(ev);
+        }
+        return length - _results.Count;
     }
 
     internal string? TakeNext(long now, bool inputBusy)
@@ -172,16 +204,18 @@ internal sealed class ConversationDesk
     internal void Presented(BridgeClient.Event reply)
     {
         if (ReferenceEquals(reply, Answer)) DropQuestion();
-        if (ReferenceEquals(reply, Completion)) Completion = null;
+        else if (ReferenceEquals(reply, Completion)) _results.Dequeue();
+        else RemoveResults(ev => ReferenceEquals(ev, reply)); // Manual playback of the latest result.
     }
 
     internal string Description()
     {
         var entries = new List<string>();
         if (Proposal != null) entries.Add("等待确认\n" + Proposal);
+        if (Searching) entries.Add("正在查询\n" + string.Join("\n", Lookups));
         if (Busy) entries.Add($"正在执行\n{TaskTitle}\n{Progress}");
         if (Waiting > 0) entries.Add("等待执行\n" + string.Join("\n", _waiting.Select((t, i) => $"{i + 1}. {t.Text}")));
-        if (HasResults) entries.Add("最近的任务\n" + string.Join("\n\n", _summaries.Reverse()));
+        if (HasResults) entries.Add("最近的任务\n" + string.Join("\n\n", Recent.Select(e => e.Title + "\n" + e.Result)));
         return entries.Count == 0 ? "暂无任务。说「新任务」并描述要做的事。" : string.Join("\n\n", entries);
     }
 
@@ -219,13 +253,13 @@ internal sealed class ConversationDesk
         if (key is "后台进度" or "任务进度" or "后台任务进度" or "现在什么进度" or "后台在做什么" ||
             Regex.IsMatch(key, @"^(?:刚才|刚刚)?(?:那个|这个)?(?:后台的?)?(?:任务)?(?:现在)?(?:进度怎么样了?|做到哪儿?了|到哪一步了|做到哪一步了|完成了吗|做完了吗|办好了吗|怎么样了|还要多久)(?:啊|呢|呀)?$"))
             return new(VoiceIntent.Status);
-        if (key is "读一下结果" or "读一下任务结果" or "后台结果" or "任务结果" || PreviousResult.IsMatch(key))
+        if (key is "读一下结果" or "读一下任务结果" or "说一下结果" or "告诉我结果" or "有什么结果" or "结果呢" or "后台结果" or "任务结果" || PreviousResult.IsMatch(key))
             return new(VoiceIntent.Result);
         if (key is "确认执行" or "确认排队" or "确认提交")
             return Regex.IsMatch(text, @"^确\s*认\s*(?:执\s*行|排\s*队|提\s*交)\s*[。.!！]?$")
                 ? new(VoiceIntent.Confirm) : new(VoiceIntent.Local, "没有执行。请重新说一遍任务。");
         if (pending && key is "取消" or "算了" or "不用了" or "不要执行" or "取消确认" or "不执行") return new(VoiceIntent.Decline);
-        if (key is "再说一遍" or "重复一下" or "重播" or "重新播报" or "刚才说什么" or "刚才你说什么" or "再念一遍")
+        if (key is "再说一遍" or "重复一下" or "重播" or "重新播报" or "刚才说什么" or "刚才你说什么" or "再念一遍" or "你再说一遍" or "再说一次" or "没听清" or "刚才你说了什么")
             return new(VoiceIntent.Replay);
         if (key is "继续播报" or "接着播报" or "继续朗读" or "接着念" or "继续念") return new(VoiceIntent.Resume);
         if (key is "别说了" or "停止播报" or "停一下" or "先停一下" or "暂停播报" or "先别说话" or "打住" or "等一下" or "让我说" or "别念了")
@@ -248,12 +282,12 @@ internal sealed class ConversationDesk
                 return new(VoiceIntent.Local, "不能直接修改执行中或排队的任务。请先取消或等任务完成，再说新任务。");
             return new(VoiceIntent.Revise, revision.Groups["body"].Value.Trim());
         }
-        var explicitTask = Regex.Match(text, @"^(?:请)?(?:新任务|新增任务|后台任务|交给后台|让后台|后台帮我|在后台|回复后台)[\s，,:：。]*(.*)$");
+        var explicitTask = Regex.Match(text, @"^(?:请)?(?:新任务|新增任务|后台任务|交给后台|让后台|后台帮我|在后台|回复后台|补充任务)[\s，,:：。]*(.*)$");
         if (explicitTask.Success)
         {
             string command = explicitTask.Groups[1].Value.Trim();
             return command.Any(char.IsLetterOrDigit) ? new(VoiceIntent.Suggest, command,
-                text.StartsWith("回复后台", StringComparison.Ordinal) || text.StartsWith("请回复后台", StringComparison.Ordinal))
+                Regex.IsMatch(text, @"^请?(?:回复后台|补充任务)"))
                 : new(VoiceIntent.Local, "请把任务和要求一起说出来。");
         }
         if (Regex.IsMatch(text, @"^(?:麻烦|请|能不能|可以|再|你|给我|帮我|帮忙|替我|一下|[\s，,])*(?:打开|启动|关闭|搜索|联网|搜一下|查询|查一下|查一查|整理|创建|新建|保存|下载|发送|点击|截屏|截图|删除|运行|安装|把.+(?:放到|移动到|发给|写到|保存到))"))

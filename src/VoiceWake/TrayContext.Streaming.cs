@@ -18,14 +18,14 @@ internal sealed partial class TrayContext
         _overlay.ShowSentence(sentence, number, _memoryCount);
     }
 
-    private sealed record SpeechBookmark(BridgeClient.SpeechPart[] Parts, int Count)
+    private sealed record SpeechBookmark(BridgeClient.SpeechPart[] Parts, int Count, int? MemoryCount = null)
     {
         internal BridgeClient.Event? Remaining()
         {
             if (Count >= Parts.Length) return null;
             var rest = Parts[Count..];
             string text = string.Join(" ", rest.Select(part => part.text));
-            return new() { text = text, speechText = text, speechParts = rest };
+            return new() { text = text, speechText = text, speechParts = rest, memoryCount = MemoryCount };
         }
     }
 
@@ -38,8 +38,8 @@ internal sealed partial class TrayContext
             if (!stream.Complete) _silentTurn = _dialogue.Active;
             if (interrupted && _desk.Active)
             {
-                _paused = new(stream.Parts, stream.Delivered);
-                if (!stream.Complete) _repeatable = new SpeechBookmark(stream.Parts, 0).Remaining();
+                _paused = new(stream.Parts, stream.Delivered, _memoryCount);
+                if (!stream.Complete) _repeatable = new SpeechBookmark(stream.Parts, 0, _memoryCount).Remaining();
             }
         }
         _speechStream = null;
@@ -98,7 +98,7 @@ internal sealed partial class TrayContext
                         memoryCount = chat.memoryCount });
                     _replyEndConversation = chat.endConversation;
                     if (!chat.endConversation)
-                        _repeatable = new() { text = chat.text, speechText = chat.speechText, speechParts = chat.speechParts };
+                        _repeatable = new() { text = chat.text, speechText = chat.speechText, speechParts = chat.speechParts, memoryCount = chat.memoryCount };
                     _desk.DropQuestion();
                 }
                 else if (!string.IsNullOrWhiteSpace(chat.action))
@@ -121,7 +121,7 @@ internal sealed partial class TrayContext
                     if (_awaitResume is { } command)
                     {
                         _awaitResume = null;
-                        _repeatable = new SpeechBookmark(all, 0).Remaining();
+                        _repeatable = new SpeechBookmark(all, 0, chat.memoryCount).Remaining();
                         RouteSpeech(new(command));
                         return;
                     }

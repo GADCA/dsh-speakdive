@@ -79,7 +79,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _autostartItem.Checked = Autostart.IsEnabled();
         _autostartItem.Click += (_, _) => SetAutostart(_autostartItem.Checked);
         _menu.Read.Click += (_, _) => ShowLastReply();
-        _menu.Stop.Click += (_, _) => { if (_assistantWorking) CancelBackground(); else StopInteraction(); };
+        _menu.Stop.Click += (_, _) => { if (_assistantWorking) CancelBackground(); else if (_desk.Searching && !_replySpeaking) StopLookups(); else StopInteraction(); };
         _menu.Start.Click += (_, _) => ListenNow();
         _menu.Preferences.Click += (_, _) => ShowPreferences();
         _menu.Memories.Click += (_, _) => ShowMemory();
@@ -98,11 +98,11 @@ internal sealed partial class TrayContext : ApplicationContext
             _menu.Early.Checked = Library.EarlyMeetings;
             _menu.Start.Enabled = _menu.Duplex.Enabled = _menu.Pause.Enabled = _menu.Preview.Enabled =
                 _menu.Share.Enabled = _menu.Continuous.Enabled = _meetingPad == null;
-            _menu.Stop.Available = _meetingPad == null && (_overlay.HasAction || _assistantWorking || _continuous || _replySpeaking);
-            _menu.Stop.Text = _assistantWorking ? "取消后台任务" : _replySpeaking ? "停止播报" : "停止本轮";
+            _menu.Stop.Available = _meetingPad == null && (_overlay.HasAction || _assistantWorking || _desk.Searching || _continuous || _replySpeaking);
+            _menu.Stop.Text = _assistantWorking ? "停止当前操作" : _replySpeaking ? "停止播报" : _desk.Searching ? "停止查询" : "停止本轮";
             _menu.Duplex.Checked = _desk.Active;
             _menu.Duplex.Text = _desk.Active ? "结束边聊边办" : "边聊边办";
-            _menu.Tasks.Text = _assistantWorking ? "后台任务 · 进行中" : "后台任务";
+            _menu.Tasks.Text = "最近活动";
             _menu.SetConnection(_bridge.Status(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
         };
         _iconColor = Color.FromArgb(47, 125, 236);
@@ -227,12 +227,12 @@ internal sealed partial class TrayContext : ApplicationContext
                     _overlay.ContinueReading();
                 if (st is EngineState.Paused or EngineState.Yielding) CloseNote();
                 if ((st is EngineState.Paused or EngineState.Yielding) && _desk.Active) EndChat(announce: false);
-                if (st == EngineState.Listening && (_desk.Active || _assistantWorking) && _replyHold == 0)
+                if (st == EngineState.Listening && (_desk.Active || _assistantWorking || _desk.Searching) && _replyHold == 0)
                 {
                     _sideTurn = _desk.Active || _dialogue.Active != null || _desk.Proposal != null;
                     RenderStandby();
                 }
-                if (!_replySpeaking && !_assistantWorking && !_followUpPending && !_previewing && !_desk.Active
+                if (!_replySpeaking && !_assistantWorking && !_desk.Searching && !_followUpPending && !_previewing && !_desk.Active
                     && _dialogue.Active == null && _replyHold <= Environment.TickCount64) _overlay.FadeOut();
                 break;
         }
@@ -335,20 +335,28 @@ internal sealed partial class TrayContext : ApplicationContext
             return;
         }
         _lastActivity = Environment.TickCount64;
-        if (HandleMemory(text)) return;
+        if (HandleMemory(text)) { _weather.Reset(); return; }
         var route = ConversationDesk.Route(text, _desk.Proposal != null, DateTime.Now, _desk.Busy || _desk.Waiting > 0);
         if (_desk.Active && HandleStreamControl(route, text)) return;
         InterruptVoice();
         if (!route.ReplyToTask && (route.Intent is VoiceIntent.Ask or VoiceIntent.Suggest) &&
             WindowCommands.Parse(route.Text, _settings.WindowShortcuts) is { } window &&
             HandleWindow(window, _desk.Active || _sideTurn || _assistantWorking || _desk.Proposal != null))
+        {
+            _weather.Reset();
             return;
+        }
         _lastWindow = null;
         if (_settings.CopyTranscript)
         {
             try { Clipboard.SetText(text); } catch (Exception) { Log.Warn("clipboard unavailable"); }
         }
         if (route.Intent == VoiceIntent.Begin) { StartChat(); return; }
+        if (!route.ReplyToTask && (route.Intent is VoiceIntent.Ask or VoiceIntent.Suggest or VoiceIntent.End or VoiceIntent.Decline ||
+            route.Intent == VoiceIntent.Revise && _desk.Proposal == null) &&
+            HandleLookup(route.Intent == VoiceIntent.Suggest ? route.Text : text)) return;
+        if (route.Intent is not (VoiceIntent.Replay or VoiceIntent.Quiet or VoiceIntent.Resume or VoiceIntent.Status or VoiceIntent.Result))
+            _weather.Reset();
         if (route.Intent == VoiceIntent.Replay && !_desk.Active && _desk.Proposal == null)
         {
             QueueReplay();
@@ -417,7 +425,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _pollingBridge = true;
         try
         {
-            int interval = _assistantWorking || _dialogue.Active != null || _desk.Active || _desk.Proposal != null ||
+            int interval = _assistantWorking || _desk.Searching || _dialogue.Active != null || _desk.Active || _desk.Proposal != null ||
                 _desk.Answer != null || _desk.Completion != null || _replyHold != 0 || _memoryAnswer != null || PendingNote ? 80 : 700;
             if (_poll.Interval != interval) _poll.Interval = interval;
             PollConversation();
@@ -433,7 +441,7 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private bool OnAssistantReply(string rawText, bool followUpFlag, bool endConversationFlag, string audioPath,
         string? spokenText, bool unconfirmed, BridgeClient.SpeechPart[]? parts = null, bool partial = false, bool silent = false,
-        int? memoryCount = null)
+        int? memoryCount = null, string? sourceNote = null, bool localText = false)
     {
         var parsed = FollowUp.StripMarker(rawText);
         string text = DisplayReply(parsed.Text, unconfirmed);
@@ -445,6 +453,7 @@ internal sealed partial class TrayContext : ApplicationContext
         _replyEndConversation = endConversationFlag;
         _lastLookup = null;
         _lastReply = string.IsNullOrWhiteSpace(parsed.Text) ? text : parsed.Text;
+        if (sourceNote != null) _lastReply += "\n\n" + sourceNote;
         _lastSummary = text;
         _menu.Read.Enabled = true;
         _memoryCount = memoryCount;
@@ -452,8 +461,8 @@ internal sealed partial class TrayContext : ApplicationContext
         _playbackStarted = false;
         _playbackFailure = null;
         _canCaption = !unconfirmed && _desk.Proposal == null;
-        TrackReply(partial || !_canCaption ? null : new() { text = _lastReply, speechText = speakText,
-            audioPath = audioPath, speechParts = parts, memoryCount = memoryCount });
+        TrackReply(partial || !_canCaption ? null : new() { text = parsed.Text, speechText = speakText,
+            audioPath = audioPath, speechParts = parts, memoryCount = memoryCount, SourceNote = sourceNote });
         ShowAnswer(text, false, audible && _canCaption ? "正在准备语音" : null);
         _replySpeaking = true;
         UpdateStatusText();
@@ -472,7 +481,7 @@ internal sealed partial class TrayContext : ApplicationContext
             _speechStream = new SpeechStream();
             _speechStream.Publish(parts, !partial);
         }
-        _replyTask = SpeakReplyAfterAsync(previous, speakText, _replyEpoch, cts, audioPath, _speechStream);
+        _replyTask = SpeakReplyAfterAsync(previous, speakText, _replyEpoch, cts, audioPath, _speechStream, localText: localText);
         return true;
     }
 
@@ -492,10 +501,14 @@ internal sealed partial class TrayContext : ApplicationContext
     /// CancelReplySpeech() stops WaveOut/Edge-TTS immediately, so two replies never overlap.
     /// </summary>
     private async Task SpeakReplyAfterAsync(Task previous, string text, int epoch, CancellationTokenSource cts,
-        string audioPath, SpeechStream? stream, bool privateSpeech = false)
+        string audioPath, SpeechStream? stream, bool privateSpeech = false, bool localText = false)
     {
+        bool allowOnline = !privateSpeech && _memoryCount is not > 0 && !MemoryConversation.IsSensitive(text);
         var speaker = new ReplySpeaker(_settings.TtsVoice, _settings.TtsRate,
-            Path.Combine(AppPaths.Root, "scripts", "edge_tts_helper.py"), Path.Combine(_bridge.Folder, "tts-cache"), _settings.TtsPython, _engine);
+            Path.Combine(AppPaths.Root, "scripts", "edge_tts_helper.py"), Path.Combine(_bridge.Folder, "tts-cache"),
+            _settings.TtsPython, _engine, _settings.PreferLocalVoice, allowOnlineFallback: allowOnline);
+        if (localText && allowOnline)
+            speaker.NaturalVoice = BridgeSpeech.SpeakAsync;
         var origin = _engine.LastSpeechEndUtcMs;
         long queued = Environment.TickCount64;
         int sentenceNumber = 0;
@@ -591,7 +604,7 @@ internal sealed partial class TrayContext : ApplicationContext
         if (_activeNote != null) { FinishNote(spoke, failure); return; }
         if (spoke && _canCaption) _overlay.FinishCaptions(fullText: _lastSummary);
         else if (!spoke) ShowAnswer(_lastSummary, false, failure);
-        int hold = spoke ? 1000 : Math.Max(failure == null ? 3500 : 5200, _overlay.ReadingHoldMs);
+        int hold = spoke ? (_desk.Completion != null ? 280 : 1000) : Math.Max(failure == null ? 3500 : 5200, _overlay.ReadingHoldMs);
         SetReaderStatus();
         bool followUp = _replyFollowUp;
         _replyFollowUp = false;
@@ -617,7 +630,7 @@ internal sealed partial class TrayContext : ApplicationContext
             if (epoch != _replyEpoch) return;      // superseded by newer reply or barge-in
             if (_replySpeaking) { _followUpPending = false; return; }
             _followUpPending = false;
-            if (_assistantWorking) return;
+            if (_assistantWorking || _desk.Completion != null || _desk.Searching) return;
             if (shouldFollowUp && _engine.BeginFollowUp(_settings.FollowUpWaitMs))
             {
                 if (!spoke || _lastSummary.Length > 18) _pinnedReply = _lastSummary;
@@ -680,9 +693,10 @@ internal sealed partial class TrayContext : ApplicationContext
             EngineState.Yielding => "等待麦克风空闲",
             EngineState.Woken => _continuous ? "连续对话中" : "正在听",
             EngineState.Recognizing => "正在识别语音",
-            _ when _desk.Active && _assistantWorking => "边聊边办 · 后台执行中",
+            _ when _desk.Active && _assistantWorking => "正在处理 · 可以接着说",
+            _ when _desk.Searching => "正在查询",
             _ when _replySpeaking => _playbackStarted || _activeNote != null ? "正在播报" : "正在准备语音",
-            _ when _desk.Active => "边聊边办 · 可直接说话",
+            _ when _desk.Active => "正在听 · 可直接说话",
             _ when _assistantWorking => "正在执行任务",
             EngineState.Starting => "正在启动",
             _ => $"说「{_settings.WakeWord}」唤醒",
@@ -718,6 +732,7 @@ internal sealed partial class TrayContext : ApplicationContext
                 settings.FormClosed += (_, _) => _preferences = null;
                 settings.Saved += () =>
                 {
+                    _tasks?.RefreshTasks();
                     if (!_settings.TtsEnabled && _replySpeaking) { CancelReplySpeech(); RenderStandby(); }
                     if (_autoSession && !_settings.DuplexOnWake) EndChat();
                     ApplyListeningMute(_state, false);
@@ -750,7 +765,7 @@ internal sealed partial class TrayContext : ApplicationContext
 
     private async void Preview()
     {
-        if (_assistantWorking || _replySpeaking || _followUpPending || _desk.Active || _dialogue.Active != null ||
+        if (_assistantWorking || _desk.Searching || _replySpeaking || _followUpPending || _desk.Active || _dialogue.Active != null ||
             _engine.State is EngineState.Woken or EngineState.Recognizing) return;
         int id = ++_previewId;
         _previewStart = Environment.TickCount64;
@@ -794,6 +809,7 @@ internal sealed partial class TrayContext : ApplicationContext
             if (!preferences.IsDisposed) return;
         }
         _exiting = true;
+        StopLookups();
         _reminderTimer?.Dispose();
         _reminder?.Dispose();
         _libraryWindow?.Close();

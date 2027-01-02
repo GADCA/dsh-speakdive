@@ -145,7 +145,7 @@ internal sealed class OverlayForm : Form
         PresentCaption();
     }
 
-    private string ListeningLabel => Duplex ? "边聊边办 · 正在听" : Continuous ? "连续聆听" : "正在听";
+    private string ListeningLabel => Continuous && !Duplex ? "连续聆听" : "正在听";
 
     private void StartListening(bool followUp)
     {
@@ -265,7 +265,7 @@ internal sealed class OverlayForm : Form
     private void UpdateContent(CapsuleContent next, int duration = 0)
     {
         if (next.Pages == 0) _captions = null;
-        next = next with { TaskStatus = next.HasStop ? _task : null };
+        next = next with { TaskStatus = next.HasStop && _task != next.Title ? _task : null };
         bool appearing = !Visible || _hiding;
         _hideAt = duration > 0 ? _clock.ElapsedMilliseconds + duration : 0;
         if (!appearing && _content == next) return;
@@ -275,7 +275,7 @@ internal sealed class OverlayForm : Form
         if (appearing || next.State != _content.State) _changed = _clock.ElapsedMilliseconds;
         _content = next;
         string sentence = _captions is { Finished: false, Sentence: > 0 } active ? $"，第 {active.Sentence} 句" : "";
-        AccessibleName = next.Title + "，" + next.Caption + sentence + (_task == null ? "" : "，" + _task);
+        AccessibleName = next.Title + "，" + next.Caption + sentence + (next.TaskStatus == null ? "" : "，" + next.TaskStatus);
         if (Offscreen || ScreenClipHidden) return;
         _renderer.SetContent(next);
         if (appearing)

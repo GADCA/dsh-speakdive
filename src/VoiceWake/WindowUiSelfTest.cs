@@ -72,7 +72,7 @@ internal sealed partial class TrayContext
         Voice("确认执行");
         Check(_lastReply.Contains("窗口已经变化") && operations.Count == 2, "stale PID or handle");
         Voice("回复后台，切到微信");
-        Check(_desk.Proposal == "回复后台，切到微信" && _windowProposal == null, "preserve reply to task");
+        Check(_desk.Proposal == "补充任务，切到微信" && _windowProposal == null, "preserve reply to task");
         Voice("取消");
         windows = [chat, chat with { Handle = 24 }];
         Voice("切到微信");

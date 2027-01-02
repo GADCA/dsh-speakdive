@@ -94,8 +94,8 @@ internal static class ClientSelfTest
             Check(client.Status(now).NeedsReload, "detect pre-upgrade module");
             Post("heartbeat", new { at = now, version = 2, instanceId = "first", bridgeVersion = "1.8.0", duplex = 1 });
             Check(client.Status(now) is { NeedsReload: true, WindowActions: false }, "legacy bridge cannot authorize local changes");
-            Post("heartbeat", new { at = now, version = 2, instanceId = "first", bridgeVersion = "1.9.0", duplex = 1, windowActions = 1 });
-            Check(client.Status(now) is { Release: "1.9.0", NeedsReload: false, Duplex: true, WindowActions: true }, "live bridge capabilities");
+            Post("heartbeat", new { at = now, version = 2, instanceId = "first", bridgeVersion = "1.10.0", duplex = 1, windowActions = 1 });
+            Check(client.Status(now) is { Release: "1.10.0", NeedsReload: false, Duplex: true, WindowActions: true }, "live bridge capabilities");
             string a = client.Submit("打开编辑器", false, 1, 2);
             Guid Epoch(string file) => JsonSerializer.Deserialize<JsonElement>(File.ReadAllBytes(Path.Combine(dir.FullName, "inbox", file)))
                 .GetProperty("windowEpoch").GetGuid();
@@ -148,6 +148,9 @@ internal static class ClientSelfTest
             ConversationDeskSelfTest.Run(Check);
             DesktopWindowsSelfTest.Run(Check);
             WindowCommandsSelfTest.Run(Check);
+            BridgeSpeechSelfTest.Run(Check);
+            WeatherServiceSelfTest.Run(Check);
+            WeatherConversationSelfTest.Run(Check);
             CapsuleCaptionSelfTest.Run(Check);
             ReplyAudioSelfTest.Run(Check);
             SpeechStreamSelfTest.Run(Check).GetAwaiter().GetResult();

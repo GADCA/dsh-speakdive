@@ -38,10 +38,15 @@ internal sealed class BridgeClient
 
     internal sealed class Event
     {
+        internal bool IsLookup { get; set; }
+        internal string? ForecastCity { get; set; }
+        internal bool SessionResult { get; set; }
+        internal string? SourceNote { get; init; }
         public string? file { get; set; }
         public string? id { get; set; }
         public string? text { get; set; }
         public string? speechText { get; set; }
+        public string? effort { get; set; }
         public SpeechPart[]? speechParts { get; set; }
         public int? memoryCount { get; set; }
         public string? audioPath { get; set; }
@@ -70,7 +75,7 @@ internal sealed class BridgeClient
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return null; }
     }
 
-    internal const string RequiredVersion = "1.9.0";
+    internal const string RequiredVersion = "1.10.0";
     internal readonly record struct Connection(string? Instance, string? Release, bool Duplex, bool WindowActions = false)
     {
         public bool Online => Instance != null;

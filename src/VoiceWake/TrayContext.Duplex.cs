@@ -8,7 +8,7 @@ internal sealed partial class TrayContext
     private readonly DialogueClient _dialogue = new(AppPaths.DataDir);
     private TasksForm? _tasks;
     private BridgeClient.Event? _repeatable;
-    private bool _sideTurn, _managedTask, _managedCompletion, _announcingTask, _autoSession;
+    private bool _sideTurn, _managedTask, _announcingTask, _autoSession;
     private string? _lastPreviewFile;
     private long _lastActivity, _replyHold, _announceAfter, _refreshStandby;
     private bool _showStandby;
@@ -21,7 +21,7 @@ internal sealed partial class TrayContext
         if (_meetingPad != null) { _meetingPad.Activate(); return; }
         if (_engine.UserPaused || _engine.State is EngineState.Error or EngineState.Yielding or EngineState.Starting)
         {
-            _overlay.ShowNotice("暂时无法边聊边办", "请先恢复监听并检查麦克风");
+            _overlay.ShowNotice("暂时无法开始对话", "请先恢复监听并检查麦克风");
             return;
         }
         ++_previewId;
@@ -37,7 +37,7 @@ internal sealed partial class TrayContext
         }
         _desk.Open();
         if (_assistantWorking) _managedTask = true;
-        if (_desk.Completion != null) _managedCompletion = true;
+        if (_desk.Completion is { } pending) pending.SessionResult = true;
         _autoSession = fromWake || _settings.DuplexOnWake;
         _overlay.Duplex = true;
         _lastActivity = Environment.TickCount64;
@@ -54,6 +54,7 @@ internal sealed partial class TrayContext
         bool active = _desk.Active;
         bool discarded = _desk.Waiting != 0;
         InterruptVoice();
+        StopLookups();
         _desk.Close();
         _lastWindow = null;
         _repeatable = null;
@@ -67,8 +68,8 @@ internal sealed partial class TrayContext
         UpdateStatusText();
         if (announce && (active || _assistantWorking))
         {
-            _overlay.ShowNotice(active ? "已结束边聊边办" : "已停止本轮对话",
-                discarded ? "当前任务继续，排队已清除" : _assistantWorking ? "后台任务仍在执行" : "说唤醒词可再次开始", 2000);
+            _overlay.ShowNotice("对话已结束",
+                discarded ? "正在处理的事继续，排队已清除" : _assistantWorking ? "我会把手头的事做完" : "说唤醒词可再次开始", 2000);
             _replyHold = Environment.TickCount64 + 2100;
         }
         else _overlay.FadeOut();
@@ -86,7 +87,9 @@ internal sealed partial class TrayContext
                     RouteSpeech(new(VoiceIntent.Confirm), _tasks?.Handle ?? 0);
                 },
                 CancelBackground,
-                () => { _desk.ClearWaiting(); TaskChanged(); });
+                () => { _desk.ClearWaiting(); TaskChanged(); },
+                () => { StopLookups(); RenderStandby(); },
+                ReplayActivity) { SpeechEnabled = () => _settings.TtsEnabled };
             _tasks.FormClosed += (_, _) => _tasks = null;
         }
         _tasks.RefreshTasks();
@@ -100,7 +103,7 @@ internal sealed partial class TrayContext
     {
         if (_desk.Proposal == null) _windowProposal = null;
         _tasks?.RefreshTasks();
-        _overlay.SetTask(_desk.Proposal != null || (_desk.Active || _sideTurn) && (_desk.Busy || _desk.HasResults)
+        _overlay.SetTask(_desk.Proposal != null || _desk.Searching || (_desk.Active || _sideTurn) && (_desk.Busy || _desk.Waiting > 0)
             ? _desk.TaskBadge : null);
     }
 
@@ -109,7 +112,8 @@ internal sealed partial class TrayContext
         if (!_assistantWorking)
         {
             if (_desk.Waiting > 0) { _desk.ClearWaiting(); TaskChanged(); Say("已取消排队。"); }
-            else Say("当前没有正在执行的后台任务。");
+            else if (_desk.Searching) { StopLookups(); Say("好，不查了。"); }
+            else Say("现在没有正在处理的事。");
             return;
         }
         bool sent = CancelWindow() || _bridge.Cancel();
@@ -140,11 +144,12 @@ internal sealed partial class TrayContext
     private void OfferTask(string text, bool replyToTask = false)
     {
         _windowProposal = null;
+        if (!replyToTask && HandleLookup(text)) return;
         if (!replyToTask && WindowCommands.Parse(text, _settings.WindowShortcuts) is { } window &&
             HandleWindow(window, ask: true)) return;
-        string prompt = _desk.Suggest(replyToTask ? "回复后台，" + text : text, Environment.TickCount64);
+        string prompt = _desk.Suggest(replyToTask ? "补充任务，" + text : text, Environment.TickCount64);
         // Never read the confirmation keyword into an open microphone.
-        Say(prompt, "这需要操作电脑，请核对任务后再确认。");
+        Say(prompt, "请先核对一下，没问题再告诉我。");
         TaskChanged();
     }
 
@@ -174,7 +179,6 @@ internal sealed partial class TrayContext
             if (decision.Intent == VoiceIntent.Confirm)
             {
                 SubmitBackground(decision.Text);
-                if (_assistantWorking) Say("任务已交给后台，你可以继续说。");
             }
             else Say(decision.Text);
             return;
@@ -211,12 +215,18 @@ internal sealed partial class TrayContext
                 break;
             case VoiceIntent.Decline: Say("好，这条不执行。"); break;
             case VoiceIntent.Status:
-                Say(_desk.Busy ? "后台正在处理：" + _desk.Progress + (_desk.Waiting > 0 ? $"，还有 {_desk.Waiting} 项排队。" : "。")
-                    : _desk.HasResults ? "后台已返回结果。" + Shorten(DisplayReply(_desk.LastResult), 85) : "还没有后台任务。");
+                if (_desk.Searching || _desk.Busy)
+                {
+                    var progress = new List<string>();
+                    if (_desk.Searching) progress.Add("正在查" + string.Join("和", _desk.Lookups));
+                    if (_desk.Busy) progress.Add(_desk.Progress.TrimEnd('。', '…'));
+                    if (_desk.Waiting > 0) progress.Add($"还有 {_desk.Waiting} 项排队");
+                    Say(string.Join("，", progress) + "。");
+                }
+                else ReadResult();
                 break;
             case VoiceIntent.Result:
-                if (_desk.Completion is { } pending) _desk.Presented(pending);
-                Say(_desk.HasResults ? _desk.LastResult : "暂时没有任务结果。");
+                ReadResult();
                 break;
             case VoiceIntent.StopWork: CancelBackground(); break;
             case VoiceIntent.ClearQueue: _desk.ClearQueue(); TaskChanged(); Say("已清除排队，正在执行的任务不受影响。"); break;
@@ -238,7 +248,7 @@ internal sealed partial class TrayContext
                     _overlay.ShowConversation(request.Text, "正在回答 · 可随时插话", true);
                 }
                 catch (InvalidOperationException) { Say(MemoryConversation.WantsContext(request.Text)
-                    ? "无法使用记忆库，请重载新版语音桥并核对目录。" : "前台对话未连接，请在 DSH 重载新版语音桥。"); }
+                    ? "无法使用记忆库，请重载新版语音桥并核对目录。" : "对话未连接，请在 DSH 重载新版语音桥。"); }
                 catch (Exception ex)
                 {
                     Log.Warn("dialogue submit: " + ex.GetType().Name);
@@ -246,6 +256,27 @@ internal sealed partial class TrayContext
                 }
                 break;
         }
+    }
+
+    private void ReadResult(bool latest = false)
+    {
+        if (!latest && _desk.Completion == null && (_desk.Searching || _desk.Busy))
+        {
+            Say("还没完成，等会儿我直接告诉你。");
+            return;
+        }
+        var answer = latest ? _desk.LastAnswer : _desk.Completion ?? _desk.LastAnswer;
+        if (answer == null)
+        {
+            Say(_desk.HasResults ? _desk.LastResult : "还没有结果。");
+            return;
+        }
+        _desk.Presented(answer);
+        _desk.Answer = new() { text = answer.error ?? answer.text, speechText = answer.speechText,
+            audioPath = answer.audioPath, resultUnconfirmed = answer.resultUnconfirmed,
+            SourceNote = answer.SourceNote, memoryCount = answer.memoryCount, file = answer.file };
+        _poll.Interval = 80;
+        TaskChanged();
     }
 
     private void RenderStandby()
@@ -256,12 +287,18 @@ internal sealed partial class TrayContext
             _overlay.ShowConversation(_desk.Question, "正在回答 · 可随时插话", true);
         else if (_desk.Proposal != null)
             ShowAnswer(_desk.Proposal, false);
+        else if (_desk.Searching)
+        {
+            _refreshStandby = Environment.TickCount64 + 3000;
+            _overlay.ShowConversation(_desk.LookupTitles.Count == 1 ? "正在查" + _desk.LookupTitles[0] : "正在查 " + _desk.LookupTitles.Count + " 项",
+                _desk.Active ? "你可以接着说" : "查到后告诉你", true);
+        }
         else if (_desk.Active)
         {
             _refreshStandby = Environment.TickCount64 + 3000;
             var available = _dialogue.IsAvailable(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            _overlay.ShowConversation(available ? "边聊边办" : "仅本机问答",
-                available ? "直接说话 · 说「结束聊天」退出" : "请在 DSH 重载新版语音桥");
+            _overlay.ShowConversation(available ? "我在听" : "仅本机问答",
+                available ? "说「结束聊天」退出" : "请在 DSH 重载新版语音桥");
         }
         else if (_assistantWorking)
             _overlay.ShowWorking(0, _desk.Progress, "");
@@ -272,6 +309,7 @@ internal sealed partial class TrayContext
     {
         long tick = Environment.TickCount64;
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (_desk.Searching) PollLookups(now);
         if ((_notebook?.Expire(tick) == true || _clips?.Expire(tick) == true) && !_inputBusy)
         {
             if (_activeNote != null) CancelReplySpeech();
@@ -288,17 +326,11 @@ internal sealed partial class TrayContext
             _engine.State is EngineState.Listening or EngineState.Showing);
         if (task != null && (task.id != null || task.state == "error"))
         {
-            _managedCompletion = _managedTask || _desk.Active || _sideTurn || _inputBusy || PendingNote || _memoryAnswer != null || _activeNote != null;
+            task.SessionResult = _managedTask || _desk.Active || _sideTurn || _inputBusy || PendingNote || _memoryAnswer != null || _activeNote != null;
             EndWorkingState();
             _desk.Completed(task, tick);
-            _announceAfter = tick + (_managedCompletion ? 500 : 0);
+            _announceAfter = tick + (task.SessionResult ? 180 : 0);
             TaskChanged();
-            if (!_managedCompletion && task.state == "error")
-            {
-                _desk.Presented(task);
-                _overlay.ShowNotice(Shorten(task.error ?? "这次没有完成", 60), "点击托盘查看连接状态");
-                return;
-            }
         }
         else if (task?.state == "working" && (tick - _lastProgress >= 300 ||
             task.stage == "正在准备语音" && _lastPreviewFile != task.file))
@@ -311,7 +343,7 @@ internal sealed partial class TrayContext
                 _overlay.ShowWorking(task.step, task.stage ?? "正在处理", task.action ?? "");
         }
 
-        if (_replySpeaking || _inputBusy || _dialogue.Active != null || PendingNote || _memoryAnswer != null) _lastActivity = tick;
+        if (_replySpeaking || _inputBusy || _dialogue.Active != null || _desk.Searching || PendingNote || _memoryAnswer != null) _lastActivity = tick;
         if (_memoryAnswer != null || PendingNote || _activeNote != null)
         {
             if (_memoryAnswer is { } answer && _canPresent) PresentNote(answer);
@@ -341,27 +373,22 @@ internal sealed partial class TrayContext
         if (ready != null)
         {
             _announcingTask = isTask;
-            if (isTask && _managedCompletion) _sideTurn = true;
+            if (isTask && ready.SessionResult) _sideTurn = true;
             string text = ready.error ?? ready.text ?? "";
             var spoken = ready.speechText;
             string audio = ready.audioPath ?? "";
-            if (isTask && _managedCompletion && !ReferenceEquals(ready, _windowCompletion))
-            {
-                string summary = DisplayReply(text, ready.resultUnconfirmed);
-                text = "后台任务 · " + text;
-                if (string.IsNullOrEmpty(audio) || !File.Exists(audio))
-                    spoken = "后台任务有结果了。" + Shorten(summary, 90);
-            }
             var parts = isTask ? null : ready.speechParts;
             if (!OnAssistantReply(text, ready.followUp, ready.endConversation, audio, spoken, ready.resultUnconfirmed,
                 parts, silent: !isTask && ready.file != null && ready.file == _silentTurn,
-                memoryCount: isTask ? null : ready.memoryCount)) return;
+                memoryCount: ready.memoryCount, sourceNote: ready.SourceNote, localText: ready.file == null || ready.effort == "local")) return;
             // Replaying speech must not repeat a desktop effect or re-arm an old confirmation.
             if (_desk.Active && _desk.Proposal == null && !ready.endConversation && ready.error == null &&
                 !ReferenceEquals(ready, _resuming))
-                _repeatable = new() { text = text, speechText = spoken, audioPath = audio, resultUnconfirmed = ready.resultUnconfirmed, speechParts = parts };
+                _repeatable = new() { text = text, speechText = spoken, audioPath = audio, resultUnconfirmed = ready.resultUnconfirmed,
+                    speechParts = parts, memoryCount = ready.memoryCount, SourceNote = ready.SourceNote };
             _resuming = null;
             _desk.Presented(ready);
+            TaskChanged();
             _showStandby = false;
         }
         else if (_showStandby) { _showStandby = false; RenderStandby(); }

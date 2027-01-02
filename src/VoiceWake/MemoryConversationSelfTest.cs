@@ -168,7 +168,7 @@ internal sealed partial class TrayContext
         Local("确认记住");
         Check(!PendingNote && File.Exists(Path.Combine(dir, "MEMORY.md")), "ordinary mode did not save");
         StartChat();
-        Local("新任务，查一下天气");
+        Local("新任务，整理下载文件夹");
         Check(_desk.Proposal != null, "missing pending desktop task");
         Local("我喜欢吃什么");
         Check(_desk.Proposal == null && _lastReply.Contains("清淡") && _overlay.AccessibleName!.Contains("来自记忆库"), "missing local answer");
